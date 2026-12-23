@@ -63,7 +63,8 @@ internal sealed class NetEasePlaybackLogReader
         string? expectedSongId,
         bool isCurrentlyPlaying,
         out TimeSpan position,
-        out TimeSpan duration)
+        out TimeSpan duration,
+        bool allowUnknownSongId = false)
     {
         position = TimeSpan.Zero;
         duration = TimeSpan.Zero;
@@ -72,8 +73,14 @@ internal sealed class NetEasePlaybackLogReader
             return false;
         }
 
-        if (!string.IsNullOrEmpty(expectedSongId)
-            && !string.Equals(expectedSongId, seed.SongId, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(expectedSongId))
+        {
+            if (!allowUnknownSongId)
+            {
+                return false;
+            }
+        }
+        else if (!string.Equals(expectedSongId, seed.SongId, StringComparison.Ordinal))
         {
             return false;
         }
@@ -165,13 +172,21 @@ internal sealed class NetEasePlaybackLogReader
                 var length = stream.Length;
                 if (length < offset)
                 {
-                    // The client rotated/recreated its log; skip existing
-                    // content and watch only what is appended from now on.
-                    offset = length;
+                    // The client rotated/recreated its log. If the new file is
+                    // still compact, read from offset 0 so initial start/seek/mode
+                    // lines written right after rotation are not dropped.
                     carry = [];
                     seededPlayback = null;
-                    SeedFromLogTail(logPath);
-                    return default;
+                    if (length <= 4 * 1024 * 1024)
+                    {
+                        offset = 0;
+                    }
+                    else
+                    {
+                        offset = length;
+                        SeedFromLogTail(logPath);
+                        return default;
+                    }
                 }
 
                 if (length == offset)
@@ -377,18 +392,21 @@ internal sealed class NetEasePlaybackLogReader
                     }
                 }
 
-                if (CurrentMode.Length > 0 && seededPlayback.HasValue)
-                {
-                    return;
-                }
-
                 if (CurrentMode.Length > 0)
                 {
                     return;
                 }
 
-                endPos = startPos;
-                remaining -= toRead;
+                if (startPos <= 0)
+                {
+                    break;
+                }
+
+                // Overlap by 1 KB so a mode-switch line straddling two 2 MB chunks is not split.
+                const int overlapBytes = 1024;
+                var advance = Math.Max(1, toRead - overlapBytes);
+                endPos -= advance;
+                remaining -= advance;
             }
         }
         catch

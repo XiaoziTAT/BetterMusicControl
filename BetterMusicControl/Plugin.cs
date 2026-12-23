@@ -1,16 +1,18 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using BetterMusicControl.Core;
 using BetterMusicControl.Windows;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 
 namespace BetterMusicControl;
 
-public sealed class Plugin : IAsyncDalamudPlugin
+public sealed class Plugin : IDalamudPlugin
 {
     private const string PrimaryCommand = "/music";
     private const string AliasCommand = "/bmc";
@@ -20,29 +22,40 @@ public sealed class Plugin : IAsyncDalamudPlugin
     public IChatGui ChatGui { get; }
     public ITextureProvider TextureProvider { get; }
     public ICondition Condition { get; }
+    public IFramework Framework { get; }
     public IPluginLog Log { get; }
 
-    public Configuration Config { get; private set; } = null!;
+    public Configuration Config { get; }
     public WindowSystem WindowSystem { get; } = new("BetterMusicControl");
-
     public float LayoutScale => Config.UiScale;
 
-    internal OverlayFontManager FontManager { get; private set; } = null!;
-    internal OverlayIconAtlas IconAtlas { get; private set; } = null!;
-    internal GeminiSkinAssets SkinAssets { get; private set; } = null!;
-    internal DeepSeekSkinAssets DeepSeekAssets { get; private set; } = null!;
-    internal MusicOverlayWindow OverlayWindow { get; private set; } = null!;
-    internal MusicPlaylistWindow PlaylistWindow { get; private set; } = null!;
-    internal MusicConfigWindow ConfigWindow { get; private set; } = null!;
+    internal OverlayFontManager FontManager { get; }
+    internal OverlayVectorTextCache VectorTextCache { get; }
+    internal OverlayIconAtlas IconAtlas { get; }
+    internal GeminiSkinAssets SkinAssets { get; }
+    internal DeepSeekSkinAssets DeepSeekAssets { get; }
+    internal ClaudeSkinAssets ClaudeAssets { get; }
+    internal MusicOverlayWindow OverlayWindow { get; }
+    internal MusicPlaylistWindow PlaylistWindow { get; }
+    internal MusicConfigWindow ConfigWindow { get; }
 
-    private BackendClient backend = null!;
-    private RefreshPump refreshPump = null!;
-    private string cacheDirectory = string.Empty;
+    private readonly BackendClient backend = null!;
+    private readonly RefreshPump refreshPump = null!;
+    private readonly string cacheDirectory;
+    private readonly int mainThreadId;
+    private readonly ConcurrentQueue<Action> mainThreadActions = new();
+    private volatile bool isDisposed;
 
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
     private long playPauseFeedbackUntil;
     private bool playPauseFeedbackValue;
+    private float lastAutoVpW = -1f;
+    private float lastAutoVpH = -1f;
+    private float lastAutoGlobalScale = -1f;
+    private OverlayThemeStyle lastAutoTheme = (OverlayThemeStyle)(-1);
+
+    public string LastAdaptiveLayoutSummary { get; private set; } = string.Empty;
 
     public bool PlaylistOpen { get; private set; }
     public PlaylistSnapshot? Playlist { get; private set; }
@@ -60,107 +73,122 @@ public sealed class Plugin : IAsyncDalamudPlugin
         IChatGui chatGui,
         ITextureProvider textureProvider,
         ICondition condition,
-        IPluginLog log,
-        IFramework framework)
+        IFramework framework,
+        IPluginLog log)
     {
         PluginInterface = pluginInterface;
         CommandManager = commandManager;
         ChatGui = chatGui;
         TextureProvider = textureProvider;
         Condition = condition;
-        Log = log;
         Framework = framework;
+        Log = log;
+        mainThreadId = Environment.CurrentManagedThreadId;
+
+        Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        Config.Normalize();
+        SaveConfig();
+
+        cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
+        Directory.CreateDirectory(cacheDirectory);
+
+        try
+        {
+            var pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
+            EmbeddedDependencies.SetPluginDirectory(pluginDirectory);
+            backend = new BackendClient(cacheDirectory, pluginDirectory);
+
+            FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
+            FontManager.EnsureBuilt(Config);
+            VectorTextCache = new OverlayVectorTextCache(TextureProvider, PluginInterface.DalamudAssetDirectory.FullName);
+            IconAtlas = new OverlayIconAtlas(TextureProvider);
+            SkinAssets = new GeminiSkinAssets(TextureProvider);
+            DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
+            ClaudeAssets = new ClaudeSkinAssets(TextureProvider);
+
+            OverlayWindow = new MusicOverlayWindow(this);
+            PlaylistWindow = new MusicPlaylistWindow(this);
+            ConfigWindow = new MusicConfigWindow(this);
+            WindowSystem.AddWindow(OverlayWindow);
+            WindowSystem.AddWindow(PlaylistWindow);
+            WindowSystem.AddWindow(ConfigWindow);
+
+            ApplyUiVisibilityHooks();
+            OverlayWindow.ApplyOptions();
+            OverlayWindow.IsOpen = Config.OverlayEnabled;
+
+            Framework.Update += OnFrameworkUpdate;
+            PluginInterface.UiBuilder.Draw += DrawUi;
+            PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
+            PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
+
+            var cmdInfo = new CommandInfo(OnCommand)
+            {
+                HelpMessage = "音乐播放器控制命令\n"
+                    + "  - /music - 显示或隐藏悬浮窗\n"
+                    + "  - /music playpause | play | pause - 播放 / 暂停\n"
+                    + "  - /music next | prev - 下一曲 / 上一曲\n"
+                    + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
+                    + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
+                    + "  - /music config - 打开插件设置窗口",
+            };
+            CommandManager.AddHandler(PrimaryCommand, cmdInfo);
+            CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
+            {
+                HelpMessage = "同 /music：" + CommandParser.Usage,
+                ShowInHelp = false,
+            });
+
+            refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
+            refreshPump.Start();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
-    private IFramework Framework { get; }
-
-    public async Task LoadAsync(CancellationToken cancellationToken)
+    public void Dispose()
     {
-        string? pluginDirectory = null;
-        await Framework.Run
-        (
-            () =>
-            {
-                Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-                Config.Normalize();
-                SaveConfig();
+        if (isDisposed)
+        {
+            return;
+        }
 
-                cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
-                Directory.CreateDirectory(cacheDirectory);
-
-                pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
-                var dependencyDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "dependencies");
-                EmbeddedDependencies.SetDirectories(pluginDirectory, dependencyDirectory);
-            },
-            cancellationToken
-        ).ConfigureAwait(false);
-
-        // Network access must stay off the Framework thread; existing local files skip it entirely.
-        await EmbeddedDependencies.EnsureDependenciesAsync(pluginDirectory, cancellationToken).ConfigureAwait(false);
-
-        await Framework.Run
-        (
-            () =>
-            {
-                backend = new BackendClient(cacheDirectory, pluginDirectory);
-
-                FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
-                FontManager.EnsureBuilt(Config);
-                IconAtlas = new OverlayIconAtlas(TextureProvider);
-                SkinAssets = new GeminiSkinAssets(TextureProvider);
-                DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
-
-                OverlayWindow = new MusicOverlayWindow(this);
-                PlaylistWindow = new MusicPlaylistWindow(this);
-                ConfigWindow = new MusicConfigWindow(this);
-                WindowSystem.AddWindow(OverlayWindow);
-                WindowSystem.AddWindow(PlaylistWindow);
-                WindowSystem.AddWindow(ConfigWindow);
-
-                ApplyUiVisibilityHooks();
-                OverlayWindow.ApplyOptions();
-                OverlayWindow.IsOpen = Config.OverlayEnabled;
-
-                PluginInterface.UiBuilder.Draw += DrawUi;
-                PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
-                PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
-
-                var cmdInfo = new CommandInfo(OnCommand)
-                {
-                    HelpMessage = "音乐播放器控制命令\n"
-                        + "  - /music - 显示或隐藏悬浮窗\n"
-                        + "  - /music playpause | play | pause - 播放 / 暂停\n"
-                        + "  - /music next | prev - 下一曲 / 上一曲\n"
-                        + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
-                        + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
-                        + "  - /music config - 打开插件设置窗口",
-                };
-                CommandManager.AddHandler(PrimaryCommand, cmdInfo);
-                CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
-                {
-                    HelpMessage = "同 /music：" + CommandParser.Usage,
-                    ShowInHelp = false,
-                });
-
-                refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
-                refreshPump.Start();
-            },
-            cancellationToken
-        ).ConfigureAwait(false);
-    }
-
-    public async ValueTask DisposeAsync()
-    {
+        isDisposed = true;
         Interlocked.Increment(ref generation);
+        Interlocked.Increment(ref playlistLoadVersion);
+
+        Framework.Update -= OnFrameworkUpdate;
         PluginInterface.UiBuilder.Draw -= DrawUi;
         PluginInterface.UiBuilder.OpenConfigUi -= OpenConfigUi;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleOverlayUi;
 
-        CommandManager.RemoveHandler(PrimaryCommand);
-        CommandManager.RemoveHandler(AliasCommand);
+        while (mainThreadActions.TryDequeue(out _))
+        {
+        }
+
+        try
+        {
+            CommandManager.RemoveHandler(PrimaryCommand);
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            CommandManager.RemoveHandler(AliasCommand);
+        }
+        catch
+        {
+        }
 
         WindowSystem.RemoveAllWindows();
         OverlayWindow?.Dispose();
+        IconAtlas?.Dispose();
+        VectorTextCache?.Dispose();
         FontManager?.Dispose();
 
         if (refreshPump is not null)
@@ -168,7 +196,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             refreshPump.Cancel();
             try
             {
-                await refreshPump.StopAsync().WaitAsync(TimeSpan.FromMilliseconds(600)).ConfigureAwait(false);
+                refreshPump.StopAsync().Wait(600);
             }
             catch
             {
@@ -178,28 +206,127 @@ public sealed class Plugin : IAsyncDalamudPlugin
         backend?.Dispose();
     }
 
+    private void OnFrameworkUpdate(IFramework _) => DrainMainThreadActions();
+
+    private void DrainMainThreadActions()
+    {
+        while (!isDisposed && mainThreadActions.TryDequeue(out var action))
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception exception)
+            {
+                Log.Warning(exception, "Main-thread UI callback failed");
+            }
+        }
+    }
+
+    private void RunOnMainThread(Action action)
+    {
+        if (isDisposed)
+        {
+            return;
+        }
+
+        if (Environment.CurrentManagedThreadId == mainThreadId)
+        {
+            action();
+            return;
+        }
+
+        mainThreadActions.Enqueue(action);
+    }
+
     private void DrawUi()
     {
+        DrainMainThreadActions();
+        ApplyAdaptiveLayoutIfNeeded();
         FontManager.Tick(Config, ImGui.GetTime());
+        VectorTextCache.Tick();
+        IconAtlas.Tick();
         var hideForCombat = Config.HideInCombat && Condition[ConditionFlag.InCombat];
         OverlayWindow.SuppressedByGameState = hideForCombat;
         PlaylistWindow.SuppressedByGameState = hideForCombat;
         WindowSystem.Draw();
     }
 
-    public void RequestFontRebuild(bool immediate = false)
+    public void ApplyAdaptiveLayoutIfNeeded(bool force = false)
     {
+        if (!Config.AutoLayoutSizing)
+        {
+            return;
+        }
+
+        var vpSize = ImGui.GetMainViewport().Size;
+        if (vpSize.X < 320f || vpSize.Y < 240f)
+        {
+            return;
+        }
+
+        var globalScale = ImGuiHelpers.GlobalScale;
+        if (!force
+            && MathF.Abs(vpSize.X - lastAutoVpW) < 16f
+            && MathF.Abs(vpSize.Y - lastAutoVpH) < 16f
+            && MathF.Abs(globalScale - lastAutoGlobalScale) < 0.02f
+            && Config.ThemeStyle == lastAutoTheme)
+        {
+            return;
+        }
+
+        lastAutoVpW = vpSize.X;
+        lastAutoVpH = vpSize.Y;
+        lastAutoGlobalScale = globalScale;
+        lastAutoTheme = Config.ThemeStyle;
+
+        var proposal = AdaptiveLayoutEngine.Compute(vpSize, globalScale, Config.ThemeStyle);
+        LastAdaptiveLayoutSummary = proposal.Summary;
+
+        var changed = MathF.Abs(Config.UiScale - proposal.UiScale) > 0.005f
+            || MathF.Abs(Config.PrimaryFontSize - proposal.PrimaryFontSize) > 0.4f
+            || MathF.Abs(Config.SecondaryFontSize - proposal.SecondaryFontSize) > 0.4f
+            || MathF.Abs(Config.PlaylistFontSize - proposal.PlaylistFontSize) > 0.4f;
+        if (!changed)
+        {
+            return;
+        }
+
+        Config.UiScale = proposal.UiScale;
+        Config.PrimaryFontSize = proposal.PrimaryFontSize;
+        Config.SecondaryFontSize = proposal.SecondaryFontSize;
+        Config.PlaylistFontSize = proposal.PlaylistFontSize;
+        SaveConfig();
+        OverlayWindow.RequestSizeApply();
+        PlaylistWindow.RequestSizeApply();
+        RequestFontRebuild(immediate: true);
+    }
+
+    public void RequestFontRebuild(bool immediate = false, bool forceReload = false)
+    {
+        VectorTextCache?.InvalidateFontPath();
+        if (forceReload)
+        {
+            VectorTextCache?.Clear(reloadFonts: true);
+        }
+
         if (immediate)
         {
-            FontManager.EnsureBuilt(Config);
+            FontManager.EnsureBuilt(Config, forceReload);
         }
         else
         {
             FontManager.RequestRebuildDebounced(Config, ImGui.GetTime());
         }
+
+        OverlayWindow?.RequestFontPrewarm();
     }
 
+    public bool IsConfigOpen => ConfigWindow.IsOpen;
+
     public void OpenConfigUi() => ConfigWindow.IsOpen = true;
+
+    public void ToggleConfigUi() => ConfigWindow.IsOpen = !ConfigWindow.IsOpen;
 
     public void ToggleOverlayUi()
     {
@@ -504,50 +631,70 @@ public sealed class Plugin : IAsyncDalamudPlugin
         try
         {
             var current = Current;
-            var json = await backend.GetPlaylistAsync(current.Title, current.Artist);
-            if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+            var json = await backend.GetPlaylistAsync(current.Title, current.Artist).ConfigureAwait(false);
+            if (version != Volatile.Read(ref playlistLoadVersion))
             {
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(json))
             {
-                Playlist = null;
-                PlaylistError = IsNetEaseSource(current.SourceAppUserModelId)
+                var emptyError = IsNetEaseSource(current.SourceAppUserModelId)
                     ? "未找到网易云播放列表数据（请确认网易云桌面版已登录并播放过歌曲）"
                     : "当前会话暂无播放记录（切歌后将自动记录）";
+                RunOnMainThread(() =>
+                {
+                    if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                    {
+                        return;
+                    }
+
+                    Playlist = null;
+                    PlaylistError = emptyError;
+                    PlaylistLoading = false;
+                });
                 return;
             }
 
             var loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
-            if (loaded is null || loaded.Items.Count == 0)
+            RunOnMainThread(() =>
             {
-                Playlist = null;
-                PlaylistError = "播放列表为空";
-                return;
-            }
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
 
-            Playlist = loaded;
-            PlaylistError = string.Empty;
-            PlaylistScrollOffset = loaded.CurrentIndex >= 0
-                ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
-                : 0;
-            PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
+                if (loaded is null || loaded.Items.Count == 0)
+                {
+                    Playlist = null;
+                    PlaylistError = "播放列表为空";
+                    PlaylistLoading = false;
+                    return;
+                }
+
+                Playlist = loaded;
+                PlaylistError = string.Empty;
+                PlaylistScrollOffset = loaded.CurrentIndex >= 0
+                    ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
+                    : 0;
+                PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
+                PlaylistLoading = false;
+            });
         }
         catch (Exception exception)
         {
-            if (version == Volatile.Read(ref playlistLoadVersion) && PlaylistOpen)
+            var message = "读取播放列表失败: " + exception.Message;
+            RunOnMainThread(() =>
             {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
                 Playlist = null;
-                PlaylistError = "读取播放列表失败: " + exception.Message;
-            }
-        }
-        finally
-        {
-            if (version == Volatile.Read(ref playlistLoadVersion))
-            {
+                PlaylistError = message;
                 PlaylistLoading = false;
-            }
+            });
         }
     }
 
@@ -558,34 +705,57 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        var version = Volatile.Read(ref playlistLoadVersion);
         PlaylistBusy = true;
         PlaylistError = string.Empty;
         try
         {
-            if (await backend.PlayPlaylistItemAsync(songId))
+            var accepted = await backend.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
+            if (accepted)
             {
-                PlaylistBusy = false;
-                if (Playlist is not null)
+                ApplyOptimisticPlaybackState(MediaControlKind.Play);
+            }
+
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
                 {
-                    var idx = Playlist.Items.FindIndex(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
-                    if (idx >= 0)
-                    {
-                        Playlist.CurrentIndex = idx;
-                    }
+                    return;
                 }
 
-                RequestRefresh();
-            }
-            else
-            {
                 PlaylistBusy = false;
-                PlaylistError = "当前播放器未接受播放该歌曲";
-            }
+                if (accepted)
+                {
+                    if (Playlist is not null)
+                    {
+                        var idx = Playlist.Items.FindIndex(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+                        if (idx >= 0)
+                        {
+                            Playlist.CurrentIndex = idx;
+                        }
+                    }
+
+                    RequestRefresh();
+                }
+                else
+                {
+                    PlaylistError = "当前播放器未接受播放该歌曲";
+                }
+            });
         }
         catch (Exception exception)
         {
-            PlaylistBusy = false;
-            PlaylistError = "播放选定歌曲失败: " + exception.Message;
+            var message = "播放选定歌曲失败: " + exception.Message;
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                PlaylistBusy = false;
+                PlaylistError = message;
+            });
         }
     }
 
@@ -597,12 +767,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
             : TimeSpan.Zero;
         if (before.HasSession && before.Duration > TimeSpan.Zero)
         {
-            Volatile.Write(ref currentSnapshot, before with { Position = clamped });
+            Volatile.Write(ref currentSnapshot, before with
+            {
+                Position = clamped,
+                PositionSampledAtTick = Environment.TickCount64,
+            });
         }
 
         try
         {
-            if (await backend.SeekAsync(clamped))
+            if (await backend.SeekAsync(clamped).ConfigureAwait(false))
             {
                 RequestRefresh();
             }
@@ -672,18 +846,33 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        var nowTick = Environment.TickCount64;
         Volatile.Write(ref playPauseFeedbackValue, target.Value);
-        Volatile.Write(ref playPauseFeedbackUntil, Environment.TickCount64 + 800);
+        Volatile.Write(ref playPauseFeedbackUntil, nowTick + 800);
         if (current.IsPlaying != target.Value)
         {
-            Volatile.Write(ref currentSnapshot, current with { IsPlaying = target.Value });
+            var position = current.Position;
+            if (current.IsPlaying && !target.Value && current.PositionSampledAtTick > 0 && current.Duration > TimeSpan.Zero)
+            {
+                // Freeze position at its smoothly advanced point so clicking Pause does not snap backward.
+                var elapsedMs = Math.Clamp(nowTick - current.PositionSampledAtTick, 0L, Config.RefreshIntervalMs + 1500L);
+                var advanced = position + TimeSpan.FromMilliseconds(elapsedMs);
+                position = advanced > current.Duration ? current.Duration : advanced;
+            }
+
+            Volatile.Write(ref currentSnapshot, current with
+            {
+                IsPlaying = target.Value,
+                Position = position,
+                PositionSampledAtTick = nowTick,
+            });
         }
     }
 
     private void ClearOptimisticPlaybackState() =>
         Volatile.Write(ref playPauseFeedbackUntil, 0L);
 
-    public void Chat(string message) => ChatGui.Print(message);
+    public void Chat(string message) => RunOnMainThread(() => ChatGui.Print(message));
 
-    public void ChatError(string message) => ChatGui.PrintError(message);
+    public void ChatError(string message) => RunOnMainThread(() => ChatGui.PrintError(message));
 }

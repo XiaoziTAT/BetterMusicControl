@@ -13,12 +13,13 @@ public enum OverlayThemeStyle
     DeepSeekWhale = 4,
     TransparentLyric = 5,
     NetEaseRed = 6,
+    ClaudeOjousama = 7,
 }
 
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 5;
 
     public string PreferredPlayer { get; set; } = PlayerOptions.Auto;
     public bool OverlayEnabled { get; set; } = true;
@@ -43,9 +44,18 @@ public sealed class Configuration : IPluginConfiguration
     public string CustomFontPath { get; set; } = string.Empty;
     public float PrimaryFontSize { get; set; } = 21f;
     public float SecondaryFontSize { get; set; } = 14f;
+    public float PlaylistFontSize { get; set; } = 15f;
     public float UiScale { get; set; } = 1.0f;
+    public bool AutoLayoutSizing { get; set; }
     public bool TextShadow { get; set; }
     public float TextShadowOpacity { get; set; } = 0.55f;
+    public bool UseVectorTextRenderer { get; set; } = true;
+    public bool UseVectorIconRenderer { get; set; } = true;
+    public bool VectorRenderAutoTune { get; set; } = true;
+    public float VectorTextSharpness { get; set; } = 1.15f;
+    public float TextOutlineThickness { get; set; } = 0.0f;
+    public bool TextOutlineAutoColor { get; set; } = true;
+    public Vector4 TextOutlineColor { get; set; } = new(0.04f, 0.05f, 0.08f, 0.92f);
 
     public int WindowWidth { get; set; } = 460;
     public int WindowHeight { get; set; } = 128;
@@ -91,6 +101,30 @@ public sealed class Configuration : IPluginConfiguration
             TextShadowOpacity = 0.55f;
         }
 
+        if (Version < 4)
+        {
+            Version = 4;
+            UseVectorTextRenderer = true;
+            UseVectorIconRenderer = true;
+            VectorRenderAutoTune = true;
+            VectorTextSharpness = 1.15f;
+            TextOutlineAutoColor = true;
+            TextOutlineColor = new Vector4(0.04f, 0.05f, 0.08f, 0.92f);
+            if (ThemeStyle == OverlayThemeStyle.TransparentLyric && TextOutlineThickness <= 0.01f)
+            {
+                TextOutlineThickness = 1.50f;
+            }
+        }
+
+        if (Version < 5)
+        {
+            Version = 5;
+            if (PlaylistFontSize <= 0f)
+            {
+                PlaylistFontSize = 15f;
+            }
+        }
+
         PreferredPlayer = PlayerOptions.Normalize(PreferredPlayer);
         if (!Enum.IsDefined(ThemeStyle))
         {
@@ -127,12 +161,28 @@ public sealed class Configuration : IPluginConfiguration
         CustomSecondaryTextColor = ClampColor(CustomSecondaryTextColor, OverlayColorPresets.DarkMuted);
         CustomAccentColor = ClampColor(CustomAccentColor, OverlayColorPresets.DefaultAccent);
 
-        SystemFontFile = string.IsNullOrWhiteSpace(SystemFontFile) ? "msyh.ttc" : SystemFontFile.Trim();
-        CustomFontPath = CustomFontPath?.Trim() ?? string.Empty;
+        SystemFontFile = string.IsNullOrWhiteSpace(SystemFontFile)
+            ? "msyh.ttc"
+            : SystemFontFile.Trim().Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(SystemFontFile))
+        {
+            SystemFontFile = "msyh.ttc";
+        }
+
+        CustomFontPath = CustomFontPath?.Trim().Trim('"', '\'').Trim() ?? string.Empty;
         PrimaryFontSize = ClampFinite(PrimaryFontSize, 13f, 36f, 21f);
         SecondaryFontSize = ClampFinite(SecondaryFontSize, 10f, 24f, 14f);
+        PlaylistFontSize = ClampFinite(PlaylistFontSize, 11f, 26f, 15f);
         UiScale = ClampFinite(UiScale, 0.75f, 1.60f, 1.0f);
+        UseVectorIconRenderer = UseVectorTextRenderer;
         TextShadowOpacity = ClampFinite(TextShadowOpacity, 0.1f, 1.0f, 0.55f);
+        VectorTextSharpness = ClampFinite(VectorTextSharpness, 0.85f, 1.50f, 1.15f);
+        TextOutlineThickness = ClampFinite(TextOutlineThickness, 0.0f, 3.0f, 0.0f);
+        TextOutlineColor = new Vector4(
+            ClampFinite(TextOutlineColor.X, 0f, 1f, 0.04f),
+            ClampFinite(TextOutlineColor.Y, 0f, 1f, 0.05f),
+            ClampFinite(TextOutlineColor.Z, 0f, 1f, 0.08f),
+            ClampFinite(TextOutlineColor.W, 0.1f, 1f, 0.92f));
 
         WindowWidth = WindowWidth <= 0 ? 460 : Math.Clamp(WindowWidth, 400, 900);
         WindowHeight = WindowHeight <= 0 ? 128 : Math.Clamp(WindowHeight, 110, 220);
@@ -152,6 +202,7 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = false;
+        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyDarkPreset()
@@ -165,6 +216,7 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = false;
+        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyTransparentLyricPreset()
@@ -180,7 +232,9 @@ public sealed class Configuration : IPluginConfiguration
         CustomSecondaryTextColor = new Vector4(0.84f, 0.88f, 0.94f, 1f);
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = true;
-        TextShadowOpacity = 0.78f;
+        TextShadowOpacity = 0.68f;
+        TextOutlineThickness = 1.50f;
+        TextOutlineAutoColor = true;
     }
 
     public void ApplyNetEaseRedPreset()
@@ -196,6 +250,7 @@ public sealed class Configuration : IPluginConfiguration
         CustomSecondaryTextColor = new Vector4(0.75f, 0.68f, 0.70f, 1f);
         CustomAccentColor = new Vector4(0.92f, 0.23f, 0.25f, 1f);
         TextShadow = false;
+        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyGeminiAnimePreset()
@@ -209,6 +264,7 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.467f, 0.388f, 0.855f, 1f);
         TextShadow = false;
+        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyDeepSeekWhalePreset()
@@ -222,6 +278,21 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.282f, 0.839f, 1.000f, 1f);
         TextShadow = false;
+        TextOutlineThickness = 0.0f;
+    }
+
+    public void ApplyClaudeOjousamaPreset()
+    {
+        ThemeStyle = OverlayThemeStyle.ClaudeOjousama;
+        BackgroundOpacity = 0.94f;
+        ShowCoverBackdrop = true;
+        CoverBackdropOpacity = 0.12f;
+        CornerRadius = 20f;
+        BorderOpacity = 1.0f;
+        UseCustomAccentInPreset = false;
+        CustomAccentColor = new Vector4(0.910f, 0.502f, 0.227f, 1f);
+        TextShadow = false;
+        TextOutlineThickness = 0.0f;
     }
 
     public void ResetAppearanceToDefault()

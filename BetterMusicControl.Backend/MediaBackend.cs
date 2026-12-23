@@ -19,6 +19,7 @@ public sealed class MediaBackend : IDisposable
 
     public MediaBackend(string cacheDirectory)
     {
+        NetEaseSeekBridge.Reset();
         var artwork = new ArtworkCache(cacheDirectory);
         controller = new MediaSessionController(artwork);
     }
@@ -65,6 +66,6 @@ public sealed class MediaBackend : IDisposable
     public void Dispose()
     {
         controller.Dispose();
-        NetEaseSeekBridge.Cancel();
+        NetEaseSeekBridge.Shutdown();
     }
 }

@@ -30,14 +30,17 @@ internal static class NetEaseSeekBridge
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpFramechanged = 0x0020;
     private const int GwlExStyle = -20;
+    private const long WsExTopmost = 0x00000008L;
     private const long WsExNoActivate = 0x08000000L;
     private const long WsExLayered = 0x00080000L;
     private const uint LwaAlpha = 0x00000002;
     private const uint LsfwLock = 1;
     private const uint LsfwUnlock = 2;
+    private static readonly IntPtr HwndTopmost = new(-1);
 
     private static readonly object Guard = new();
     private static GuardContext? activeContext;
+    private static bool isShutDown;
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr ShellExecuteW(
@@ -148,11 +151,24 @@ internal static class NetEaseSeekBridge
         // playCycle / playOneCycle / playRandom / playOrder. The client then
         // logs「播放模式切换」, which NetEasePlaybackLogReader reads back.
         var json = "{\"cmd\":\"mode\",\"value\":\"" + mode + "\"}";
-        // The switchPlayingMode saga needs a paintable window. When NetEase is
-        // already visible, do not empty its region for this command (the
-        // reference helper behaves the same way); fall back to the normal
-        // blinded guard when it is hidden/minimized.
-        return HasVisibleNetEaseWindow() ? TrySendDirect(json) : TrySend(json);
+        // The switchPlayingMode saga needs a paintable window. When NetEase was
+        // already genuinely visible (not merely ghosted by an active guard), do
+        // not empty its region for this command; fall back to the normal blinded
+        // guard when it is hidden/minimized.
+        bool sendDirect;
+        lock (Guard)
+        {
+            if (isShutDown)
+            {
+                return false;
+            }
+
+            sendDirect = activeContext is { } ctx
+                ? HasOriginallyVisibleMainWindow(ctx)
+                : HasVisibleNetEaseWindow();
+        }
+
+        return sendDirect ? TrySendDirect(json) : TrySend(json);
     }
 
     public static bool TryPlaySong(string songId)
@@ -204,6 +220,11 @@ internal static class NetEaseSeekBridge
 
         lock (Guard)
         {
+            if (isShutDown)
+            {
+                return false;
+            }
+
             var processIds = GetNetEaseProcessIds();
             if (processIds.Count == 0)
             {
@@ -269,9 +290,36 @@ internal static class NetEaseSeekBridge
 
     private static bool TrySendDirect(string json)
     {
+        lock (Guard)
+        {
+            if (isShutDown)
+            {
+                return false;
+            }
+        }
+
         var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
         var result = ShellExecuteW(IntPtr.Zero, "open", uri, null, null, 0);
         return result.ToInt64() > 32;
+    }
+
+    private static bool HasOriginallyVisibleMainWindow(GuardContext context)
+    {
+        lock (context.Sync)
+        {
+            foreach (var state in context.Windows.Values)
+            {
+                if (state.WasVisible
+                    && !state.WasIconic
+                    && !state.IsShadow
+                    && state.ClassName is "OrpheusBrowserHost" or "MiniPlayer")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool HasVisibleNetEaseWindow()
@@ -310,6 +358,27 @@ internal static class NetEaseSeekBridge
     {
         lock (Guard)
         {
+            if (activeContext is { } context)
+            {
+                RestoreAll(context);
+                activeContext = null;
+            }
+        }
+    }
+
+    public static void Reset()
+    {
+        lock (Guard)
+        {
+            isShutDown = false;
+        }
+    }
+
+    public static void Shutdown()
+    {
+        lock (Guard)
+        {
+            isShutDown = true;
             if (activeContext is { } context)
             {
                 RestoreAll(context);
@@ -370,15 +439,25 @@ internal static class NetEaseSeekBridge
     {
         foreach (var handle in EnumerateProcessWindows(context))
         {
+            var className = GetWindowClassName(handle);
+            if (IsDesktopLyricsClassName(className))
+            {
+                // Never blind or z-reorder NetEase's floating desktop lyrics overlay.
+                continue;
+            }
+
+            var exStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64();
             lock (context.Sync)
             {
                 context.Windows[handle] = new WindowState
                 {
+                    ClassName = className,
                     WasVisible = IsWindowVisible(handle),
                     WasIconic = IsIconic(handle),
-                    OriginalExStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64(),
+                    OriginalExStyle = exStyle,
+                    WasTopmost = (exStyle & WsExTopmost) != 0,
                     StyleCaptured = true,
-                    IsShadow = IsShadowClassName(GetWindowClassName(handle)),
+                    IsShadow = IsShadowClassName(className),
                 };
                 CaptureLayerState(context.Windows[handle], handle);
             }
@@ -389,6 +468,12 @@ internal static class NetEaseSeekBridge
     {
         foreach (var handle in EnumerateProcessWindows(context))
         {
+            var className = GetWindowClassName(handle);
+            if (IsDesktopLyricsClassName(className))
+            {
+                continue;
+            }
+
             lock (context.Sync)
             {
                 if (!context.Windows.ContainsKey(handle))
@@ -397,13 +482,16 @@ internal static class NetEaseSeekBridge
                     // not there before the seek. Treat it as originally hidden.
                     // Remember its original style so WS_EX_NOACTIVATE can be
                     // removed reliably.
+                    var exStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64();
                     context.Windows[handle] = new WindowState
                     {
+                        ClassName = className,
                         WasVisible = false,
                         WasIconic = false,
-                        OriginalExStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64(),
+                        OriginalExStyle = exStyle,
+                        WasTopmost = (exStyle & WsExTopmost) != 0,
                         StyleCaptured = true,
-                        IsShadow = IsShadowClassName(GetWindowClassName(handle)),
+                        IsShadow = IsShadowClassName(className),
                     };
                     CaptureLayerState(context.Windows[handle], handle);
                 }
@@ -490,7 +578,17 @@ internal static class NetEaseSeekBridge
                 continue;
             }
 
-            if ((!states.TryGetValue(handle, out var state) || (state.WasVisible && !state.WasIconic))
+            var className = states.TryGetValue(handle, out var knownState) && knownState.ClassName.Length > 0
+                ? knownState.ClassName
+                : GetWindowClassName(handle);
+            if (IsDesktopLyricsClassName(className))
+            {
+                continue;
+            }
+
+            var wasTopmost = knownState?.WasTopmost ?? ((GetWindowLongPtrW(handle, GwlExStyle).ToInt64() & WsExTopmost) != 0);
+            if (!wasTopmost
+                && (!states.TryGetValue(handle, out var state) || (state.WasVisible && !state.WasIconic))
                 && context.ForegroundBefore != IntPtr.Zero
                 && context.ForegroundBefore != handle
                 && IsWindow(context.ForegroundBefore)
@@ -523,7 +621,7 @@ internal static class NetEaseSeekBridge
             // their region instantly restores the white frame that the seek
             // show-effect had just revealed. Keep them muted permanently.
             var isShadow = (states.TryGetValue(handle, out var shadowState) && shadowState.IsShadow)
-                || IsShadowClassName(GetWindowClassName(handle));
+                || IsShadowClassName(className);
             if (!isShadow)
             {
                 SetWindowRgn(handle, IntPtr.Zero, true);
@@ -535,6 +633,11 @@ internal static class NetEaseSeekBridge
                 ghostState.GhostApplied = false;
             }
 
+            // SetWindowLongPtrW cannot restore WS_EX_TOPMOST on Win32; re-assert via SetWindowPos if needed.
+            if (wasTopmost && (GetWindowLongPtrW(handle, GwlExStyle).ToInt64() & WsExTopmost) == 0)
+            {
+                SetWindowPos(handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+            }
         }
 
         if (context.LockedForeground)
@@ -686,6 +789,9 @@ internal static class NetEaseSeekBridge
 
     private static bool IsShadowClassName(string name) =>
         name.Contains("Shadow", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDesktopLyricsClassName(string name) =>
+        string.Equals(name, "DesktopLyrics", StringComparison.Ordinal);
 
     private static void CaptureLayerState(WindowState state, IntPtr handle)
     {
@@ -862,9 +968,11 @@ internal static class NetEaseSeekBridge
 
     private sealed class WindowState
     {
+        public string ClassName = string.Empty;
         public bool WasVisible;
         public bool WasIconic;
         public long OriginalExStyle;
+        public bool WasTopmost;
         public bool StyleCaptured;
         public bool AddedNoActivate;
         public bool IsShadow;

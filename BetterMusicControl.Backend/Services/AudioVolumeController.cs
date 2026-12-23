@@ -30,10 +30,24 @@ internal sealed class AudioVolumeController
         CLSCTX_ALL = 0x17,
     }
 
+    private const uint DeviceStateActive = 0x00000001u;
+
     [ComImport]
     [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     private class MMDeviceEnumerator
     {
+    }
+
+    [ComImport]
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceCollection
+    {
+        [PreserveSig]
+        int GetCount(out uint pcDevices);
+
+        [PreserveSig]
+        int Item(uint nDevice, out IMMDevice ppDevice);
     }
 
     [ComImport]
@@ -42,7 +56,7 @@ internal sealed class AudioVolumeController
     private interface IMMDeviceEnumerator
     {
         [PreserveSig]
-        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out nint ppDevices);
+        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
 
         [PreserveSig]
         int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
@@ -244,6 +258,8 @@ internal sealed class AudioVolumeController
     {
         try
         {
+            var observedVolume = 0f;
+            var observedMute = false;
             if (TryWithApplicationSession(sourceAppUserModelId, volume =>
                 {
                     if (volume.GetMasterVolume(out var level) < 0)
@@ -251,12 +267,12 @@ internal sealed class AudioVolumeController
                         return false;
                     }
 
-                    LastObservedMute = volume.GetMute(out var muted) >= 0 && muted;
-                    LastObservedVolume = Math.Clamp(level, 0f, 1f) * 100f;
+                    observedMute = volume.GetMute(out var muted) >= 0 && muted;
+                    observedVolume = Math.Clamp(level, 0f, 1f) * 100f;
                     return true;
                 }))
             {
-                return (LastObservedVolume, LastObservedMute);
+                return (observedVolume, observedMute);
             }
 
             if (TryWithSystemVolume(volume =>
@@ -266,12 +282,12 @@ internal sealed class AudioVolumeController
                         return false;
                     }
 
-                    LastObservedMute = volume.GetMute(out var muted) >= 0 && muted;
-                    LastObservedVolume = Math.Clamp(level, 0f, 1f) * 100f;
+                    observedMute = volume.GetMute(out var muted) >= 0 && muted;
+                    observedVolume = Math.Clamp(level, 0f, 1f) * 100f;
                     return true;
                 }))
             {
-                return (LastObservedVolume, LastObservedMute);
+                return (observedVolume, observedMute);
             }
         }
         catch
@@ -348,63 +364,96 @@ internal sealed class AudioVolumeController
         }
     }
 
-    private float LastObservedVolume;
-    private bool LastObservedMute;
-
     private static bool TryWithApplicationSession(string? sourceAppUserModelId, Func<ISimpleAudioVolume, bool> action)
     {
         var owned = new List<object>();
         try
         {
-            var enumerator = new MMDeviceEnumerator();
-            owned.Add(enumerator);
-            if (((IMMDeviceEnumerator)enumerator).GetDefaultAudioEndpoint(
-                    EDataFlow.eRender,
-                    ERole.eMultimedia,
-                    out var device) < 0
-                || device is null)
+            var enumeratorObject = new MMDeviceEnumerator();
+            owned.Add(enumeratorObject);
+            var enumerator = (IMMDeviceEnumerator)enumeratorObject;
+
+            var endpoints = new List<IMMDevice>();
+            string? defaultId = null;
+            if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out var defaultDevice) >= 0
+                && defaultDevice is not null)
             {
-                return false;
+                owned.Add(defaultDevice);
+                endpoints.Add(defaultDevice);
+                if (defaultDevice.GetId(out var id) >= 0)
+                {
+                    defaultId = id;
+                }
             }
 
-            owned.Add(device);
-            var iid = typeof(IAudioSessionManager2).GUID;
-            if (device.Activate(ref iid, CLSCTX.CLSCTX_ALL, 0, out var managerObject) < 0
-                || managerObject is not IAudioSessionManager2 manager)
+            // Also inspect secondary active render devices in case the player is routed
+            // to headphones/virtual cable in Windows per-app audio settings.
+            if (enumerator.EnumAudioEndpoints(EDataFlow.eRender, DeviceStateActive, out var collection) >= 0
+                && collection is not null)
             {
-                return false;
-            }
+                owned.Add(collection);
+                if (collection.GetCount(out var deviceCount) >= 0)
+                {
+                    for (uint d = 0; d < deviceCount; d++)
+                    {
+                        if (collection.Item(d, out var extraDevice) < 0 || extraDevice is null)
+                        {
+                            continue;
+                        }
 
-            owned.Add(managerObject);
-            if (manager.GetSessionEnumerator(out var sessions) < 0
-                || sessions is null)
-            {
-                return false;
-            }
+                        owned.Add(extraDevice);
+                        if (defaultId is not null
+                            && extraDevice.GetId(out var extraId) >= 0
+                            && string.Equals(defaultId, extraId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
 
-            owned.Add(sessions);
-            if (sessions.GetCount(out var count) < 0 || count <= 0)
-            {
-                return false;
+                        endpoints.Add(extraDevice);
+                    }
+                }
             }
 
             var candidates = new List<IAudioSessionControl2>();
-            for (var i = 0; i < count; i++)
+            foreach (var device in endpoints)
             {
-                if (sessions.GetSession(i, out var session) < 0 || session is null)
+                var iid = typeof(IAudioSessionManager2).GUID;
+                if (device.Activate(ref iid, CLSCTX.CLSCTX_ALL, 0, out var managerObject) < 0
+                    || managerObject is not IAudioSessionManager2 manager)
                 {
                     continue;
                 }
 
-                owned.Add(session);
-                if (session.GetProcessId(out var processId) < 0
-                    || processId == 0
-                    || !MatchesProcess(processId, sourceAppUserModelId))
+                owned.Add(managerObject);
+                if (manager.GetSessionEnumerator(out var sessions) < 0
+                    || sessions is null)
                 {
                     continue;
                 }
 
-                candidates.Add(session);
+                owned.Add(sessions);
+                if (sessions.GetCount(out var count) < 0 || count <= 0)
+                {
+                    continue;
+                }
+
+                for (var i = 0; i < count; i++)
+                {
+                    if (sessions.GetSession(i, out var session) < 0 || session is null)
+                    {
+                        continue;
+                    }
+
+                    owned.Add(session);
+                    if (session.GetProcessId(out var processId) < 0
+                        || processId == 0
+                        || !MatchesProcess(processId, sourceAppUserModelId))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add(session);
+                }
             }
 
             // Prefer an active audio session; fall back to any matching one.
@@ -483,6 +532,11 @@ internal sealed class AudioVolumeController
         }
     }
 
+    private static readonly HashSet<string> GenericAumidTokens = new(StringComparer.Ordinal)
+    {
+        "app", "exe", "com", "org", "net", "inc", "corp", "ltd", "microsoft", "windows", "client", "desktop",
+    };
+
     private static bool MatchesProcess(uint processId, string? sourceAppUserModelId)
     {
         try
@@ -490,7 +544,6 @@ internal sealed class AudioVolumeController
             using var process = Process.GetProcessById((int)processId);
             var processName = process.ProcessName.ToLowerInvariant();
             var source = (sourceAppUserModelId ?? string.Empty).ToLowerInvariant();
-            var sourceName = Path.GetFileNameWithoutExtension(source);
 
             if (source.Contains("cloudmusic") || source.Contains("netease"))
             {
@@ -507,8 +560,52 @@ internal sealed class AudioVolumeController
                 return processName.Contains("qqmusic");
             }
 
-            return sourceName.Length >= 3
-                && (processName.Contains(sourceName) || sourceName.Contains(processName));
+            if (source.Contains("zunemusic"))
+            {
+                return processName.Contains("mediaplayer") || processName.Contains("music.ui") || processName.Contains("zunemusic");
+            }
+
+            // Handle both win32 paths/names and packaged MSIX/UWP AUMIDs
+            // (e.g. "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App").
+            var packagePart = source;
+            var bangIdx = packagePart.IndexOf('!');
+            var appTail = bangIdx >= 0 ? packagePart[(bangIdx + 1)..] : string.Empty;
+            if (bangIdx >= 0)
+            {
+                packagePart = packagePart[..bangIdx];
+            }
+
+            var underscoreIdx = packagePart.IndexOf('_');
+            if (underscoreIdx > 0)
+            {
+                packagePart = packagePart[..underscoreIdx];
+            }
+
+            if (bangIdx < 0)
+            {
+                var sourceName = Path.GetFileNameWithoutExtension(source);
+                if (sourceName.Length >= 3
+                    && !GenericAumidTokens.Contains(sourceName)
+                    && (processName.Contains(sourceName) || sourceName.Contains(processName)))
+                {
+                    return true;
+                }
+            }
+
+            foreach (var rawToken in (packagePart + "." + appTail).Split(['.', '/', '\\', '-'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (rawToken.Length < 4 || GenericAumidTokens.Contains(rawToken))
+                {
+                    continue;
+                }
+
+                if (processName.Length >= 3 && (processName.Contains(rawToken) || rawToken.Contains(processName)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
         catch
         {

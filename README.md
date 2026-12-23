@@ -20,8 +20,9 @@
 **BetterMusicControl** 通过 Windows 系统媒体传输控件（SMTC）与本机音频会话接口，让你无需切出游戏即可控制电脑上的音乐播放器并查看实时歌词。
 
 - 独立 Dalamud 插件，无 Daily Routines 或其他前置依赖
-- 悬停展开控制面板，移出自动切换为歌词视图
-- 浅色 / 暗夜双主题，背景取色自当前专辑封面
+- 悬停展开控制面板，移出自动切换为歌词视图，并支持迷你旋转黑胶收起模式与分离式播放列表悬浮窗
+- 内置 8 套个性皮肤（浅色磨砂、暗夜黑胶、极简透明歌词、网易云红黑、「星梦哈基米」「深海鲸语」「小克小克」二次元主题及自定义配色）
+- 高精度 3× 超采样矢量文字渲染（支持圆润描边）与 1:1 高清矢量图标，适配 1080p / 2K / 4K 与高全局字体缩放
 - 支持过场动画、GPose、隐藏界面（ScrollLock）及战斗中自动隐藏
 - 仅通过 Windows SMTC / Core Audio / 播放器公开协议通信，不读取游戏内存，不模拟键鼠输入
 
@@ -77,4 +78,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-plugin.ps1
 
 - 原版概念与早期模块实现：**ikroas**
 - 独立插件重构与维护：[XiaoziTAT](https://github.com/XiaoziTAT)
+- 优化建议与贡献：[QianChangUwU](https://github.com/QianChangUwU)
 - 本项目使用 [MIT License](LICENSE) 开源。

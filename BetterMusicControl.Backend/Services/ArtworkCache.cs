@@ -17,13 +17,15 @@ internal sealed class ArtworkCache
 
     private readonly Dictionary<string, Vector4> accentCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object accentGate = new();
-    private bool trimRequested;
+    private int trimRequested;
 
     public ArtworkCache(string cacheDirectory)
     {
         CacheDirectory = cacheDirectory;
         Directory.CreateDirectory(cacheDirectory);
-        TrimCache();
+        // Defer initial directory scan/trim to the background refresh thread
+        // instead of stalling the main game thread during plugin load.
+        Interlocked.Exchange(ref trimRequested, 1);
     }
 
     public string CacheDirectory { get; }
@@ -95,7 +97,7 @@ internal sealed class ArtworkCache
             }
 
             Touch(path);
-            trimRequested = true;
+            Interlocked.Exchange(ref trimRequested, 1);
 
             return path;
         }
@@ -172,12 +174,11 @@ internal sealed class ArtworkCache
 
     public void TrimIfNeeded(string? activeCoverPath = null, string? previousCoverPath = null)
     {
-        if (!trimRequested)
+        if (Interlocked.Exchange(ref trimRequested, 0) == 0)
         {
             return;
         }
 
-        trimRequested = false;
         TrimCache(activeCoverPath, previousCoverPath);
     }
 

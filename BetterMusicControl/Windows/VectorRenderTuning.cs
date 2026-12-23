@@ -1,0 +1,115 @@
+using System.Numerics;
+using BetterMusicControl.Core;
+
+namespace BetterMusicControl.Windows;
+
+internal readonly record struct ResolvedVectorTuning(
+    float TextSharpness,
+    float OutlineThicknessPx,
+    bool AutoOutlineColor,
+    Vector4 CustomOutlineColor,
+    float ShadowOpacity,
+    float IconSharpness,
+    string Summary);
+
+/// <summary>
+/// Resolves optimal vector text & icon rendering parameters automatically from the
+/// current theme surface, background opacity, viewport resolution (1080p / 2K / 4K),
+/// and actual target pixel size when VectorRenderAutoTune is enabled.
+/// </summary>
+internal static class VectorRenderTuning
+{
+    public static bool IsDarkThemeSurface(Configuration config) => config.ThemeStyle switch
+    {
+        OverlayThemeStyle.Dark or OverlayThemeStyle.DeepSeekWhale => true,
+        OverlayThemeStyle.Light or OverlayThemeStyle.GeminiAnime or OverlayThemeStyle.ClaudeOjousama => false,
+        OverlayThemeStyle.Custom or OverlayThemeStyle.TransparentLyric or OverlayThemeStyle.NetEaseRed =>
+            (config.CustomBackgroundColor.X * 0.2126f
+             + config.CustomBackgroundColor.Y * 0.7152f
+             + config.CustomBackgroundColor.Z * 0.0722f) < 0.52f,
+        _ => false,
+    };
+
+    public static ResolvedVectorTuning Resolve(
+        Configuration config,
+        bool isDarkSurface,
+        float fontSizePx,
+        float viewportHeight)
+    {
+        if (!config.VectorRenderAutoTune)
+        {
+            var manualSharp = Math.Clamp(config.VectorTextSharpness, 0.85f, 1.50f);
+            var manualOutline = Math.Clamp(config.TextOutlineThickness, 0f, 3f);
+            var manualShadow = config.TextShadow ? Math.Clamp(config.TextShadowOpacity, 0.1f, 1f) : 0f;
+            var manualIconSharp = Math.Clamp(manualSharp + 0.06f, 0.90f, 1.50f);
+            return new ResolvedVectorTuning(
+                manualSharp,
+                manualOutline,
+                config.TextOutlineAutoColor,
+                config.TextOutlineColor,
+                manualShadow,
+                manualIconSharp,
+                $"手动模式 · 锐度 {manualSharp:F2} · 描边 {manualOutline:F2} px");
+        }
+
+        var (resLabel, resSharpDelta, iconResDelta) = viewportHeight switch
+        {
+            >= 1800f => ("4K", -0.04f, -0.04f),
+            >= 1300f => ("2K", 0.00f, 0.00f),
+            _ => ("1080p", 0.04f, 0.05f),
+        };
+
+        var isTransparent = config.ThemeStyle == OverlayThemeStyle.TransparentLyric
+            || config.BackgroundOpacity < 0.35f;
+        var isTranslucent = !isTransparent && config.BackgroundOpacity < 0.68f;
+
+        var baseSharp = isTransparent
+            ? 1.16f
+            : isDarkSurface
+                ? 1.12f
+                : 1.22f;
+
+        var sizeDelta = fontSizePx <= 15f
+            ? 0.05f
+            : fontSizePx >= 26f
+                ? -0.04f
+                : 0f;
+
+        var textSharpness = Math.Clamp(MathF.Round(baseSharp + resSharpDelta + sizeDelta, 2), 1.02f, 1.38f);
+
+        float outlinePx;
+        float shadowOpacity;
+        string sceneLabel;
+        if (isTransparent)
+        {
+            outlinePx = Math.Clamp(MathF.Round(fontSizePx * 0.075f, 2), 1.15f, 2.05f);
+            shadowOpacity = MathF.Max(config.TextShadow ? config.TextShadowOpacity : 0f, 0.62f);
+            sceneLabel = "透明歌词";
+        }
+        else if (isTranslucent)
+        {
+            outlinePx = Math.Clamp(MathF.Round(fontSizePx * 0.032f, 2), 0.40f, 0.75f);
+            shadowOpacity = config.TextShadow ? config.TextShadowOpacity : 0.25f;
+            sceneLabel = "半透卡片";
+        }
+        else
+        {
+            outlinePx = 0.00f;
+            shadowOpacity = config.TextShadow ? config.TextShadowOpacity : 0f;
+            sceneLabel = isDarkSurface ? "深色卡片" : "浅色卡片";
+        }
+
+        var iconBaseSharp = isDarkSurface || isTransparent ? 1.16f : 1.26f;
+        var iconSharpness = Math.Clamp(MathF.Round(iconBaseSharp + iconResDelta, 2), 1.05f, 1.42f);
+
+        var summary = $"当前自动适配：{resLabel} · {sceneLabel} · 文字锐度 {textSharpness:F2} · 描边 {outlinePx:F2} px · 图标锐度 {iconSharpness:F2}";
+        return new ResolvedVectorTuning(
+            textSharpness,
+            outlinePx,
+            AutoOutlineColor: true,
+            config.TextOutlineColor,
+            shadowOpacity,
+            iconSharpness,
+            summary);
+    }
+}

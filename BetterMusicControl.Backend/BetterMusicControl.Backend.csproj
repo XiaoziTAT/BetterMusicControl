@@ -8,9 +8,10 @@
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <LangVersion>preview</LangVersion>
+        <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
         <AssemblyName>BetterMusicControl.Backend</AssemblyName>
         <RootNamespace>BetterMusicControl.Backend</RootNamespace>
-        <Version>1.1.0.0</Version>
+        <Version>1.1.0.1</Version>
         <Deterministic>true</Deterministic>
         <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
         <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>

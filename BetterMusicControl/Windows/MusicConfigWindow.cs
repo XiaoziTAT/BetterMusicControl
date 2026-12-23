@@ -1,6 +1,7 @@
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 
@@ -11,6 +12,7 @@ internal sealed class MusicConfigWindow : Window
     private static readonly Vector4 AccentGreen = new(0.10f, 0.78f, 0.46f, 1f);
     private static readonly Vector4 AccentStarlight = new(0.49f, 0.41f, 0.88f, 1f);
     private static readonly Vector4 AccentOcean = new(0.18f, 0.68f, 0.96f, 1f);
+    private static readonly Vector4 AccentClaude = new(0.91f, 0.50f, 0.23f, 1f);
     private static readonly Vector4 WarnColor = new(1f, 0.62f, 0.36f, 1f);
     private static readonly Vector4 ErrorColor = new(1f, 0.48f, 0.44f, 1f);
 
@@ -22,6 +24,17 @@ internal sealed class MusicConfigWindow : Window
     private string? cachedSystemFontResolved;
     private string cachedCustomFontPath = string.Empty;
     private bool cachedCustomFontValid;
+    private Vector2 lastWindowPos;
+    private Vector2 lastWindowSize;
+
+    public bool ContainsScreenPoint(Vector2 pt) =>
+        IsOpen
+        && lastWindowSize.X > 1f
+        && lastWindowSize.Y > 1f
+        && pt.X >= lastWindowPos.X
+        && pt.X <= lastWindowPos.X + lastWindowSize.X
+        && pt.Y >= lastWindowPos.Y
+        && pt.Y <= lastWindowPos.Y + lastWindowSize.Y;
 
     public MusicConfigWindow(Plugin plugin)
         : base("BetterMusicControl · 设置###BetterMusicControlConfig")
@@ -47,6 +60,8 @@ internal sealed class MusicConfigWindow : Window
 
     public override void Draw()
     {
+        lastWindowPos = ImGui.GetWindowPos();
+        lastWindowSize = ImGui.GetWindowSize();
         var config = plugin.Config;
         if (pendingColorSave && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
         {
@@ -110,6 +125,7 @@ internal sealed class MusicConfigWindow : Window
         var isDarkSkin = config.ThemeStyle == OverlayThemeStyle.Dark;
         var isGeminiSkin = config.ThemeStyle == OverlayThemeStyle.GeminiAnime;
         var isDeepSeekSkin = config.ThemeStyle == OverlayThemeStyle.DeepSeekWhale;
+        var isClaudeSkin = config.ThemeStyle == OverlayThemeStyle.ClaudeOjousama;
         var isTransparentSkin = config.ThemeStyle == OverlayThemeStyle.TransparentLyric;
         var isNetEaseSkin = config.ThemeStyle == OverlayThemeStyle.NetEaseRed;
         var isCustomSkin = config.ThemeStyle == OverlayThemeStyle.Custom;
@@ -169,6 +185,18 @@ internal sealed class MusicConfigWindow : Window
         {
             config.ThemeStyle = OverlayThemeStyle.Custom;
             ApplySkinChange();
+        }
+
+        ImGui.SameLine();
+        if (DrawSkinButton("小克小克###SkinClaude", isClaudeSkin, AccentClaude))
+        {
+            config.ApplyClaudeOjousamaPreset();
+            ApplySkinChange();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("午后茶会：象牙白瓷卡片配蕾丝裙边和黑色领结，橙色花饰缓缓旋转，进度条换成橙金缎带。\n大小姐会趴在播放器顶上看书，收起成黑胶时就坐在唱片上喝茶。");
         }
 
         ImGui.Spacing();
@@ -342,11 +370,13 @@ internal sealed class MusicConfigWindow : Window
             var customPath = config.CustomFontPath;
             if (ImGui.InputTextWithHint("字体文件完整路径###CustomFontPath", @"例如：C:\Windows\Fonts\msyh.ttc 或自定义 .ttf / .otf", ref customPath, 512))
             {
-                config.CustomFontPath = customPath.Trim();
+                // Keep raw input while typing so spaces inside directory names are not stripped mid-keystroke.
+                config.CustomFontPath = customPath;
             }
 
             if (ImGui.IsItemDeactivatedAfterEdit())
             {
+                config.CustomFontPath = OverlayFontManager.NormalizeFontPath(config.CustomFontPath);
                 RefreshCustomFontValidation(config.CustomFontPath);
                 plugin.SaveConfig();
                 plugin.RequestFontRebuild(immediate: true);
@@ -355,9 +385,10 @@ internal sealed class MusicConfigWindow : Window
             ImGui.SameLine();
             if (ImGui.Button("应用###ApplyCustomFont"))
             {
+                config.CustomFontPath = OverlayFontManager.NormalizeFontPath(config.CustomFontPath);
                 RefreshCustomFontValidation(config.CustomFontPath);
                 plugin.SaveConfig();
-                plugin.RequestFontRebuild(immediate: true);
+                plugin.RequestFontRebuild(immediate: true, forceReload: true);
             }
 
             if (!string.Equals(cachedCustomFontPath, config.CustomFontPath, StringComparison.Ordinal))
@@ -385,60 +416,200 @@ internal sealed class MusicConfigWindow : Window
 
         ImGui.TextUnformatted("字号与整体缩放");
 
-        var uiScalePct = config.UiScale * 100f;
-        if (ImGui.SliderFloat("整体界面缩放###UiScale", ref uiScalePct, 75f, 160f, "%.0f%%"))
+        var autoLayout = config.AutoLayoutSizing;
+        if (ImGui.Checkbox("自动调整###AutoLayoutSizing", ref autoLayout))
         {
-            config.UiScale = Math.Clamp(MathF.Round(uiScalePct) / 100f, 0.75f, 1.60f);
-            plugin.OverlayWindow.RequestSizeApply();
-            plugin.PlaylistWindow.RequestSizeApply();
-            plugin.RequestFontRebuild();
-        }
-
-        if (ImGui.IsItemDeactivatedAfterEdit())
-        {
+            config.AutoLayoutSizing = autoLayout;
             plugin.SaveConfig();
-            plugin.RequestFontRebuild(immediate: true);
+            if (autoLayout)
+            {
+                plugin.ApplyAdaptiveLayoutIfNeeded(force: true);
+            }
         }
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("2K / 4K 显示器推荐适当调大（如 115%–135%），文字与图标会按目标像素 1:1 重新光栅化，绝不发虚。");
+            ImGui.SetTooltip("根据当前游戏分辨率、显示器 DPI 与 Dalamud 全局字体缩放倍率，\n自动计算并应用协调的界面缩放、主文字、副文字与播放列表字号；取消勾选即可恢复手动调节。");
         }
 
-        var primarySize = config.PrimaryFontSize;
-        if (ImGui.SliderFloat("主文字字号（歌名 / 歌词）###PrimaryFontSize", ref primarySize, 13f, 36f, "%.0f px"))
+        if (config.AutoLayoutSizing)
         {
-            config.PrimaryFontSize = Math.Clamp(MathF.Round(primarySize), 13f, 36f);
-            plugin.RequestFontRebuild();
+            var summary = string.IsNullOrEmpty(plugin.LastAdaptiveLayoutSummary)
+                ? AdaptiveLayoutEngine.Compute(ImGui.GetMainViewport().Size, ImGuiHelpers.GlobalScale, config.ThemeStyle).Summary
+                : plugin.LastAdaptiveLayoutSummary;
+            ImGui.TextDisabled(summary);
         }
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
+        using (ImRaii.Disabled(config.AutoLayoutSizing))
         {
-            plugin.SaveConfig();
-            plugin.RequestFontRebuild(immediate: true);
-        }
+            var uiScalePct = config.UiScale * 100f;
+            if (ImGui.SliderFloat("整体界面缩放###UiScale", ref uiScalePct, 75f, 160f, "%.0f%%"))
+            {
+                config.UiScale = Math.Clamp(MathF.Round(uiScalePct) / 100f, 0.75f, 1.60f);
+                plugin.OverlayWindow.RequestSizeApply();
+                plugin.PlaylistWindow.RequestSizeApply();
+                plugin.RequestFontRebuild();
+            }
 
-        var secondarySize = config.SecondaryFontSize;
-        if (ImGui.SliderFloat("副文字字号（歌手 / 歌单）###SecondaryFontSize", ref secondarySize, 10f, 24f, "%.0f px"))
-        {
-            config.SecondaryFontSize = Math.Clamp(MathF.Round(secondarySize), 10f, 24f);
-            plugin.RequestFontRebuild();
-        }
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                plugin.SaveConfig();
+                plugin.RequestFontRebuild(immediate: true);
+            }
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
-        {
-            plugin.SaveConfig();
-            plugin.RequestFontRebuild(immediate: true);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            {
+                ImGui.SetTooltip("2K / 4K 显示器推荐适当调大（如 115%–135%），文字与图标会按目标像素 1:1 重新光栅化，绝不发虚。");
+            }
+
+            var primarySize = config.PrimaryFontSize;
+            if (ImGui.SliderFloat("主文字字号（歌名 / 歌词）###PrimaryFontSize", ref primarySize, 13f, 36f, "%.0f px"))
+            {
+                config.PrimaryFontSize = Math.Clamp(MathF.Round(primarySize), 13f, 36f);
+                plugin.RequestFontRebuild();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                plugin.SaveConfig();
+                plugin.RequestFontRebuild(immediate: true);
+            }
+
+            var secondarySize = config.SecondaryFontSize;
+            if (ImGui.SliderFloat("副文字字号（歌手 / 计时）###SecondaryFontSize", ref secondarySize, 10f, 24f, "%.0f px"))
+            {
+                config.SecondaryFontSize = Math.Clamp(MathF.Round(secondarySize), 10f, 24f);
+                plugin.RequestFontRebuild();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                plugin.SaveConfig();
+                plugin.RequestFontRebuild(immediate: true);
+            }
+
+            var playlistSize = config.PlaylistFontSize;
+            if (ImGui.SliderFloat("播放列表字号（自动调整行高与显示首数）###PlaylistFontSize", ref playlistSize, 11f, 26f, "%.0f px"))
+            {
+                config.PlaylistFontSize = Math.Clamp(MathF.Round(playlistSize), 11f, 26f);
+                plugin.RequestFontRebuild();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                plugin.SaveConfig();
+                plugin.RequestFontRebuild(immediate: true);
+            }
+
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            {
+                ImGui.SetTooltip("独立调节播放列表的歌名与歌手字号；调大时会自动加高每行空间并减少同屏曲目数，避免文字拥挤或重叠。");
+            }
         }
 
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
+        var useVectorMode = config.UseVectorTextRenderer;
+        if (ImGui.Checkbox("高精度矢量超采样渲染模式###UseVectorSupersampling", ref useVectorMode))
+        {
+            config.UseVectorTextRenderer = useVectorMode;
+            config.UseVectorIconRenderer = useVectorMode;
+            plugin.SaveConfig();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("开启3x超采样矢量文字渲染与高清矢量图标渲染");
+        }
+
+        if (config.UseVectorTextRenderer)
+        {
+            var autoTune = config.VectorRenderAutoTune;
+            if (ImGui.Checkbox("智能调整###VectorAutoTune", ref autoTune))
+            {
+                config.VectorRenderAutoTune = autoTune;
+                plugin.SaveConfig();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("开启后将根据当前屏幕分辨率、浅色/深色皮肤、背景不透明度与字号，\n自动计算最佳边缘锐度、图标清晰度与圆润描边厚度。");
+            }
+
+            if (config.FontSource == OverlayFontSource.GameAxis)
+            {
+                ImGui.TextColored(WarnColor, "提示：游戏内置字体（Axis）仅走卫月原生渲染；切换为思源黑体 / 系统字体 / 自定义字体即可启用矢量文字。");
+            }
+
+            if (config.VectorRenderAutoTune)
+            {
+                var previewTuning = VectorRenderTuning.Resolve(
+                    config,
+                    VectorRenderTuning.IsDarkThemeSurface(config),
+                    MathF.Round(config.PrimaryFontSize * config.UiScale),
+                    ImGui.GetMainViewport().Size.Y);
+                ImGui.TextDisabled(previewTuning.Summary);
+            }
+            else
+            {
+                var sharpness = config.VectorTextSharpness;
+                if (ImGui.SliderFloat("矢量边缘锐度###VectorSharpness", ref sharpness, 0.85f, 1.50f, "%.2f"))
+                {
+                    config.VectorTextSharpness = Math.Clamp(MathF.Round(sharpness, 2), 0.85f, 1.50f);
+                }
+
+                SaveAfterEdit();
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip("同时作用于矢量文字与矢量图标；调高可让浅色背景或高分屏下的细笔画更扎实（默认 1.15）。");
+                }
+
+                if (config.FontSource != OverlayFontSource.GameAxis)
+                {
+                    var outlinePx = config.TextOutlineThickness;
+                    if (ImGui.SliderFloat("真矢量圆润描边厚度###OutlineThickness", ref outlinePx, 0.00f, 3.00f, "%.2f px"))
+                    {
+                        config.TextOutlineThickness = Math.Clamp(MathF.Round(outlinePx, 2), 0f, 3f);
+                    }
+
+                    SaveAfterEdit();
+                    if (ImGui.IsItemHovered())
+                    {
+                        ImGui.SetTooltip("拖到 0.00 px 关闭描边；透明桌面歌词推荐 1.20–2.00 px，卡片皮肤按需 0.00–1.00 px。");
+                    }
+
+                    if (config.TextOutlineThickness > 0.01f)
+                    {
+                        var autoColor = config.TextOutlineAutoColor;
+                        if (ImGui.Checkbox("自动对比色描边（浅字配深边 / 深字配浅边）###OutlineAutoColor", ref autoColor))
+                        {
+                            config.TextOutlineAutoColor = autoColor;
+                            plugin.SaveConfig();
+                        }
+
+                        if (!config.TextOutlineAutoColor)
+                        {
+                            var col = config.TextOutlineColor;
+                            if (ImGui.ColorEdit4("自定义描边颜色###OutlineColor", ref col, ImGuiColorEditFlags.AlphaBar))
+                            {
+                                config.TextOutlineColor = col;
+                                pendingColorSave = true;
+                            }
+
+                            SaveAfterEdit();
+                        }
+                    }
+                }
+            }
+        }
+
+        ImGui.Spacing();
         ImGui.TextUnformatted("可读性增强");
 
         var textShadow = config.TextShadow;
-        if (ImGui.Checkbox("开启文字投影（低背景透明度时强烈推荐）###TextShadow", ref textShadow))
+        if (ImGui.Checkbox("开启文字柔和投影 / 外发光（低背景透明度时强烈推荐）###TextShadow", ref textShadow))
         {
             config.TextShadow = textShadow;
             plugin.SaveConfig();
@@ -461,8 +632,17 @@ internal sealed class MusicConfigWindow : Window
             config.FontSource = OverlayFontSource.NotoSansCjkMedium;
             config.PrimaryFontSize = 21f;
             config.SecondaryFontSize = 14f;
+            config.PlaylistFontSize = 15f;
             config.UiScale = 1.0f;
-            config.TextShadow = false;
+            config.AutoLayoutSizing = false;
+            config.UseVectorTextRenderer = true;
+            config.UseVectorIconRenderer = true;
+            config.VectorRenderAutoTune = true;
+            config.VectorTextSharpness = 1.15f;
+            config.TextOutlineThickness = config.ThemeStyle == OverlayThemeStyle.TransparentLyric ? 1.50f : 0.0f;
+            config.TextOutlineAutoColor = true;
+            config.TextOutlineColor = new Vector4(0.04f, 0.05f, 0.08f, 0.92f);
+            config.TextShadow = config.ThemeStyle == OverlayThemeStyle.TransparentLyric;
             config.TextShadowOpacity = 0.55f;
             plugin.SaveConfig();
             plugin.OverlayWindow.RequestSizeApply();
@@ -623,15 +803,15 @@ internal sealed class MusicConfigWindow : Window
             plugin.SaveConfig();
         }
 
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip("开启后每次点歌单按钮会自动贴靠在主播放器正下方（靠屏底时自动弹到上方），仍可随时拖动移走。");
-        }
-
         var closeOutside = config.PlaylistCloseOnOutsideClick;
         if (ImGui.Checkbox("点击窗口外部时自动关闭歌单###PlaylistCloseOutside", ref closeOutside))
         {
             config.PlaylistCloseOnOutsideClick = closeOutside;
+            if (closeOutside)
+            {
+                plugin.PlaylistWindow.ArmOutsideClickGuard();
+            }
+
             plugin.SaveConfig();
         }
 
@@ -693,17 +873,6 @@ internal sealed class MusicConfigWindow : Window
 
     private void DrawPlayerTab(Configuration config)
     {
-        ImGui.TextUnformatted("Windows 媒体运行库");
-        DrawDependencyStatus("WinRT.Runtime.dll", EmbeddedDependencies.IsDependencyReady("WinRT.Runtime"));
-        DrawDependencyStatus(
-            "Microsoft.Windows.SDK.NET.dll",
-            EmbeddedDependencies.IsDependencyReady("Microsoft.Windows.SDK.NET"));
-        ImGui.TextDisabled("缺失时会自动下载一次，校验后保存到插件配置目录。");
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
         ImGui.TextUnformatted("播放器与同步");
 
         using (var combo = ImRaii.Combo("优先播放器###PreferredPlayer", PlayerOption.GetDisplayName(config.PreferredPlayer)))
@@ -755,13 +924,6 @@ internal sealed class MusicConfigWindow : Window
         {
             ImGui.TextDisabled("等待 Windows 媒体会话（请在播放器设置中开启 SMTC）…");
         }
-    }
-
-    private static void DrawDependencyStatus(string fileName, bool ready)
-    {
-        ImGui.TextUnformatted(fileName + "：");
-        ImGui.SameLine();
-        ImGui.TextColored(ready ? AccentGreen : ErrorColor, ready ? "已就绪" : "未就绪");
     }
 
     private void ApplySkinChange()

@@ -11,12 +11,15 @@ namespace BetterMusicControl.Services;
 /// are coalesced per track and run in the background; a network failure simply
 /// leaves the UI showing the track title and artist.
 /// </summary>
-internal sealed class LyricsProvider
+internal sealed class LyricsProvider : IDisposable
 {
-    private static readonly HttpClient Http = CreateHttpClient();
-    private static readonly SemaphoreSlim HttpGate = new(1, 1);
-    private static DateTime lastHttpAtUtc = DateTime.MinValue;
     private static readonly TimeSpan HttpSpacing = TimeSpan.FromMilliseconds(300);
+
+    private readonly HttpClient http = CreateHttpClient();
+    private readonly SemaphoreSlim httpGate = new(1, 1);
+    private readonly CancellationTokenSource disposeCts = new();
+    private DateTime lastHttpAtUtc = DateTime.MinValue;
+    private int disposed;
 
     private const string SearchEndpoint =
         "https://music.163.com/api/search/get?s={0}&type=1&limit=8&offset=0";
@@ -47,7 +50,7 @@ internal sealed class LyricsProvider
 
     public void Request(string? title, string? artist)
     {
-        if (string.IsNullOrWhiteSpace(title))
+        if (Volatile.Read(ref disposed) != 0 || string.IsNullOrWhiteSpace(title))
         {
             return;
         }
@@ -76,6 +79,11 @@ internal sealed class LyricsProvider
 
     public void RequestBySongId(string songId, string? title, string? artist)
     {
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(title)
             || string.IsNullOrWhiteSpace(songId)
             || !songId.All(char.IsDigit))
@@ -147,6 +155,139 @@ internal sealed class LyricsProvider
         }
     }
 
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            disposeCts.Cancel();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            http.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task<(LyricTrack? Track, TimeSpan? Duration)> SearchLyricsByMetadataAsync(
+        string title,
+        string artist,
+        CancellationToken token)
+    {
+        LyricTrack? track = null;
+        TimeSpan? metadataDuration = null;
+        var queries = new[]
+        {
+            title + " " + artist,
+            title,
+        };
+        var candidates = new Dictionary<long, (int Score, bool ArtistMatch, int DurationMs)>();
+        var anySearchAnswered = false;
+        foreach (var rawQuery in queries)
+        {
+            var query = Uri.EscapeDataString(rawQuery.Trim());
+            foreach (var template in new[] { SearchEndpoint, CloudSearchEndpoint })
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var searchUrl = string.Format(CultureInfo.InvariantCulture, template, query);
+                    var json = await GetStringLimitedAsync(searchUrl, token).ConfigureAwait(false);
+                    anySearchAnswered = true;
+                    var parsed = PickSongs(json, title, artist);
+                    if (parsed.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    foreach (var (songId, score, artistMatch, durationMs) in parsed.Take(10))
+                    {
+                        if (!candidates.TryGetValue(songId, out var existing)
+                            || (artistMatch && !existing.ArtistMatch)
+                            || (artistMatch == existing.ArtistMatch && score > existing.Score))
+                        {
+                            candidates[songId] = (score, artistMatch, durationMs);
+                        }
+                    }
+
+                    break;
+                }
+                catch (Exception)
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                }
+            }
+        }
+
+        // Try all artist-matched songs (from both search variants) before
+        // title-only covers. NetEase often returns unrelated covers first
+        // for a long "title + artist" query.
+        var ordered = candidates
+            .OrderByDescending(item => item.Value.ArtistMatch)
+            .ThenByDescending(item => item.Value.Score)
+            .ThenBy(item => item.Key)
+            .ToList();
+        var durationEntry = ordered.FirstOrDefault(item => item.Value.ArtistMatch && item.Value.DurationMs > 0);
+        if (durationEntry.Value.DurationMs <= 0)
+        {
+            durationEntry = ordered.FirstOrDefault(item => item.Value.DurationMs > 0);
+        }
+
+        if (durationEntry.Value.DurationMs > 0)
+        {
+            metadataDuration = TimeSpan.FromMilliseconds(durationEntry.Value.DurationMs);
+        }
+
+        var anyLyricAnswered = false;
+        foreach (var (songId, _) in ordered.Take(14))
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
+                var lyricJson = await GetStringLimitedAsync(lyricUrl, token).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(lyricJson);
+                anyLyricAnswered = true;
+                if (document.RootElement.TryGetProperty("lrc", out var lrc)
+                    && lrc.TryGetProperty("lyric", out var text))
+                {
+                    track = ParseLrc(text.GetString() ?? string.Empty);
+                    if (track.LineCount > 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+            }
+        }
+
+        if (track is null && ((ordered.Count == 0 && anySearchAnswered) || anyLyricAnswered))
+        {
+            track = LyricTrack.Empty;
+        }
+
+        return (track, metadataDuration);
+    }
+
     private async Task FetchAsync(string key, string title, string artist, int version)
     {
         LyricTrack? track = null;
@@ -154,93 +295,8 @@ internal sealed class LyricsProvider
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var queries = new[]
-            {
-                title + " " + artist,
-                title,
-            };
-            var candidates = new Dictionary<long, (int Score, bool ArtistMatch, int DurationMs)>();
-            foreach (var rawQuery in queries)
-            {
-                var query = Uri.EscapeDataString(rawQuery.Trim());
-                foreach (var template in new[] { SearchEndpoint, CloudSearchEndpoint })
-                {
-                    try
-                    {
-                        var searchUrl = string.Format(CultureInfo.InvariantCulture, template, query);
-                        var json = await GetStringLimitedAsync(searchUrl, timeout.Token).ConfigureAwait(false);
-                        var parsed = PickSongs(json, title, artist);
-                        if (parsed.Count == 0)
-                        {
-                            continue;
-                        }
-
-                        foreach (var (songId, score, artistMatch, durationMs) in parsed.Take(10))
-                        {
-                            if (!candidates.TryGetValue(songId, out var existing)
-                                || (artistMatch && !existing.ArtistMatch)
-                                || (artistMatch == existing.ArtistMatch && score > existing.Score))
-                            {
-                                candidates[songId] = (score, artistMatch, durationMs);
-                            }
-                        }
-
-                        break;
-                    }
-                    catch (Exception)
-                    {
-                        if (timeout.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                    }
-                }
-            }
-
-            // Try all artist-matched songs (from both search variants) before
-            // title-only covers. NetEase often returns unrelated covers first
-            // for a long "title + artist" query.
-            var ordered = candidates
-                .OrderByDescending(item => item.Value.ArtistMatch)
-                .ThenByDescending(item => item.Value.Score)
-                .ThenBy(item => item.Key)
-                .ToList();
-            var durationEntry = ordered.FirstOrDefault(item => item.Value.ArtistMatch && item.Value.DurationMs > 0);
-            if (durationEntry.Value.DurationMs <= 0)
-            {
-                durationEntry = ordered.FirstOrDefault(item => item.Value.DurationMs > 0);
-            }
-
-            if (durationEntry.Value.DurationMs > 0)
-            {
-                metadataDuration = TimeSpan.FromMilliseconds(durationEntry.Value.DurationMs);
-            }
-
-            foreach (var (songId, _) in ordered.Take(14))
-            {
-                try
-                {
-                    var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
-                    var lyricJson = await GetStringLimitedAsync(lyricUrl, timeout.Token).ConfigureAwait(false);
-                    using var document = JsonDocument.Parse(lyricJson);
-                    if (document.RootElement.TryGetProperty("lrc", out var lrc)
-                        && lrc.TryGetProperty("lyric", out var text))
-                    {
-                        track = ParseLrc(text.GetString() ?? string.Empty);
-                        if (track.LineCount > 0)
-                        {
-                            break;
-                        }
-                    }
-                }
-                catch (Exception)
-                {
-                    if (timeout.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                }
-            }
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
+            (track, metadataDuration) = await SearchLyricsByMetadataAsync(title, artist, linked.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -250,7 +306,9 @@ internal sealed class LyricsProvider
             lock (gate)
             {
                 loading.Remove(key);
-                if (requestVersions.TryGetValue(key, out var currentVersion) && currentVersion == version)
+                if (Volatile.Read(ref disposed) == 0
+                    && requestVersions.TryGetValue(key, out var currentVersion)
+                    && currentVersion == version)
                 {
                     if (metadataDuration is { } resolvedDuration)
                     {
@@ -267,6 +325,7 @@ internal sealed class LyricsProvider
                         if (cache.Count >= 64)
                         {
                             cache.Clear();
+                            loadedSongIds.Clear();
                         }
 
                         cache[key] = track;
@@ -290,14 +349,18 @@ internal sealed class LyricsProvider
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
+        var lyricEndpointAnswered = false;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
+            var token = linked.Token;
             try
             {
                 var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
-                var lyricJson = await GetStringLimitedAsync(lyricUrl, timeout.Token).ConfigureAwait(false);
+                var lyricJson = await GetStringLimitedAsync(lyricUrl, token).ConfigureAwait(false);
                 using var document = JsonDocument.Parse(lyricJson);
+                lyricEndpointAnswered = true;
                 if (document.RootElement.TryGetProperty("lrc", out var lrc)
                     && lrc.TryGetProperty("lyric", out var text))
                 {
@@ -306,7 +369,7 @@ internal sealed class LyricsProvider
             }
             catch (Exception)
             {
-                if (timeout.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -315,7 +378,7 @@ internal sealed class LyricsProvider
             try
             {
                 var detailUrl = $"https://music.163.com/api/song/detail?ids=[{songId}]";
-                var detailJson = await GetStringLimitedAsync(detailUrl, timeout.Token).ConfigureAwait(false);
+                var detailJson = await GetStringLimitedAsync(detailUrl, token).ConfigureAwait(false);
                 using var detailDocument = JsonDocument.Parse(detailJson);
                 if (detailDocument.RootElement.TryGetProperty("songs", out var songs)
                     && songs.ValueKind == JsonValueKind.Array)
@@ -336,10 +399,28 @@ internal sealed class LyricsProvider
             }
             catch (Exception)
             {
-                if (timeout.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                 {
                     throw;
                 }
+            }
+
+            // If this specific NetEase songId has no synced LRC (for example a Cloud Drive
+            // upload, DJ program, or single release without uploaded LRC), fall back to
+            // title/artist search before concluding there are no lyrics.
+            if (track is not { LineCount: > 0 } && !token.IsCancellationRequested)
+            {
+                var fallback = await SearchLyricsByMetadataAsync(title, artist, token).ConfigureAwait(false);
+                if (fallback.Track is { LineCount: > 0 })
+                {
+                    track = fallback.Track;
+                }
+                else if (track is null && (lyricEndpointAnswered || fallback.Track is not null))
+                {
+                    track = LyricTrack.Empty;
+                }
+
+                metadataDuration ??= fallback.Duration;
             }
         }
         catch
@@ -349,7 +430,9 @@ internal sealed class LyricsProvider
         {
             lock (gate)
             {
-                if (requestVersions.TryGetValue(key, out var currentVersion) && currentVersion == version)
+                if (Volatile.Read(ref disposed) == 0
+                    && requestVersions.TryGetValue(key, out var currentVersion)
+                    && currentVersion == version)
                 {
                     loadingSongIds.Remove(key);
                     if (metadataDuration is { } resolvedDuration)
@@ -362,7 +445,7 @@ internal sealed class LyricsProvider
                         durations[key] = resolvedDuration;
                     }
 
-                    if (track is { LineCount: > 0 })
+                    if (track is not null)
                     {
                         if (cache.Count >= 64)
                         {
@@ -383,9 +466,9 @@ internal sealed class LyricsProvider
         }
     }
 
-    private static async Task<string> GetStringLimitedAsync(string url, CancellationToken token)
+    private async Task<string> GetStringLimitedAsync(string url, CancellationToken token)
     {
-        await HttpGate.WaitAsync(token).ConfigureAwait(false);
+        await httpGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             var wait = HttpSpacing - (DateTime.UtcNow - lastHttpAtUtc);
@@ -394,13 +477,13 @@ internal sealed class LyricsProvider
                 await Task.Delay(wait, token).ConfigureAwait(false);
             }
 
-            var text = await Http.GetStringAsync(url, token).ConfigureAwait(false);
+            var text = await http.GetStringAsync(url, token).ConfigureAwait(false);
             lastHttpAtUtc = DateTime.UtcNow;
             return text;
         }
         finally
         {
-            HttpGate.Release();
+            httpGate.Release();
         }
     }
 
@@ -590,24 +673,50 @@ internal sealed class LyricsProvider
         var text = tag.ToString().Replace(',', '.');
         var parts = text.Split(':');
         if (parts.Length is < 2 or > 3
-            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes)
-            || minutes < 0)
+            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var firstPart)
+            || firstPart < 0)
         {
             return false;
+        }
+
+        // 3-part tags in LRC files come in two forms:
+        // - [hh:mm:ss.xx] when parts[2] contains '.' (standard hours format)
+        // - [mm:ss:ff] when ':' was used instead of '.' before centiseconds/milliseconds
+        if (parts.Length == 3 && parts[2].Contains('.', StringComparison.Ordinal))
+        {
+            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins)
+                || mins is < 0 or >= 60
+                || !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var secs)
+                || !double.IsFinite(secs)
+                || secs < 0
+                || secs > 60)
+            {
+                return false;
+            }
+
+            try
+            {
+                timestamp = TimeSpan.FromHours(firstPart) + TimeSpan.FromMinutes(mins) + TimeSpan.FromSeconds(secs);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         var secondsText = parts.Length == 3 ? parts[1] + "." + parts[2] : parts[1];
         if (!double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
             || !double.IsFinite(seconds)
             || seconds < 0
-            || seconds >= 60)
+            || seconds > 60)
         {
             return false;
         }
 
         try
         {
-            timestamp = TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds);
+            timestamp = TimeSpan.FromMinutes(firstPart) + TimeSpan.FromSeconds(seconds);
             return true;
         }
         catch

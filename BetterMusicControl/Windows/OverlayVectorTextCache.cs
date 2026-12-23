@@ -1,0 +1,837 @@
+using System.Collections.Concurrent;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Numerics;
+using BetterMusicControl.Core;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Plugin.Services;
+
+namespace BetterMusicControl.Windows;
+
+internal readonly record struct VectorTextSpec(
+    string Text,
+    OverlayFontSource FontSource,
+    string ResolvedFontPath,
+    int SizePx,
+    bool Bold,
+    uint FillColorRgb,
+    int OutlinePxHundredths,
+    uint OutlineColorRgba,
+    int ShadowOpacityHundredths,
+    int SharpnessHundredths);
+
+internal sealed class VectorTextEntry
+{
+    public required IDalamudTextureWrap Texture { get; init; }
+    public required int Width { get; init; }
+    public required int Height { get; init; }
+    public required int PadPx { get; init; }
+    public required float AdvanceWidth { get; init; }
+    public required float TopTrimPx { get; init; }
+    public long LastUsedFrame;
+}
+
+/// <summary>
+/// High-precision real-time vector line renderer for overlay lyrics and titles.
+/// Renders individual lines off-thread using 3x supersampled Windows typography +
+/// exact 2D L2 Euclidean Distance Transform (AA-EDT) for mathematically smooth
+/// rounded outlines (0.00-3.00 px) and radial soft shadows, then uploads straight-alpha
+/// RGBA32 textures directly to GPU via Dalamud ITextureProvider with zero DX11 hooks.
+/// </summary>
+internal sealed class OverlayVectorTextCache : IDisposable
+{
+    private const int MaxCacheEntries = 48;
+    private const int MaxOversizedEntries = 64;
+    private const int MaxConcurrentJobs = 2;
+    private const int DisposeDelayFrames = 3;
+    private const int MaxOutputWidth = 4096;
+    private const float EdtInf = 1e9f;
+
+    private readonly ITextureProvider textureProvider;
+    private readonly string dalamudAssetDirectory;
+    private readonly Dictionary<VectorTextSpec, VectorTextEntry> cache = [];
+    private readonly HashSet<VectorTextSpec> inFlight = [];
+    private readonly HashSet<VectorTextSpec> oversizedSpecs = [];
+    private readonly ConcurrentQueue<CompletedRaster> completedQueue = new();
+    private readonly List<(IDalamudTextureWrap Wrap, long DisposeAtFrame)> deferredDisposals = [];
+    private readonly object fontLock = new();
+    private readonly Dictionary<string, LoadedFontFamily> loadedFonts = new(StringComparer.OrdinalIgnoreCase);
+
+    private FontFamily? cachedDefaultSystemFamily;
+    private OverlayFontSource cachedPathSource = (OverlayFontSource)(-1);
+    private string cachedPathSystemFile = string.Empty;
+    private string cachedPathCustomFile = string.Empty;
+    private string cachedResolvedPath = string.Empty;
+    private bool hasCachedResolvedPath;
+
+    private long frameCounter;
+    private int activeJobs;
+    private int fontUsers = 1;
+    private volatile bool disposed;
+
+    public OverlayVectorTextCache(ITextureProvider textureProvider, string dalamudAssetDirectory)
+    {
+        this.textureProvider = textureProvider;
+        this.dalamudAssetDirectory = dalamudAssetDirectory ?? string.Empty;
+    }
+
+    public int CachedCount => cache.Count;
+
+    public void Tick()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        frameCounter++;
+        DrainCompletedOnUiThread();
+        DrainDeferredDisposals(forceAll: false);
+    }
+
+    /// <summary>
+    /// Returns a cached GPU texture for the given text line, or queues an async render
+    /// and returns null for the current frame so callers can fall back smoothly.
+    /// </summary>
+    public bool TryGetOrQueue(VectorTextSpec spec, out VectorTextEntry? entry)
+    {
+        entry = null;
+        if (disposed || string.IsNullOrWhiteSpace(spec.Text) || spec.FontSource == OverlayFontSource.GameAxis)
+        {
+            return false;
+        }
+
+        if (oversizedSpecs.Contains(spec))
+        {
+            return false;
+        }
+
+        if (cache.TryGetValue(spec, out var cached))
+        {
+            cached.LastUsedFrame = frameCounter;
+            entry = cached;
+            return true;
+        }
+
+        if (!inFlight.Contains(spec) && Volatile.Read(ref activeJobs) < MaxConcurrentJobs)
+        {
+            if (!TryAcquireFontUser())
+            {
+                return false;
+            }
+
+            inFlight.Add(spec);
+            Interlocked.Increment(ref activeJobs);
+            _ = Task.Run(() => RasterizeWorker(spec));
+        }
+
+        return false;
+    }
+
+    public void InvalidateFontPath() => hasCachedResolvedPath = false;
+
+    public void Clear(bool reloadFonts = false)
+    {
+        hasCachedResolvedPath = false;
+        foreach (var item in cache.Values)
+        {
+            deferredDisposals.Add((item.Texture, frameCounter + DisposeDelayFrames));
+        }
+
+        cache.Clear();
+        inFlight.Clear();
+        oversizedSpecs.Clear();
+
+        if (reloadFonts && Volatile.Read(ref activeJobs) == 0)
+        {
+            lock (fontLock)
+            {
+                DisposeLoadedFontsLocked();
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        while (completedQueue.TryDequeue(out _))
+        {
+        }
+
+        foreach (var item in cache.Values)
+        {
+            item.Texture.Dispose();
+        }
+
+        cache.Clear();
+        inFlight.Clear();
+        oversizedSpecs.Clear();
+        DrainDeferredDisposals(forceAll: true);
+
+        // Wait briefly for in-flight rasterize tasks; atomic ref-counting ensures
+        // PrivateFontCollection is never disposed while GDI+ is actively drawing.
+        var deadline = Environment.TickCount64 + 600;
+        while (Volatile.Read(ref activeJobs) > 0 && Environment.TickCount64 < deadline)
+        {
+            Thread.Sleep(5);
+        }
+
+        ReleaseFontUser();
+    }
+
+    private bool TryAcquireFontUser()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref fontUsers);
+            if (current <= 0 || disposed)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref fontUsers, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseFontUser()
+    {
+        if (Interlocked.Decrement(ref fontUsers) == 0)
+        {
+            lock (fontLock)
+            {
+                DisposeLoadedFontsLocked();
+            }
+        }
+    }
+
+    private void DisposeLoadedFontsLocked()
+    {
+        foreach (var loaded in loadedFonts.Values)
+        {
+            DisposeFontFamilySafe(loaded.Family);
+            loaded.Collection?.Dispose();
+        }
+
+        loadedFonts.Clear();
+        DisposeFontFamilySafe(cachedDefaultSystemFamily);
+        cachedDefaultSystemFamily = null;
+    }
+
+    private static void DisposeFontFamilySafe(FontFamily? family)
+    {
+        if (family is null || ReferenceEquals(family, FontFamily.GenericSansSerif))
+        {
+            return;
+        }
+
+        try
+        {
+            family.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    public string ResolveFontPath(Configuration config)
+    {
+        var source = config.FontSource;
+        var sysFile = config.SystemFontFile ?? string.Empty;
+        var customFile = config.CustomFontPath ?? string.Empty;
+        if (hasCachedResolvedPath
+            && source == cachedPathSource
+            && string.Equals(sysFile, cachedPathSystemFile, StringComparison.Ordinal)
+            && string.Equals(customFile, cachedPathCustomFile, StringComparison.Ordinal))
+        {
+            return cachedResolvedPath;
+        }
+
+        var normalizedCustom = OverlayFontManager.NormalizeFontPath(customFile);
+        var resolved = source switch
+        {
+            OverlayFontSource.NotoSansCjkMedium => ResolveDalamudAssetFont("NotoSansCJK-Medium.ttc"),
+            OverlayFontSource.NotoSansCjkRegular => ResolveDalamudAssetFont("NotoSansCJK-Regular.ttc"),
+            OverlayFontSource.SystemFont => SystemFontCatalog.ResolveSystemFontPath(OverlayFontManager.NormalizeFontPath(sysFile))
+                ?? ResolveDalamudAssetFont("NotoSansCJK-Medium.ttc"),
+            OverlayFontSource.CustomFile => OverlayFontManager.IsValidFontFile(normalizedCustom)
+                ? normalizedCustom
+                : ResolveDalamudAssetFont("NotoSansCJK-Medium.ttc"),
+            _ => string.Empty,
+        };
+
+        cachedPathSource = source;
+        cachedPathSystemFile = sysFile;
+        cachedPathCustomFile = customFile;
+        cachedResolvedPath = resolved;
+        hasCachedResolvedPath = true;
+        return resolved;
+    }
+
+    private string ResolveDalamudAssetFont(string fileName)
+    {
+        if (!string.IsNullOrWhiteSpace(dalamudAssetDirectory))
+        {
+            var candidate = Path.Combine(dalamudAssetDirectory, "UIRes", fileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private void DrainCompletedOnUiThread()
+    {
+        // Upload up to 4 newly rasterized lines per frame to keep UI frame time silky smooth.
+        var uploaded = 0;
+        while (uploaded < 4 && completedQueue.TryDequeue(out var result))
+        {
+            inFlight.Remove(result.Spec);
+            if (disposed)
+            {
+                continue;
+            }
+
+            if (result.Oversized)
+            {
+                if (oversizedSpecs.Count >= MaxOversizedEntries)
+                {
+                    oversizedSpecs.Clear();
+                }
+
+                oversizedSpecs.Add(result.Spec);
+                continue;
+            }
+
+            if (result.RgbaBytes is null || result.Width <= 0 || result.Height <= 0)
+            {
+                continue;
+            }
+
+            if (cache.ContainsKey(result.Spec))
+            {
+                continue;
+            }
+
+            try
+            {
+                var spec = RawImageSpecification.Rgba32(result.Width, result.Height);
+                var wrap = textureProvider.CreateFromRaw(spec, result.RgbaBytes, "BMC.VectorText");
+                cache[result.Spec] = new VectorTextEntry
+                {
+                    Texture = wrap,
+                    Width = result.Width,
+                    Height = result.Height,
+                    PadPx = result.PadPx,
+                    AdvanceWidth = result.AdvanceWidth,
+                    TopTrimPx = result.TopTrimPx,
+                    LastUsedFrame = frameCounter,
+                };
+                uploaded++;
+                EvictIfNeeded();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void EvictIfNeeded()
+    {
+        while (cache.Count > MaxCacheEntries)
+        {
+            VectorTextSpec? oldestKey = null;
+            var oldestFrame = long.MaxValue;
+            foreach (var pair in cache)
+            {
+                if (pair.Value.LastUsedFrame < oldestFrame)
+                {
+                    oldestFrame = pair.Value.LastUsedFrame;
+                    oldestKey = pair.Key;
+                }
+            }
+
+            if (oldestKey is null)
+            {
+                break;
+            }
+
+            var removed = cache[oldestKey.Value];
+            cache.Remove(oldestKey.Value);
+            deferredDisposals.Add((removed.Texture, frameCounter + DisposeDelayFrames));
+        }
+    }
+
+    private void DrainDeferredDisposals(bool forceAll)
+    {
+        for (var i = deferredDisposals.Count - 1; i >= 0; i--)
+        {
+            var (wrap, disposeAt) = deferredDisposals[i];
+            if (forceAll || frameCounter >= disposeAt)
+            {
+                try
+                {
+                    wrap.Dispose();
+                }
+                catch
+                {
+                }
+
+                deferredDisposals.RemoveAt(i);
+            }
+        }
+    }
+
+    private void RasterizeWorker(VectorTextSpec spec)
+    {
+        try
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            var rendered = RasterizeLine(spec);
+            if (!disposed)
+            {
+                completedQueue.Enqueue(rendered);
+            }
+        }
+        catch
+        {
+            if (!disposed)
+            {
+                completedQueue.Enqueue(new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f));
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref activeJobs);
+            ReleaseFontUser();
+        }
+    }
+
+    private CompletedRaster RasterizeLine(VectorTextSpec spec)
+    {
+        var fontSizePx = Math.Clamp(spec.SizePx, 8, 96);
+        var outlinePx = Math.Clamp(spec.OutlinePxHundredths / 100f, 0f, 3.0f);
+        var shadowOpacity = Math.Clamp(spec.ShadowOpacityHundredths / 100f, 0f, 1f);
+        var sharpness = Math.Clamp(spec.SharpnessHundredths / 100f, 0.80f, 1.60f);
+
+        var shadowRadius = shadowOpacity > 0.01f ? outlinePx + 2.4f : 0f;
+        var shadowOffX = shadowOpacity > 0.01f ? 0.8f : 0f;
+        var shadowOffY = shadowOpacity > 0.01f ? 1.4f : 0f;
+        var padPx = Math.Max(3, (int)MathF.Ceiling(MathF.Max(outlinePx, shadowRadius + shadowOffY) + 2f));
+
+        var ss = 3;
+        var fontFamily = GetOrLoadFontFamily(spec.ResolvedFontPath);
+        var wantsBold = spec.Bold && spec.FontSource != OverlayFontSource.NotoSansCjkMedium;
+        var fontStyle = wantsBold && fontFamily.IsStyleAvailable(FontStyle.Bold)
+            ? FontStyle.Bold
+            : fontFamily.IsStyleAvailable(FontStyle.Regular)
+                ? FontStyle.Regular
+                : FontStyle.Bold;
+
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoClip,
+            Trimming = StringTrimming.None,
+        };
+
+        float measuredW1x;
+        float measuredH1x;
+        using (var probeBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
+        using (var probeG = Graphics.FromImage(probeBmp))
+        using (var probeFont = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel))
+        {
+            probeG.TextRenderingHint = TextRenderingHint.AntiAlias;
+            var sz = probeG.MeasureString(spec.Text, probeFont, int.MaxValue, format);
+            measuredW1x = MathF.Ceiling(sz.Width / ss);
+            measuredH1x = MathF.Ceiling(sz.Height / ss);
+        }
+
+        // Step down supersampling for long marquee lines so working buffers stay compact,
+        // and decline ultra-wide strings (>4096px) so they fall back cleanly to ImGui glyph
+        // marquee rendering instead of being truncated mid-sentence.
+        var requiredOutW = (int)MathF.Ceiling(measuredW1x) + padPx * 2 + 2;
+        if (requiredOutW > MaxOutputWidth)
+        {
+            return new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f, Oversized: true);
+        }
+
+        if (measuredW1x > 2000f)
+        {
+            ss = 1;
+        }
+        else if (measuredW1x > 900f)
+        {
+            ss = 2;
+        }
+
+        var outW = Math.Clamp(requiredOutW, padPx * 2 + 4, MaxOutputWidth);
+        var outH = Math.Clamp((int)MathF.Ceiling(measuredH1x) + padPx * 2 + 2, padPx * 2 + 8, 256);
+        var wSS = outW * ss;
+        var hSS = outH * ss;
+        var padSS = padPx * ss;
+
+        // Compute top leading trim so rendered text aligns naturally with ImGui's [y, y + fontSize] box.
+        var emHeight = Math.Max(1, fontFamily.GetEmHeight(fontStyle));
+        var ascentPx = fontSizePx * (fontFamily.GetCellAscent(fontStyle) / (float)emHeight);
+        var topTrimPx = MathF.Max(0f, (measuredH1x - fontSizePx) * 0.32f + MathF.Max(0f, ascentPx - fontSizePx) * 0.25f);
+
+        var alphaSS = new float[wSS * hSS];
+        using (var bmp = new Bitmap(wSS, hSS, PixelFormat.Format32bppArgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            using (var font = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
+            }
+
+            ExtractAlphaChannel(bmp, alphaSS);
+        }
+
+        float[]? distSq = null;
+        if (outlinePx > 0.01f || shadowOpacity > 0.01f)
+        {
+            distSq = ComputeEuclideanDistanceSquared(alphaSS, wSS, hSS);
+        }
+
+        var fillR = ((spec.FillColorRgb >> 16) & 0xFFu) / 255f;
+        var fillG = ((spec.FillColorRgb >> 8) & 0xFFu) / 255f;
+        var fillB = (spec.FillColorRgb & 0xFFu) / 255f;
+
+        var outlineR = ((spec.OutlineColorRgba >> 16) & 0xFFu) / 255f;
+        var outlineG = ((spec.OutlineColorRgba >> 8) & 0xFFu) / 255f;
+        var outlineB = (spec.OutlineColorRgba & 0xFFu) / 255f;
+        var outlineMaxA = ((spec.OutlineColorRgba >> 24) & 0xFFu) / 255f;
+
+        var outlineRadiusSS = outlinePx * ss;
+        var shadowRadiusSS = MathF.Max(1f, shadowRadius * ss);
+        var shadowOffXSS = (int)MathF.Round(shadowOffX * ss);
+        var shadowOffYSS = (int)MathF.Round(shadowOffY * ss);
+        var invGamma = 1f / sharpness;
+        var ssArea = (float)(ss * ss);
+
+        var rgba = new byte[outW * outH * 4];
+        for (var oy = 0; oy < outH; oy++)
+        {
+            var baseSy = oy * ss;
+            var rowDst = oy * outW * 4;
+            for (var ox = 0; ox < outW; ox++)
+            {
+                var baseSx = ox * ss;
+                float sumPr = 0f, sumPg = 0f, sumPb = 0f, sumPa = 0f;
+
+                for (var dy = 0; dy < ss; dy++)
+                {
+                    var sy = baseSy + dy;
+                    var rowSrc = sy * wSS;
+                    for (var dx = 0; dx < ss; dx++)
+                    {
+                        var sx = baseSx + dx;
+                        var idx = rowSrc + sx;
+                        var rawA = alphaSS[idx];
+                        var fillCov = rawA <= 0f ? 0f : (rawA >= 1f ? 1f : MathF.Pow(rawA, invGamma));
+
+                        float pr = 0f, pg = 0f, pb = 0f, pa = 0f;
+
+                        if (shadowOpacity > 0.01f && distSq is not null)
+                        {
+                            var shX = sx - shadowOffXSS;
+                            var shY = sy - shadowOffYSS;
+                            if ((uint)shX < (uint)wSS && (uint)shY < (uint)hSS)
+                            {
+                                var dSqSh = distSq[shY * wSS + shX];
+                                if (dSqSh < shadowRadiusSS * shadowRadiusSS)
+                                {
+                                    var dSh = MathF.Sqrt(dSqSh);
+                                    var u = Math.Clamp(1f - dSh / shadowRadiusSS, 0f, 1f);
+                                    var shA = u * u * (3f - 2f * u) * shadowOpacity;
+                                    // Pure soft dark shadow
+                                    pa = shA;
+                                }
+                            }
+                        }
+
+                        if (outlinePx > 0.01f && distSq is not null)
+                        {
+                            var dSq = distSq[idx];
+                            var maxR = outlineRadiusSS + 0.85f;
+                            if (dSq < maxR * maxR)
+                            {
+                                var d = MathF.Sqrt(dSq);
+                                var outA = Math.Clamp(outlineRadiusSS + 0.55f - d, 0f, 1f) * outlineMaxA;
+                                if (outA > 0f)
+                                {
+                                    var inv = 1f - outA;
+                                    pr = outlineR * outA + pr * inv;
+                                    pg = outlineG * outA + pg * inv;
+                                    pb = outlineB * outA + pb * inv;
+                                    pa = outA + pa * inv;
+                                }
+                            }
+                        }
+
+                        if (fillCov > 0f)
+                        {
+                            var inv = 1f - fillCov;
+                            pr = fillR * fillCov + pr * inv;
+                            pg = fillG * fillCov + pg * inv;
+                            pb = fillB * fillCov + pb * inv;
+                            pa = fillCov + pa * inv;
+                        }
+
+                        sumPr += pr;
+                        sumPg += pg;
+                        sumPb += pb;
+                        sumPa += pa;
+                    }
+                }
+
+                var avgA = sumPa / ssArea;
+                var dstIdx = rowDst + ox * 4;
+                if (avgA > 1e-4f)
+                {
+                    var invPa = 1f / sumPa;
+                    rgba[dstIdx] = (byte)Math.Clamp((int)MathF.Round(sumPr * invPa * 255f), 0, 255);
+                    rgba[dstIdx + 1] = (byte)Math.Clamp((int)MathF.Round(sumPg * invPa * 255f), 0, 255);
+                    rgba[dstIdx + 2] = (byte)Math.Clamp((int)MathF.Round(sumPb * invPa * 255f), 0, 255);
+                    rgba[dstIdx + 3] = (byte)Math.Clamp((int)MathF.Round(avgA * 255f), 0, 255);
+                }
+            }
+        }
+
+        var advanceWidth = MathF.Min(measuredW1x, MaxOutputWidth - padPx * 2);
+        return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx);
+    }
+
+    private static unsafe void ExtractAlphaChannel(Bitmap bmp, float[] alphaOut)
+    {
+        var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+        var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var basePtr = (byte*)data.Scan0;
+            var stride = data.Stride;
+            var w = bmp.Width;
+            var h = bmp.Height;
+            for (var y = 0; y < h; y++)
+            {
+                var row = basePtr + y * stride;
+                var dstRow = y * w;
+                for (var x = 0; x < w; x++)
+                {
+                    // Format32bppArgb stores bytes in B, G, R, A order in memory.
+                    alphaOut[dstRow + x] = row[x * 4 + 3] * (1f / 255f);
+                }
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+    }
+
+    /// <summary>
+    /// Exact O(W * H) separable Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform
+    /// with subpixel boundary seeding from the anti-aliased glyph alpha mask.
+    /// </summary>
+    private static float[] ComputeEuclideanDistanceSquared(float[] alpha, int width, int height)
+    {
+        var n = width * height;
+        var grid = new float[n];
+        for (var i = 0; i < n; i++)
+        {
+            var a = alpha[i];
+            if (a >= 0.5f)
+            {
+                grid[i] = 0f;
+            }
+            else if (a > 0.02f)
+            {
+                var d0 = 0.5f - a;
+                grid[i] = d0 * d0;
+            }
+            else
+            {
+                grid[i] = EdtInf;
+            }
+        }
+
+        var maxDim = Math.Max(width, height);
+        var f = new float[maxDim];
+        var d = new float[maxDim];
+        var v = new int[maxDim];
+        var z = new float[maxDim + 1];
+
+        // Pass 1: Horizontal
+        for (var y = 0; y < height; y++)
+        {
+            var row = y * width;
+            Array.Copy(grid, row, f, 0, width);
+            Transform1D(f, d, width, v, z);
+            Array.Copy(d, 0, grid, row, width);
+        }
+
+        // Pass 2: Vertical
+        for (var x = 0; x < width; x++)
+        {
+            for (var y = 0; y < height; y++)
+            {
+                f[y] = grid[y * width + x];
+            }
+
+            Transform1D(f, d, height, v, z);
+            for (var y = 0; y < height; y++)
+            {
+                grid[y * width + x] = d[y];
+            }
+        }
+
+        return grid;
+    }
+
+    private static void Transform1D(float[] f, float[] d, int n, int[] v, float[] z)
+    {
+        var k = 0;
+        v[0] = 0;
+        z[0] = float.NegativeInfinity;
+        z[1] = float.PositiveInfinity;
+
+        for (var q = 1; q < n; q++)
+        {
+            float s;
+            while (true)
+            {
+                var r = v[k];
+                s = ((f[q] + (float)q * q) - (f[r] + (float)r * r)) / (2f * (q - r));
+                if (s <= z[k])
+                {
+                    k--;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            k++;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = float.PositiveInfinity;
+        }
+
+        k = 0;
+        for (var q = 0; q < n; q++)
+        {
+            while (z[k + 1] < q)
+            {
+                k++;
+            }
+
+            var r = v[k];
+            var dx = q - r;
+            d[q] = dx * dx + f[r];
+        }
+    }
+
+    private FontFamily GetOrLoadFontFamily(string fontPath)
+    {
+        lock (fontLock)
+        {
+            if (string.IsNullOrWhiteSpace(fontPath) || !File.Exists(fontPath))
+            {
+                return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+            }
+
+            if (loadedFonts.TryGetValue(fontPath, out var existing))
+            {
+                return existing.Family;
+            }
+
+            try
+            {
+                var pfc = new PrivateFontCollection();
+                pfc.AddFontFile(fontPath);
+                var families = pfc.Families;
+                if (families.Length > 0)
+                {
+                    // Prefer Simplified Chinese face inside TTC collections (e.g. "Source Han Sans SC").
+                    var picked = families.FirstOrDefault(f =>
+                            f.Name.EndsWith(" SC", StringComparison.OrdinalIgnoreCase)
+                            && !f.Name.Contains("HW", StringComparison.OrdinalIgnoreCase))
+                        ?? families.FirstOrDefault(f =>
+                            f.Name.Contains("SC", StringComparison.OrdinalIgnoreCase)
+                            && !f.Name.Contains("HW", StringComparison.OrdinalIgnoreCase))
+                        ?? families.FirstOrDefault(f => !f.Name.StartsWith("@", StringComparison.Ordinal))
+                        ?? families[0];
+
+                    foreach (var other in families)
+                    {
+                        if (!ReferenceEquals(other, picked))
+                        {
+                            DisposeFontFamilySafe(other);
+                        }
+                    }
+
+                    loadedFonts[fontPath] = new LoadedFontFamily(pfc, picked);
+                    return picked;
+                }
+
+                pfc.Dispose();
+            }
+            catch
+            {
+            }
+
+            var fallback = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+            return fallback;
+        }
+    }
+
+    private static FontFamily GetDefaultSystemFamily()
+    {
+        foreach (var name in new[] { "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI" })
+        {
+            try
+            {
+                return new FontFamily(name);
+            }
+            catch
+            {
+            }
+        }
+
+        return FontFamily.GenericSansSerif;
+    }
+
+    private sealed record LoadedFontFamily(PrivateFontCollection? Collection, FontFamily Family);
+
+    private sealed record CompletedRaster(
+        VectorTextSpec Spec,
+        byte[]? RgbaBytes,
+        int Width,
+        int Height,
+        int PadPx,
+        float AdvanceWidth,
+        float TopTrimPx,
+        bool Oversized = false);
+}

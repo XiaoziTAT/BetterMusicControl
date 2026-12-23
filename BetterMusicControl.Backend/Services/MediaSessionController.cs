@@ -21,6 +21,7 @@ internal sealed class MediaSessionController : IDisposable
     private readonly NetEaseQueueReader queueReader = new();
     private readonly WinRtDispatcher dispatcher = new();
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly CancellationTokenSource disposeCts = new();
     private readonly object historyGate = new();
     private readonly List<PlaylistItem> sessionHistory = [];
     private readonly string historyFilePath;
@@ -38,6 +39,7 @@ internal sealed class MediaSessionController : IDisposable
     private long timelineMinSeekTicks;
     private long timelineMaxSeekTicks;
     private string timelineTrackKey = string.Empty;
+    private bool hasObservedInitialTrack;
     private TimeSpan localPosition;
     private DateTime localLastUtc;
     private bool localWasPlaying;
@@ -119,7 +121,16 @@ internal sealed class MediaSessionController : IDisposable
             return;
         }
 
+        try
+        {
+            disposeCts.Cancel();
+        }
+        catch
+        {
+        }
+
         CancelPlaylistRebuild();
+        lyrics.Dispose();
         try
         {
             dispatcher.InvokeAsync(() =>
@@ -221,11 +232,11 @@ internal sealed class MediaSessionController : IDisposable
         {
             try
             {
-                await Task.Delay(45).ConfigureAwait(false);
+                await Task.Delay(45, disposeCts.Token).ConfigureAwait(false);
                 var opts = lastRefreshOptions;
-                if (opts is not null)
+                if (opts is not null && Volatile.Read(ref disposed) == 0)
                 {
-                    await RefreshAsync(opts, CancellationToken.None).ConfigureAwait(false);
+                    await RefreshAsync(opts, disposeCts.Token).ConfigureAwait(false);
                 }
             }
             catch
@@ -361,14 +372,19 @@ internal sealed class MediaSessionController : IDisposable
 
     private async Task RefreshOnWinRtThreadAsync(MediaRefreshOptions options, CancellationToken token)
     {
-        await gate.WaitAsync(token);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, disposeCts.Token);
+        var effectiveToken = linked.Token;
+        await gate.WaitAsync(effectiveToken);
         try
         {
-            await RefreshCoreAsync(options, token);
+            await RefreshCoreAsync(options, effectiveToken);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
         {
-            throw;
+            if (token.IsCancellationRequested)
+            {
+                throw;
+            }
         }
         catch (Exception exception)
         {
@@ -425,15 +441,31 @@ internal sealed class MediaSessionController : IDisposable
             // NetEase can return true from SMTC's TryChangePlaybackPositionAsync
             // while silently ignoring the request (its timeline is often all
             // zero). Its own orpheus protocol is the path that really seeks.
-            if (IsNetEaseSource(session.SourceAppUserModelId) && NetEaseSeekBridge.TrySeek(target))
+            if (IsNetEaseSource(session.SourceAppUserModelId))
             {
-                localPosition = target;
-                localLastUtc = DateTime.UtcNow;
-                localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
-                    == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-                seekHoldUntilTicks = Environment.TickCount64 + 1500;
-                Volatile.Write(ref current, Volatile.Read(ref current) with { Position = target });
-                return true;
+                if (NetEaseSeekBridge.TrySeek(target))
+                {
+                    var nowTicks = Environment.TickCount64;
+                    localPosition = target;
+                    localLastUtc = DateTime.UtcNow;
+                    localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
+                        == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                    seekHoldUntilTicks = nowTicks + 1500;
+                    Volatile.Write(ref current, Volatile.Read(ref current) with
+                    {
+                        Position = target,
+                        PositionSampledAtTick = nowTicks,
+                    });
+                    return true;
+                }
+
+                // Never fall back to NetEase's dummy SMTC seek handler when
+                // IsPlaybackPositionEnabled is false: it returns true without
+                // moving audio and would permanently desync localPosition.
+                if (!session.GetPlaybackInfo().Controls.IsPlaybackPositionEnabled)
+                {
+                    return false;
+                }
             }
 
             if (!MediaTimeline.TryResolveSeekPosition(
@@ -453,12 +485,17 @@ internal sealed class MediaSessionController : IDisposable
             var accepted = await session.TryChangePlaybackPositionAsync(absoluteTicks);
             if (accepted)
             {
+                var nowTicks = Environment.TickCount64;
                 localPosition = target;
                 localLastUtc = DateTime.UtcNow;
                 localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
                     == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-                seekHoldUntilTicks = Environment.TickCount64 + 1500;
-                Volatile.Write(ref current, Volatile.Read(ref current) with { Position = target });
+                seekHoldUntilTicks = nowTicks + 1500;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    Position = target,
+                    PositionSampledAtTick = nowTicks,
+                });
             }
 
             return accepted;
@@ -617,6 +654,17 @@ internal sealed class MediaSessionController : IDisposable
                 }
 
                 NetEaseSeekBridge.TryResume();
+                var nowTicks = Environment.TickCount64;
+                localPosition = TimeSpan.Zero;
+                localLastUtc = DateTime.UtcNow;
+                localWasPlaying = true;
+                seekHoldUntilTicks = nowTicks + 1500;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    Position = TimeSpan.Zero,
+                    IsPlaying = true,
+                    PositionSampledAtTick = nowTicks,
+                });
                 return true;
             }
 
@@ -705,6 +753,9 @@ internal sealed class MediaSessionController : IDisposable
             return false;
         }
 
+        var targetTicks = Math.Clamp(relativePosition.Ticks, 0, timelineEndTicks - timelineStartTicks);
+        var target = TimeSpan.FromTicks(targetTicks);
+
         if (!MediaTimeline.TryResolveSeekPosition(
                 TimeSpan.FromTicks(timelineStartTicks),
                 TimeSpan.FromTicks(timelineEndTicks),
@@ -719,7 +770,23 @@ internal sealed class MediaSessionController : IDisposable
             absoluteTicks = Math.Clamp(absoluteTicks, timelineMinSeekTicks, timelineMaxSeekTicks);
         }
 
-        return await session.TryChangePlaybackPositionAsync(absoluteTicks);
+        var accepted = await session.TryChangePlaybackPositionAsync(absoluteTicks);
+        if (accepted)
+        {
+            var nowTicks = Environment.TickCount64;
+            localPosition = target;
+            localLastUtc = DateTime.UtcNow;
+            localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
+                == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            seekHoldUntilTicks = nowTicks + 1500;
+            Volatile.Write(ref current, Volatile.Read(ref current) with
+            {
+                Position = target,
+                PositionSampledAtTick = nowTicks,
+            });
+        }
+
+        return accepted;
     }
 
     private async Task RefreshCoreAsync(MediaRefreshOptions options, CancellationToken token)
@@ -823,29 +890,6 @@ internal sealed class MediaSessionController : IDisposable
         var title = properties.Title ?? string.Empty;
         var artist = properties.Artist ?? properties.AlbumArtist ?? string.Empty;
         var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
-        if (IsNetEaseSource(sourceId) && externalEvents.Start is { } restart)
-        {
-            // The client logs setPlayingPosition=<duration> just before
-            // onPlayEnd, then reloads the same song from zero for single-loop
-            // (and list-loop). The reload is the authoritative restart: reset
-            // the local clock so the seek bar and lyric line start over.
-            localPosition = TimeSpan.Zero;
-            localLastUtc = restart.EventUtc;
-            localWasPlaying = isPlaying;
-            seekHoldUntilTicks = Environment.TickCount64 + 1500;
-        }
-        else if (externalEvents.Seek is { } seek
-            && IsNetEaseSource(sourceId)
-            && string.Equals(externalTrackKey, timelineTrackKey, StringComparison.Ordinal))
-        {
-            // The user dragged NetEase's own progress bar (not our overlay).
-            // Re-anchor at the seek time from the log so both the idle/seek bar
-            // and the lyric line follow the real playback position.
-            localPosition = seek.Position;
-            localLastUtc = seek.EventUtc;
-            localWasPlaying = isPlaying;
-            seekHoldUntilTicks = Environment.TickCount64 + 1500;
-        }
 
         var lyricsTrackChanged = !string.Equals(externalTrackKey, lyricTrackKey, StringComparison.Ordinal);
         if (lyricsTrackChanged)
@@ -877,7 +921,15 @@ internal sealed class MediaSessionController : IDisposable
         {
             lyrics.Request(title, artist);
         }
-        var effectiveTimeline = ResolveEffectiveTimeline(sourceId, title, artist, lyricSongId, isPlaying, timelineProjection);
+
+        var effectiveTimeline = ResolveEffectiveTimeline(
+            sourceId,
+            title,
+            artist,
+            lyricSongId,
+            isPlaying,
+            timelineProjection,
+            externalEvents);
         timelineStartTicks = timelineProjection.HasSeekableDuration ? timeline.StartTime.Ticks : 0;
         var effectiveDurationTicks = Math.Max(0, effectiveTimeline.Duration.Ticks);
         timelineEndTicks = effectiveDurationTicks > 0
@@ -935,7 +987,7 @@ internal sealed class MediaSessionController : IDisposable
         if (coverTrackChanged)
         {
             // Some players publish the new title before replacing the SMTC thumbnail.
-            // Re-read for a short settling window so a stale first thumbnail is not
+            // Re-read during a short settling window so a stale first thumbnail is not
             // permanently cached under the new track key.
             coverTrackSettleUntilTicks = Environment.TickCount64 + 2000;
         }
@@ -1003,6 +1055,7 @@ internal sealed class MediaSessionController : IDisposable
                 && (IsNetEaseSource(sourceId) || controls.IsPlaybackPositionEnabled),
             Position = effectiveTimeline.Position,
             Duration = effectiveTimeline.Duration,
+            PositionSampledAtTick = Environment.TickCount64,
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,
@@ -1022,7 +1075,8 @@ internal sealed class MediaSessionController : IDisposable
         string artist,
         string songId,
         bool isPlaying,
-        TimelineProjection smtc)
+        TimelineProjection smtc,
+        NetEasePlaybackLogReader.LogEvents externalEvents)
     {
         var duration = smtc.Duration;
         if (duration <= TimeSpan.Zero && lyrics.TryGetDuration(title, artist, out var metadataDuration))
@@ -1030,32 +1084,87 @@ internal sealed class MediaSessionController : IDisposable
             duration = metadataDuration;
         }
 
+        var isFirstObservedTrack = !hasObservedInitialTrack;
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            hasObservedInitialTrack = true;
+        }
+
+        var isNetEase = IsNetEaseSource(sourceId);
         var key = sourceId + "\u001f" + title + "\u001f" + artist;
         var now = DateTime.UtcNow;
+
+        TimeSpan AdvanceFromAnchor(TimeSpan basePosition, DateTime anchorUtc)
+        {
+            if (!isPlaying)
+            {
+                return basePosition;
+            }
+
+            var elapsed = now - anchorUtc;
+            return elapsed > TimeSpan.Zero && elapsed < TimeSpan.FromHours(6)
+                ? basePosition + elapsed
+                : basePosition;
+        }
+
         if (!string.Equals(key, timelineTrackKey, StringComparison.Ordinal))
         {
             timelineTrackKey = key;
-            seekHoldUntilTicks = 0;
-            if (smtc.Position > TimeSpan.Zero)
+            if (isNetEase && externalEvents.Start is { } startOnNewTrack)
+            {
+                localPosition = AdvanceFromAnchor(TimeSpan.Zero, startOnNewTrack.EventUtc);
+                seekHoldUntilTicks = Environment.TickCount64 + 1500;
+            }
+            else if (isNetEase && externalEvents.Seek is { } seekOnNewTrack)
+            {
+                localPosition = AdvanceFromAnchor(seekOnNewTrack.Position, seekOnNewTrack.EventUtc);
+                seekHoldUntilTicks = Environment.TickCount64 + 1500;
+            }
+            else if (smtc.Position > TimeSpan.Zero)
             {
                 localPosition = smtc.Position;
+                seekHoldUntilTicks = 0;
             }
-            else if (IsNetEaseSource(sourceId)
-                     && playbackLog.TryEstimateCurrentPosition(songId, isPlaying, out var seededPos, out var seededDur))
+            else if (isNetEase
+                     && playbackLog.TryEstimateCurrentPosition(
+                         songId,
+                         isPlaying,
+                         out var seededPos,
+                         out var seededDur,
+                         allowUnknownSongId: isFirstObservedTrack))
             {
                 localPosition = seededPos;
                 if (duration <= TimeSpan.Zero && seededDur > TimeSpan.Zero)
                 {
                     duration = seededDur;
                 }
+
+                seekHoldUntilTicks = 0;
             }
             else
             {
                 localPosition = TimeSpan.Zero;
+                seekHoldUntilTicks = 0;
             }
 
             localLastUtc = now;
             localWasPlaying = isPlaying;
+        }
+        else if (isNetEase && externalEvents.Start is { } restartSameTrack)
+        {
+            // Single-track loop (or replaying the current track) logs a reload from 0:00.
+            localPosition = AdvanceFromAnchor(TimeSpan.Zero, restartSameTrack.EventUtc);
+            localLastUtc = now;
+            localWasPlaying = isPlaying;
+            seekHoldUntilTicks = Environment.TickCount64 + 1500;
+        }
+        else if (isNetEase && externalEvents.Seek is { } seekSameTrack)
+        {
+            // User dragged NetEase's own progress bar directly in the player UI.
+            localPosition = AdvanceFromAnchor(seekSameTrack.Position, seekSameTrack.EventUtc);
+            localLastUtc = now;
+            localWasPlaying = isPlaying;
+            seekHoldUntilTicks = Environment.TickCount64 + 1500;
         }
         else if (localLastUtc != default)
         {

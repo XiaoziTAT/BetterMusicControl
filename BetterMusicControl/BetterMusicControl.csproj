@@ -3,6 +3,7 @@
     <PropertyGroup>
         <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
         <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+        <UseWindowsForms>true</UseWindowsForms>
         <ImplicitUsings>true</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -26,19 +27,14 @@
         <!-- Fall back to global XIVLauncher hooks when CN hooks are not present. -->
         <DalamudLibPath Condition="'$(DalamudLibPath)' != '' and !Exists('$(DalamudLibPath)') and Exists('$(APPDATA)\XIVLauncher\addon\Hooks\dev\')">$(APPDATA)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
         <AssemblySearchPaths Condition="'$(DalamudLibPath)' != ''">$(AssemblySearchPaths);$(DalamudLibPath)</AssemblySearchPaths>
-        <!-- WinRT dependencies are downloaded once into the plugin configuration directory. -->
+        <!-- DalamudPackager ships WinRT.Runtime.dll and Microsoft.Windows.SDK.NET.dll
+             alongside BetterMusicControl.dll automatically; no duplicate embed needed. -->
         <EmbedWinRTDependencies Condition="'$(EmbedWinRTDependencies)' == ''">false</EmbedWinRTDependencies>
     </PropertyGroup>
 
-    <Target Name="ExcludeDownloadedWinRTDependencies" AfterTargets="ResolveReferences">
-        <ItemGroup>
-            <ReferenceCopyLocalPaths
-                Remove="@(ReferenceCopyLocalPaths)"
-                Condition="'%(FileName)' == 'WinRT.Runtime' Or '%(FileName)' == 'Microsoft.Windows.SDK.NET'" />
-        </ItemGroup>
-    </Target>
-
     <ItemGroup>
+        <Using Remove="System.Windows.Forms" />
+        <Using Remove="System.Drawing" />
         <Content Include="images\icon.png">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>
@@ -51,6 +47,10 @@
                           PrivateAssets="all" />
         <EmbeddedResource Include="..\BetterMusicControl.Backend\bin\$(Configuration)\net10.0-windows10.0.19041.0\BetterMusicControl.Backend.dll">
             <LogicalName>BetterMusicControl.Embedded.BetterMusicControl.Backend.dll</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\icons_hd_24.png">
+            <LogicalName>BetterMusicControl.Embedded.icons_hd_24.png</LogicalName>
             <WithCulture>false</WithCulture>
         </EmbeddedResource>
         <EmbeddedResource Include="images\icons_hd_48.png">
@@ -71,6 +71,14 @@
         </EmbeddedResource>
         <EmbeddedResource Include="images\deepseek_chibi.png">
             <LogicalName>BetterMusicControl.Embedded.deepseek_chibi.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\claude_chibi.png">
+            <LogicalName>BetterMusicControl.Embedded.claude_chibi.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\claude_lounge.png">
+            <LogicalName>BetterMusicControl.Embedded.claude_lounge.png</LogicalName>
             <WithCulture>false</WithCulture>
         </EmbeddedResource>
         <EmbeddedResource Include="images\deepseek_lounge.png">

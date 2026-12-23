@@ -18,6 +18,7 @@ public sealed record MediaSnapshot
     public bool CanSeek { get; init; }
     public TimeSpan Position { get; init; }
     public TimeSpan Duration { get; init; }
+    public long PositionSampledAtTick { get; init; }
     public string CoverPath { get; init; } = string.Empty;
     public string BlurredCoverPath { get; init; } = string.Empty;
     public Vector4 CoverAccent { get; init; }
