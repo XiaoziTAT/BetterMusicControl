@@ -25,6 +25,7 @@ internal enum HdIcon
     VolumeLow = 15,
     VolumeHigh = 16,
     Music = 17,
+    Settings = 18,
 }
 
 /// <summary>
@@ -34,7 +35,7 @@ internal enum HdIcon
 /// </summary>
 internal sealed class OverlayIconAtlas
 {
-    private const int IconCount = 18;
+    private const int IconCount = 19;
     private const int PadPx = 4;
     private const int SmallCellIconPx = 48;
     private const int LargeCellIconPx = 96;

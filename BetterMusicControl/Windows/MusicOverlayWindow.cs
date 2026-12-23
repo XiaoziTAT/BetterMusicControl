@@ -1,6 +1,7 @@
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
@@ -36,6 +37,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private bool stylePushed;
     private bool applySize = true;
+    private bool prewarmRequested;
     private ImGuiWindowFlags lastAppliedFlags;
     private float lastAppliedConstraintScale = -1f;
     private float lastAppliedUiScale = -1f;
@@ -191,13 +193,56 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     {
         this.plugin = plugin;
         RespectCloseHotkey = false;
+        PrewarmLayoutFonts();
     }
 
     public void Dispose()
     {
     }
 
-    public void RequestSizeApply() => applySize = true;
+    public void RequestSizeApply()
+    {
+        applySize = true;
+        prewarmRequested = true;
+    }
+
+    private void PrewarmLayoutFonts()
+    {
+        var config = plugin.Config;
+        var scale = plugin.LayoutScale;
+        var cardHeight = Math.Clamp(config.WindowHeight, 110, 220) * scale;
+        var primaryRawSize = MathF.Round(config.PrimaryFontSize * scale);
+        var secondaryRawSize = MathF.Round(config.SecondaryFontSize * scale);
+
+        var idleTopBound = 10f * scale;
+        var idleBottomBound = cardHeight - 26f * scale;
+        var idleAvailH = MathF.Max(24f * scale, idleBottomBound - idleTopBound);
+        var idleLayout = ComputeTwoLineLayout(primaryRawSize, secondaryRawSize, idleAvailH, minGap: 6f * scale, maxGap: 14f * scale, scale);
+
+        var extraHeight = MathF.Max(0f, cardHeight - 110f * scale);
+        var controlsCenterY = 63f * scale + extraHeight * 0.48f;
+        var controlsTopY = controlsCenterY - 20f * scale - 4f * scale;
+
+        var transitionTop = 6f * scale + extraHeight * 0.10f;
+        var transitionAvailH = MathF.Max(22f * scale, controlsTopY - transitionTop);
+        var transitionLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, transitionAvailH, minGap: 3f * scale, maxGap: 8f * scale, scale);
+
+        var headerTop = 6f * scale + extraHeight * 0.14f;
+        var headerAvailH = MathF.Max(22f * scale, controlsTopY - headerTop);
+        var headerLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailH, minGap: 4f * scale, maxGap: 9f * scale, scale);
+
+        plugin.FontManager.PrewarmFonts(
+        [
+            primaryRawSize,
+            secondaryRawSize,
+            idleLayout.FirstSize,
+            idleLayout.SecondSize,
+            transitionLayout.FirstSize,
+            transitionLayout.SecondSize,
+            headerLayout.FirstSize,
+            headerLayout.SecondSize,
+        ]);
+    }
 
     public void OnIdleModeChanged()
     {
@@ -270,7 +315,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
 
         var constraintScale = MathF.Max(ImGuiHelpers.GlobalScale, 0.01f);
-        var uiScale = plugin.Config.UiScale;
+        var uiScale = plugin.LayoutScale;
         var idleMode = plugin.Config.IdleMode;
         var miniVinylSize = plugin.Config.MiniVinylSize;
         var theme = plugin.Config.ThemeStyle;
@@ -312,7 +357,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var accent = AccentColor;
         var gripAlpha = (IsMiniMode && miniExpandProgress < 0.98f) ? 0f : 1f;
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, plugin.Config.CornerRadius * plugin.Config.UiScale);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, plugin.Config.CornerRadius * plugin.LayoutScale);
         ImGui.PushStyleColor(ImGuiCol.ResizeGrip, new Vector4(accent.X, accent.Y, accent.Z, 0.55f * gripAlpha));
         ImGui.PushStyleColor(ImGuiCol.ResizeGripHovered, new Vector4(accent.X, accent.Y, accent.Z, 0.85f * gripAlpha));
         ImGui.PushStyleColor(ImGuiCol.ResizeGripActive, new Vector4(accent.X, accent.Y, accent.Z, 1f * gripAlpha));
@@ -335,7 +380,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         lastWindowSize = ImGui.GetWindowSize();
         if (IsMiniMode && !miniAnchorInitialized && lastWindowSize.X > 1f && lastWindowSize.Y > 1f)
         {
-            var scale = plugin.Config.UiScale;
+            var scale = plugin.LayoutScale;
             miniAnchoredRight = ComputeMiniAnchoredRight(lastWindowPos.X + lastWindowSize.X * 0.5f);
             var localCenter = ComputeMiniLocalCenter(miniExpandEased, lastWindowSize.X, lastWindowSize.Y, scale, miniAnchoredRight);
             miniAnchorCenter = lastWindowPos + localCenter;
@@ -458,7 +503,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private void PrepareWindowLayoutBeforeBegin()
     {
-        var uiScale = plugin.Config.UiScale;
+        var uiScale = plugin.LayoutScale;
         var theme = plugin.Config.ThemeStyle;
         var fullCardWidth = Math.Clamp(plugin.Config.WindowWidth * uiScale, 400f * uiScale, 900f * uiScale);
         var fullCardHeight = Math.Clamp(plugin.Config.WindowHeight * uiScale, 110f * uiScale, 220f * uiScale);
@@ -663,7 +708,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (IsMiniMode && miniAnchorInitialized && miniExpandProgress >= 0.995f && pendingWindowDrag == Vector2.Zero)
         {
             // Keep center anchor synced if user moved/resized the fully expanded window via ImGui chrome.
-            var curScale = plugin.Config.UiScale;
+            var curScale = plugin.LayoutScale;
             var curPos = ImGui.GetWindowPos();
             var curSize = ImGui.GetWindowSize();
             var localCenter = ComputeMiniLocalCenter(1f, curSize.X, curSize.Y, curScale, miniAnchoredRight);
@@ -678,7 +723,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             return;
         }
 
-        var uiScale = MathF.Max(plugin.Config.UiScale, 0.01f);
+        var uiScale = MathF.Max(plugin.LayoutScale, 0.01f);
         var expPad = GetExpandedOverflow(uiScale, plugin.Config.ThemeStyle, IsMiniMode && miniAnchoredRight);
         var logical = (ImGui.GetWindowSize() - new Vector2(expPad.Left + expPad.Right, expPad.Top + expPad.Bottom)) / uiScale;
         var width = Math.Clamp((int)MathF.Round(logical.X), 400, 900);
@@ -745,6 +790,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private void DrawOverlay()
     {
+        if (prewarmRequested && !plugin.FontManager.HasPendingRebuild)
+        {
+            prewarmRequested = false;
+            PrewarmLayoutFonts();
+        }
+
         var state = plugin.Current;
         ImGui.SetWindowFontScale(1f);
         if (plugin.PlaylistOpen && !state.HasSession)
@@ -764,7 +815,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         lastCardPos = cardPos;
         lastCardSize = cardSize;
 
-        var scale = plugin.Config.UiScale;
+        var scale = plugin.LayoutScale;
         var mouse = ImGui.GetIO().MousePos;
         var cardEnd = cardPos + cardSize;
         var rawHovered = mouse.X >= cardPos.X && mouse.X <= cardEnd.X
@@ -943,7 +994,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             && !ImGui.IsAnyItemHovered()
             && ImGui.IsMouseHoveringRect(cardPos, cardEnd))
         {
-            ImGui.SetTooltip(state.Error);
+            SetPaddedTooltip(state.Error);
         }
     }
 
@@ -1699,27 +1750,27 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var controlsCenterY = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
         var headerTopBound = 6f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.10f;
         var headerAvailH = MathF.Max(22f * scale, (controlsCenterY - 20f * scale - 4f * scale) - headerTopBound);
-        var targetLayout = ComputeTwoLineLayout(primaryRawSize * 0.86f, secondaryRawSize * 0.86f, headerAvailH, minGap: 3f * scale, maxGap: 8f * scale, scale);
+        var targetLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailH, minGap: 3f * scale, maxGap: 8f * scale, scale);
         var targetTitleY = headerTopBound;
         var targetArtistY = targetTitleY + targetLayout.FirstSize + targetLayout.Gap;
 
         var morphedPrimaryY = idlePrimaryY + (targetTitleY - idlePrimaryY) * hoverMorph;
-        var morphedPrimarySize = idleLayout.FirstSize + (targetLayout.FirstSize - idleLayout.FirstSize) * hoverMorph;
+        // Switch only between the two prewarmed endpoint sizes at maximum transition blur.
+        var primaryFontSize = hoverMorph < 0.5f ? idleLayout.FirstSize : targetLayout.FirstSize;
         var softenFactor = MathF.Sin(hoverMorph * MathF.PI);
         var ink = InkColor;
 
         using (PushFont(PrimaryFont))
         {
-            var fontSize = morphedPrimarySize;
+            var fontSize = primaryFontSize;
             var basePos = cardPos + new Vector2(textX, morphedPrimaryY);
             var laneSize = new Vector2(laneWidth, fontSize + 6f * scale);
 
             if (previousLyricText.Length > 0 && lyricEased < 0.999f)
             {
                 var outOffset = new Vector2(0f, -8f * scale * lyricEased);
-                var outFont = fontSize * (1f - 0.04f * lyricEased);
                 var outColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, 1f - lyricEased));
-                DrawMarqueeText(draw, previousLyricText, basePos + outOffset, laneSize, outFont, outColor, bold: true, elapsed: 0f);
+                DrawMarqueeText(draw, previousLyricText, basePos + outOffset, laneSize, fontSize, outColor, bold: true, elapsed: 0f);
             }
 
             var inPos = basePos + new Vector2(0f, 8f * scale * (1f - lyricEased));
@@ -1736,12 +1787,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
 
         var morphedSecondaryY = idleSecondaryY + (targetArtistY - idleSecondaryY) * hoverMorph;
-        var morphedSecondarySize = idleLayout.SecondSize + (targetLayout.SecondSize - idleLayout.SecondSize) * hoverMorph;
+        var secondaryFontSize = hoverMorph < 0.5f ? idleLayout.SecondSize : targetLayout.SecondSize;
         var eqReserve = state.HasSession ? 24f * scale : 0f;
 
         using (PushFont(BodyFont))
         {
-            var fontSize = morphedSecondarySize;
+            var fontSize = secondaryFontSize;
             DrawMarqueeText(
                 draw,
                 secondary,
@@ -1874,6 +1925,44 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
+    private static (float FirstSize, float SecondSize, float Gap, float TotalHeight) ComputeHeaderLayout(
+        float firstRaw,
+        float secondRaw,
+        float availableHeight,
+        float minGap,
+        float maxGap,
+        float scale)
+    {
+        var first = MathF.Max(1f, MathF.Round(firstRaw));
+        var second = MathF.Max(1f, MathF.Round(secondRaw));
+        var gap = Math.Clamp(MathF.Min(firstRaw, secondRaw) * 0.28f, minGap, maxGap);
+        if (first + second + gap <= availableHeight)
+        {
+            return (first, second, gap, first + second + gap);
+        }
+
+        // 空间不足时直接求出可容纳的整数字号；之后按结果构建字体，不缩放位图。
+        gap = MathF.Max(3f * scale, minGap * 0.75f);
+        var minFirst = MathF.Min(first, MathF.Max(1f, MathF.Round(12f * scale)));
+        var minSecond = MathF.Min(second, MathF.Max(1f, MathF.Round(10f * scale)));
+        while (first + second + gap > availableHeight + 0.001f
+               && (first > minFirst || second > minSecond))
+        {
+            var firstRatio = first / MathF.Max(1f, firstRaw);
+            var secondRatio = second / MathF.Max(1f, secondRaw);
+            if (first > minFirst && (second <= minSecond || firstRatio >= secondRatio))
+            {
+                first -= 1f;
+            }
+            else if (second > minSecond)
+            {
+                second -= 1f;
+            }
+        }
+
+        return (first, second, gap, first + second + gap);
+    }
+
     private static (float FirstSize, float SecondSize, float Gap, float TotalHeight) ComputeTwoLineLayout(
         float firstRaw,
         float secondRaw,
@@ -1892,8 +1981,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var compactGap = MathF.Max(3f * scale, minGap * 0.75f);
         var usableText = MathF.Max(14f * scale, availableHeight - compactGap);
         var fitScale = Math.Clamp(usableText / MathF.Max(1f, firstRaw + secondRaw), 0.45f, 1f);
-        var first = firstRaw * fitScale;
-        var second = secondRaw * fitScale;
+        var first = MathF.Max(1f, MathF.Round(firstRaw * fitScale));
+        var second = MathF.Max(1f, MathF.Round(secondRaw * fitScale));
         return (first, second, compactGap, first + compactGap + second);
     }
 
@@ -1939,10 +2028,11 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var right = mirrored ? cardSize.X - ModernTextX * scale : cardSize.X - chibiEdgeMargin;
         var hideSize = 24f * scale;
         var lockSize = 22f * scale;
+        var settingsSize = 22f * scale;
         var listSize = 22f * scale;
         var buttonGap = 8f * scale;
         var headerShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.14f;
-        var headerWidth = MathF.Max(10f, right - textX - hideSize - lockSize - buttonGap - 8f * scale);
+        var headerWidth = MathF.Max(10f, right - textX - hideSize - lockSize - settingsSize - buttonGap * 2f - 8f * scale);
         var verticalShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
         var controlsCenterYPre = 63f * scale + verticalShiftPre;
         var controlsTopY = controlsCenterYPre - 20f * scale - 4f * scale;
@@ -1955,29 +2045,29 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (headerAlpha > 0.005f)
         {
             float titleRawH;
-            using (PushFont(TitleFont))
+            using (PushFont(PrimaryFont))
             {
                 titleRawH = ImGui.GetFontSize();
             }
 
             float subRawH;
-            using (PushFont(SmallFont))
+            using (PushFont(BodyFont))
             {
                 subRawH = ImGui.GetFontSize();
             }
 
-            var headerLayout = ComputeTwoLineLayout(titleRawH, subRawH, headerAvailableH, minGap: 4f * scale, maxGap: 9f * scale, scale);
-            var titleY = headerTopY + MathF.Max(0f, (headerAvailableH - headerLayout.TotalHeight) * 0.35f);
+            var headerLayout = ComputeHeaderLayout(titleRawH, subRawH, headerAvailableH, minGap: 4f * scale, maxGap: 9f * scale, scale);
+            var titleY = headerTopY + 3f * scale + MathF.Max(0f, (headerAvailableH - headerLayout.TotalHeight) * 0.35f);
             var subY = titleY + headerLayout.FirstSize + headerLayout.Gap;
 
             var headerVtx = draw.VtxBuffer.Size;
-            using (PushFont(TitleFont))
+            using (PushFont(PrimaryFont))
             {
                 var fSize = headerLayout.FirstSize;
                 DrawMarqueeText(draw, copy.Title, cardPos + new Vector2(textX, titleY + headerSlide), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(InkColor), bold: true, elapsed);
             }
 
-            using (PushFont(SmallFont))
+            using (PushFont(BodyFont))
             {
                 var fSize = headerLayout.SecondSize;
                 DrawMarqueeText(draw, copy.Subtitle, cardPos + new Vector2(textX, subY + headerSlide * 1.15f), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(MutedColor), bold: false, elapsed);
@@ -1990,7 +2080,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var actionsAlpha = SmoothStep(actionsRaw);
         var actionsSlideX = (1f - EaseOutCubic(actionsRaw)) * 6f * scale;
         var hidePosition = cardPos + new Vector2(right - hideSize + actionsSlideX, 8f * scale + headerShift);
-        var lockPosition = cardPos + new Vector2(right - hideSize - buttonGap - lockSize + actionsSlideX * 1.3f, 9f * scale + headerShift);
+        var settingsPosition = cardPos + new Vector2(right - hideSize - buttonGap - settingsSize + actionsSlideX * 1.15f, 9f * scale + headerShift);
+        var lockPosition = cardPos + new Vector2(right - hideSize - settingsSize - buttonGap * 2f - lockSize + actionsSlideX * 1.3f, 9f * scale + headerShift);
 
         if (actionsAlpha > 0.005f)
         {
@@ -2013,6 +2104,20 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     extraScale: lockBounce))
             {
                 plugin.ToggleLock();
+            }
+
+            if (DrawIconButton(
+                    "##ModernSettings",
+                    ModernIcon.Settings,
+                    settingsPosition,
+                    settingsSize,
+                    scale,
+                    true,
+                    "打开设置",
+                    interactive: interactive,
+                    deltaTime: deltaTime))
+            {
+                plugin.OpenConfigUi();
             }
 
             if (DrawIconButton(
@@ -2276,7 +2381,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             seekDragging = false;
             if (hovered && state.HasSession && state.Duration > TimeSpan.Zero)
             {
-                ImGui.SetTooltip("当前播放器不可用");
+                SetPaddedTooltip("当前播放器不可用");
             }
         }
 
@@ -2418,7 +2523,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         if (muteHovered)
         {
-            ImGui.SetTooltip(state.HasSession ? (state.IsMuted ? "取消静音" : "静音") : "当前没有可静音的播放器会话");
+            SetPaddedTooltip(state.HasSession ? (state.IsMuted ? "取消静音" : "静音") : "当前没有可静音的播放器会话");
         }
 
         var barLeft = iconX + 23f * scale;
@@ -2495,10 +2600,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         if (hovered)
         {
-            ImGui.SetTooltip(state.HasSession
+            SetPaddedTooltip(state.HasSession
                 ? (state.IsMuted ? $"音量：{displayPercent:F0}%（已静音）" : $"音量：{displayPercent:F0}%")
                 : "当前没有可调节音量的播放器会话");
         }
+    }
+
+    private void SetPaddedTooltip(string text)
+    {
+        var scale = plugin.LayoutScale;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 6f * scale));
+        ImGui.SetTooltip(text);
+        ImGui.PopStyleVar();
     }
 
     private bool DrawIconButton(
@@ -2638,7 +2751,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     : tooltip + "（当前不可用）";
             if (!string.IsNullOrEmpty(tip))
             {
-                ImGui.SetTooltip(tip);
+                SetPaddedTooltip(tip);
             }
         }
 
@@ -2700,6 +2813,24 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         draw.AddText(font, fontSize, snapped, color, text);
     }
 
+    private void DrawNativeText(ImDrawListPtr draw, Vector2 pos, uint color, string text)
+    {
+        var snapped = new Vector2(MathF.Round(pos.X), MathF.Round(pos.Y));
+        if (plugin.Config.TextShadow)
+        {
+            var sourceAlpha = ((color >> 24) & 0xFF) / 255f;
+            var shadowAlpha = sourceAlpha * plugin.Config.TextShadowOpacity;
+            if (shadowAlpha > 0.01f)
+            {
+                var shadowColor = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, shadowAlpha));
+                draw.AddText(snapped + new Vector2(1f, 1f), shadowColor, text);
+            }
+        }
+
+        // 与 ALittleChange 一致：使用当前 Push 的字体及其原生字号。
+        draw.AddText(snapped, color, text);
+    }
+
     private void DrawMarqueeText(ImDrawListPtr draw, string text, Vector2 pos, Vector2 laneSize, float fontSize, uint color, bool bold, float elapsed)
     {
         if (laneSize.X <= 1f || string.IsNullOrEmpty(text))
@@ -2707,12 +2838,15 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             return;
         }
 
+        fontSize = MathF.Max(1f, MathF.Round(fontSize));
+        var exactFont = plugin.FontManager.GetCachedFont(fontSize);
+        using var cachedFont = PushFont(exactFont);
+
         // Only apply faux bold offset on GameAxis; modern FreeType fonts (NotoSansCjkMedium etc.)
         // are already crisp at target weight and double-drawing horizontally makes CJK blurry.
         var useFauxBold = bold && plugin.Config.FontSource == OverlayFontSource.GameAxis;
         var boldOffset = useFauxBold ? 1f : 0f;
-        var font = ImGui.GetFont();
-        var textWidth = ImGui.CalcTextSize(text).X * (fontSize / Math.Max(1f, ImGui.GetFontSize())) + boldOffset;
+        var textWidth = ImGui.CalcTextSize(text).X + boldOffset;
         var overflowing = textWidth > laneSize.X;
         var gap = Math.Max(0f, plugin.Config.MarqueeGap);
         var offset = 0f;
@@ -2723,19 +2857,19 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         draw.PushClipRect(pos, pos + laneSize, true);
         var origin = new Vector2(pos.X - offset, pos.Y);
-        DrawCrispText(draw, font, fontSize, origin, color, text);
+        DrawNativeText(draw, origin, color, text);
         if (useFauxBold)
         {
-            draw.AddText(font, fontSize, new Vector2(MathF.Round(origin.X + boldOffset), MathF.Round(origin.Y)), color, text);
+            draw.AddText(new Vector2(MathF.Round(origin.X + boldOffset), MathF.Round(origin.Y)), color, text);
         }
 
         if (overflowing)
         {
             var wrapped = new Vector2(origin.X + textWidth + gap, origin.Y);
-            DrawCrispText(draw, font, fontSize, wrapped, color, text);
+            DrawNativeText(draw, wrapped, color, text);
             if (useFauxBold)
             {
-                draw.AddText(font, fontSize, new Vector2(MathF.Round(wrapped.X + boldOffset), MathF.Round(wrapped.Y)), color, text);
+                draw.AddText(new Vector2(MathF.Round(wrapped.X + boldOffset), MathF.Round(wrapped.Y)), color, text);
             }
         }
 
@@ -2940,6 +3074,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             ModernIcon.Lock => HdIcon.Lock,
             ModernIcon.Unlock => HdIcon.Unlock,
             ModernIcon.Close => HdIcon.Close,
+            ModernIcon.Settings => HdIcon.Settings,
             _ => HdIcon.Music,
         };
 
@@ -3148,6 +3283,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         ModeOrder,
         Lock,
         Unlock,
+        Settings,
         Close,
     }
 }

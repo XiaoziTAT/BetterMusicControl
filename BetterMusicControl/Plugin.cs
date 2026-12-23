@@ -10,7 +10,7 @@ using Dalamud.Plugin.Services;
 
 namespace BetterMusicControl;
 
-public sealed class Plugin : IDalamudPlugin
+public sealed class Plugin : IAsyncDalamudPlugin
 {
     private const string PrimaryCommand = "/music";
     private const string AliasCommand = "/bmc";
@@ -22,20 +22,22 @@ public sealed class Plugin : IDalamudPlugin
     public ICondition Condition { get; }
     public IPluginLog Log { get; }
 
-    public Configuration Config { get; }
+    public Configuration Config { get; private set; } = null!;
     public WindowSystem WindowSystem { get; } = new("BetterMusicControl");
 
-    internal OverlayFontManager FontManager { get; }
-    internal OverlayIconAtlas IconAtlas { get; }
-    internal GeminiSkinAssets SkinAssets { get; }
-    internal DeepSeekSkinAssets DeepSeekAssets { get; }
-    internal MusicOverlayWindow OverlayWindow { get; }
-    internal MusicPlaylistWindow PlaylistWindow { get; }
-    internal MusicConfigWindow ConfigWindow { get; }
+    public float LayoutScale => Config.UiScale;
 
-    private readonly BackendClient backend;
-    private readonly RefreshPump refreshPump;
-    private readonly string cacheDirectory;
+    internal OverlayFontManager FontManager { get; private set; } = null!;
+    internal OverlayIconAtlas IconAtlas { get; private set; } = null!;
+    internal GeminiSkinAssets SkinAssets { get; private set; } = null!;
+    internal DeepSeekSkinAssets DeepSeekAssets { get; private set; } = null!;
+    internal MusicOverlayWindow OverlayWindow { get; private set; } = null!;
+    internal MusicPlaylistWindow PlaylistWindow { get; private set; } = null!;
+    internal MusicConfigWindow ConfigWindow { get; private set; } = null!;
+
+    private BackendClient backend = null!;
+    private RefreshPump refreshPump = null!;
+    private string cacheDirectory = string.Empty;
 
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
@@ -58,7 +60,8 @@ public sealed class Plugin : IDalamudPlugin
         IChatGui chatGui,
         ITextureProvider textureProvider,
         ICondition condition,
-        IPluginLog log)
+        IPluginLog log,
+        IFramework framework)
     {
         PluginInterface = pluginInterface;
         CommandManager = commandManager;
@@ -66,61 +69,87 @@ public sealed class Plugin : IDalamudPlugin
         TextureProvider = textureProvider;
         Condition = condition;
         Log = log;
-
-        Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        Config.Normalize();
-        SaveConfig();
-
-        cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
-        Directory.CreateDirectory(cacheDirectory);
-
-        var pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
-        EmbeddedDependencies.SetPluginDirectory(pluginDirectory);
-        backend = new BackendClient(cacheDirectory, pluginDirectory);
-
-        FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
-        FontManager.EnsureBuilt(Config);
-        IconAtlas = new OverlayIconAtlas(TextureProvider);
-        SkinAssets = new GeminiSkinAssets(TextureProvider);
-        DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
-
-        OverlayWindow = new MusicOverlayWindow(this);
-        PlaylistWindow = new MusicPlaylistWindow(this);
-        ConfigWindow = new MusicConfigWindow(this);
-        WindowSystem.AddWindow(OverlayWindow);
-        WindowSystem.AddWindow(PlaylistWindow);
-        WindowSystem.AddWindow(ConfigWindow);
-
-        ApplyUiVisibilityHooks();
-        OverlayWindow.ApplyOptions();
-        OverlayWindow.IsOpen = Config.OverlayEnabled;
-
-        PluginInterface.UiBuilder.Draw += DrawUi;
-        PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
-        PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
-
-        var cmdInfo = new CommandInfo(OnCommand)
-        {
-            HelpMessage = "音乐播放器控制命令\n"
-                + "  - /music - 显示或隐藏悬浮窗\n"
-                + "  - /music playpause | play | pause - 播放 / 暂停\n"
-                + "  - /music next | prev - 下一曲 / 上一曲\n"
-                + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
-                + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
-                + "  - /music config - 打开插件设置窗口",
-        };
-        CommandManager.AddHandler(PrimaryCommand, cmdInfo);
-        CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
-        {
-            HelpMessage = "同 /music：" + CommandParser.Usage,
-            ShowInHelp = false,
-        });
-
-        refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
-        refreshPump.Start();
+        Framework = framework;
     }
 
-    public void Dispose()
+    private IFramework Framework { get; }
+
+    public async Task LoadAsync(CancellationToken cancellationToken)
+    {
+        string? pluginDirectory = null;
+        await Framework.Run
+        (
+            () =>
+            {
+                Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+                Config.Normalize();
+                SaveConfig();
+
+                cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
+                Directory.CreateDirectory(cacheDirectory);
+
+                pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
+                var dependencyDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "dependencies");
+                EmbeddedDependencies.SetDirectories(pluginDirectory, dependencyDirectory);
+            },
+            cancellationToken
+        ).ConfigureAwait(false);
+
+        // Network access must stay off the Framework thread; existing local files skip it entirely.
+        await EmbeddedDependencies.EnsureDependenciesAsync(pluginDirectory, cancellationToken).ConfigureAwait(false);
+
+        await Framework.Run
+        (
+            () =>
+            {
+                backend = new BackendClient(cacheDirectory, pluginDirectory);
+
+                FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
+                FontManager.EnsureBuilt(Config);
+                IconAtlas = new OverlayIconAtlas(TextureProvider);
+                SkinAssets = new GeminiSkinAssets(TextureProvider);
+                DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
+
+                OverlayWindow = new MusicOverlayWindow(this);
+                PlaylistWindow = new MusicPlaylistWindow(this);
+                ConfigWindow = new MusicConfigWindow(this);
+                WindowSystem.AddWindow(OverlayWindow);
+                WindowSystem.AddWindow(PlaylistWindow);
+                WindowSystem.AddWindow(ConfigWindow);
+
+                ApplyUiVisibilityHooks();
+                OverlayWindow.ApplyOptions();
+                OverlayWindow.IsOpen = Config.OverlayEnabled;
+
+                PluginInterface.UiBuilder.Draw += DrawUi;
+                PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
+                PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
+
+                var cmdInfo = new CommandInfo(OnCommand)
+                {
+                    HelpMessage = "音乐播放器控制命令\n"
+                        + "  - /music - 显示或隐藏悬浮窗\n"
+                        + "  - /music playpause | play | pause - 播放 / 暂停\n"
+                        + "  - /music next | prev - 下一曲 / 上一曲\n"
+                        + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
+                        + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
+                        + "  - /music config - 打开插件设置窗口",
+                };
+                CommandManager.AddHandler(PrimaryCommand, cmdInfo);
+                CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
+                {
+                    HelpMessage = "同 /music：" + CommandParser.Usage,
+                    ShowInHelp = false,
+                });
+
+                refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
+                refreshPump.Start();
+            },
+            cancellationToken
+        ).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
     {
         Interlocked.Increment(ref generation);
         PluginInterface.UiBuilder.Draw -= DrawUi;
@@ -131,19 +160,22 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(AliasCommand);
 
         WindowSystem.RemoveAllWindows();
-        OverlayWindow.Dispose();
-        FontManager.Dispose();
+        OverlayWindow?.Dispose();
+        FontManager?.Dispose();
 
-        refreshPump.Cancel();
-        try
+        if (refreshPump is not null)
         {
-            refreshPump.StopAsync().Wait(600);
-        }
-        catch
-        {
+            refreshPump.Cancel();
+            try
+            {
+                await refreshPump.StopAsync().WaitAsync(TimeSpan.FromMilliseconds(600)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
         }
 
-        backend.Dispose();
+        backend?.Dispose();
     }
 
     private void DrawUi()

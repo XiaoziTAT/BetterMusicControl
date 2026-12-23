@@ -693,6 +693,17 @@ internal sealed class MusicConfigWindow : Window
 
     private void DrawPlayerTab(Configuration config)
     {
+        ImGui.TextUnformatted("Windows 媒体运行库");
+        DrawDependencyStatus("WinRT.Runtime.dll", EmbeddedDependencies.IsDependencyReady("WinRT.Runtime"));
+        DrawDependencyStatus(
+            "Microsoft.Windows.SDK.NET.dll",
+            EmbeddedDependencies.IsDependencyReady("Microsoft.Windows.SDK.NET"));
+        ImGui.TextDisabled("缺失时会自动下载一次，校验后保存到插件配置目录。");
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         ImGui.TextUnformatted("播放器与同步");
 
         using (var combo = ImRaii.Combo("优先播放器###PreferredPlayer", PlayerOption.GetDisplayName(config.PreferredPlayer)))
@@ -744,6 +755,13 @@ internal sealed class MusicConfigWindow : Window
         {
             ImGui.TextDisabled("等待 Windows 媒体会话（请在播放器设置中开启 SMTC）…");
         }
+    }
+
+    private static void DrawDependencyStatus(string fileName, bool ready)
+    {
+        ImGui.TextUnformatted(fileName + "：");
+        ImGui.SameLine();
+        ImGui.TextColored(ready ? AccentGreen : ErrorColor, ready ? "已就绪" : "未就绪");
     }
 
     private void ApplySkinChange()

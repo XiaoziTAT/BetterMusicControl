@@ -1,41 +1,55 @@
-using System.Text.Unicode;
 using BetterMusicControl.Core;
-using Dalamud;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.GameFonts;
 using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Interface.Utility;
 
 namespace BetterMusicControl.Windows;
 
 /// <summary>
-/// Manages an isolated, non-global-scaled Dalamud FontAtlas so text and vector
-/// icons are rasterized at exact 1:1 target pixel sizes with PixelSnapH = true.
-/// Rebuilding fonts here never impacts FF14 or other plugins.
+/// 插件独立的字体图集。同一帧请求的字号会合并为一次构建，避免初始化整套
+/// OmenTools 服务，也避免每个新字号分别重建一次图集。
 /// </summary>
 internal sealed class OverlayFontManager : IDisposable
 {
-    private static readonly ushort[] MusicGlyphRanges = BuildMusicGlyphRanges();
-
     private static readonly string[] ValidFontExtensions = [".ttf", ".otf", ".ttc"];
 
-    private readonly IFontAtlas isolatedAtlas;
+    private static readonly unsafe ushort[] DefaultFontRange = BuildRange(
+        null,
+        ImGui.GetIO().Fonts.GetGlyphRangesDefault(),
+        ImGui.GetIO().Fonts.GetGlyphRangesChineseFull(),
+        ImGui.GetIO().Fonts.GetGlyphRangesKorean());
 
+    private readonly IUiBuilder uiBuilder;
+    private readonly Dictionary<float, IFontHandle> fonts = [];
+
+    private IFontAtlas? fontAtlas;
     private IFontHandle? primaryFont;
     private IFontHandle? titleFont;
     private IFontHandle? bodyFont;
     private IFontHandle? smallFont;
 
+    private float primarySizePx;
+    private float titleSizePx;
+    private float bodySizePx;
+    private float smallSizePx;
+    private string currentFontPath = string.Empty;
+    private int currentFontFaceIndex;
+
     private FontSignature currentSignature;
+    private bool selectionInitialized;
     private bool pendingRebuild;
     private double pendingRebuildAt;
+    private bool resetRequested;
+    private volatile bool buildRequested;
+    private volatile bool buildInProgress;
+    private Exception? buildError;
     private bool disposed;
 
     public OverlayFontManager(IUiBuilder uiBuilder)
     {
-        isolatedAtlas = uiBuilder.CreateFontAtlas(
-            FontAtlasAutoRebuildMode.Async,
-            false,
-            "BetterMusicControl.HD");
+        this.uiBuilder = uiBuilder;
+        fontAtlas = uiBuilder.CreateFontAtlas(FontAtlasAutoRebuildMode.Disable);
     }
 
     public IFontHandle? PrimaryFont => primaryFont;
@@ -49,25 +63,55 @@ internal sealed class OverlayFontManager : IDisposable
         && bodyFont?.Available == true
         && smallFont?.Available == true;
 
+    internal bool HasPendingRebuild => pendingRebuild;
+
     public string StatusMessage { get; private set; } = "初始化中…";
+
+    /// <summary>
+    /// 按整数像素字号获取字体；缺失字号会在下一帧与其他字号合并构建。
+    /// </summary>
+    internal IFontHandle? GetCachedFont(float sizePx)
+    {
+        if (disposed)
+        {
+            return null;
+        }
+
+        var roundedSize = Math.Clamp(MathF.Round(sizePx), 1f, 256f);
+        return GetOrCreateFont(roundedSize);
+    }
+
+    /// <summary>
+    /// 提前登记一组整数像素字号，统一在下一帧构建。
+    /// </summary>
+    internal void PrewarmFonts(IEnumerable<float> sizes)
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        var roundedSizes = sizes
+            .Select(size => Math.Clamp(MathF.Round(size), 1f, 256f))
+            .Distinct();
+        foreach (var size in roundedSizes)
+        {
+            GetOrCreateFont(size);
+        }
+    }
 
     public void EnsureBuilt(Configuration config)
     {
         var signature = FontSignature.FromConfig(config);
-        if (primaryFont is null)
+        if (!selectionInitialized || !signature.Equals(currentSignature))
         {
             ApplySignature(signature);
             return;
         }
 
-        if (!signature.Equals(currentSignature))
-        {
-            ApplySignature(signature);
-        }
-        else
-        {
-            pendingRebuild = false;
-        }
+        pendingRebuild = false;
+        RefreshHandles();
+        UpdateStatus();
     }
 
     public void RequestRebuildDebounced(Configuration config, double nowSeconds, double delaySeconds = 0.25)
@@ -85,35 +129,26 @@ internal sealed class OverlayFontManager : IDisposable
 
     public void Tick(Configuration config, double nowSeconds)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         if (pendingRebuild && nowSeconds >= pendingRebuildAt)
         {
             pendingRebuild = false;
             ApplySignature(FontSignature.FromConfig(config));
         }
 
-        var loadEx = primaryFont?.LoadException
-            ?? titleFont?.LoadException
-            ?? bodyFont?.LoadException
-            ?? smallFont?.LoadException;
-        if (loadEx is { } ex)
+        if (resetRequested && !buildInProgress)
         {
-            StatusMessage = "字体加载失败：" + ex.Message;
+            ResetAtlas();
+            RefreshHandles();
         }
-        else if (IsReady)
-        {
-            StatusMessage = currentSignature.Source switch
-            {
-                OverlayFontSource.SystemFont when string.IsNullOrEmpty(currentSignature.ResolvedFilePath)
-                    => "未找到所选系统字体，已自动回退到思源黑体",
-                OverlayFontSource.CustomFile when string.IsNullOrEmpty(currentSignature.ResolvedFilePath)
-                    => "自定义字体路径无效，已自动回退到思源黑体",
-                _ => "文字渲染已完成",
-            };
-        }
-        else
-        {
-            StatusMessage = "正在渲染文字…";
-        }
+
+        StartBuild();
+        RefreshHandles();
+        UpdateStatus();
     }
 
     public void Dispose()
@@ -124,8 +159,18 @@ internal sealed class OverlayFontManager : IDisposable
         }
 
         disposed = true;
-        DisposeHandles();
-        isolatedAtlas.Dispose();
+        pendingRebuild = false;
+        resetRequested = false;
+        buildRequested = false;
+        primaryFont = null;
+        titleFont = null;
+        bodyFont = null;
+        smallFont = null;
+
+        if (!buildInProgress)
+        {
+            DisposeAtlas();
+        }
     }
 
     private void ApplySignature(FontSignature signature)
@@ -135,89 +180,217 @@ internal sealed class OverlayFontManager : IDisposable
             return;
         }
 
+        var hadSelection = selectionInitialized;
+        var desiredPath = signature.ResolvedFilePath;
+        var fontChanged = !string.Equals(currentFontPath, desiredPath, StringComparison.OrdinalIgnoreCase)
+            || currentFontFaceIndex != 0;
+
         currentSignature = signature;
+        currentFontPath = desiredPath;
+        currentFontFaceIndex = 0;
+        selectionInitialized = true;
         pendingRebuild = false;
-        StatusMessage = "正在后台构建高清字体图集…";
+        buildError = null;
+        StatusMessage = "正在渲染文字…";
 
-        using (isolatedAtlas.SuppressAutoRebuild())
+        var scale = signature.UiScale;
+        primarySizePx = MathF.Round(signature.PrimarySizePx * scale);
+        titleSizePx = MathF.Round(Math.Clamp(signature.PrimarySizePx, 12f, 32f) * scale);
+        bodySizePx = MathF.Round(signature.SecondarySizePx * scale);
+        smallSizePx = MathF.Round(Math.Clamp(signature.SecondarySizePx, 10f, 20f) * scale);
+
+        // 初次创建的空图集无需清除；只有真正切换字体时才丢弃旧字体。
+        if (fontChanged && hadSelection)
         {
-            DisposeHandles();
-
-            var scale = signature.UiScale;
-            var primaryPx = MathF.Round(signature.PrimarySizePx * scale);
-            var titlePx = MathF.Round(Math.Clamp(signature.PrimarySizePx * 0.86f, 12f, 32f) * scale);
-            var bodyPx = MathF.Round(signature.SecondarySizePx * scale);
-            var smallPx = MathF.Round(Math.Clamp(signature.SecondarySizePx * 0.86f, 10f, 20f) * scale);
-
-            primaryFont = CreateTextHandle(signature, primaryPx, preferMediumFallback: true);
-            titleFont = CreateTextHandle(signature, titlePx, preferMediumFallback: true);
-            bodyFont = CreateTextHandle(signature, bodyPx, preferMediumFallback: false);
-            smallFont = CreateTextHandle(signature, smallPx, preferMediumFallback: false);
+            resetRequested = true;
+            buildRequested = true;
+            if (!buildInProgress)
+            {
+                ResetAtlas();
+            }
         }
 
-        _ = isolatedAtlas.BuildFontsAsync();
+        RefreshHandles();
     }
 
-    private IFontHandle CreateTextHandle(FontSignature signature, float sizePx, bool preferMediumFallback)
+    private IFontHandle? GetOrCreateFont(float sizePx)
     {
-        if (signature.Source == OverlayFontSource.GameAxis)
+        if (disposed || fontAtlas is not { } atlas)
         {
-            // Build inside our isolated non-global-scaled atlas so GameAxis never
-            // pollutes or triggers rebuilds on Dalamud's shared global FontAtlas.
-            return isolatedAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, sizePx));
+            return null;
         }
 
-        var fontPath = signature.ResolvedFilePath;
-        var primaryAsset = signature.Source == OverlayFontSource.NotoSansCjkRegular
-            ? DalamudAsset.NotoSansCjkRegular
-            : DalamudAsset.NotoSansCjkMedium;
-        var fallbackAsset = preferMediumFallback
-            ? DalamudAsset.NotoSansCjkMedium
-            : DalamudAsset.NotoSansCjkRegular;
-
-        return isolatedAtlas.NewDelegateFontHandle(e => e.OnPreBuild(tk =>
+        if (fonts.TryGetValue(sizePx, out var cached))
         {
-            var cfg = new SafeFontConfig
-            {
-                SizePx = sizePx,
-                PixelSnapH = true,
-                OversampleH = 1,
-                OversampleV = 1,
-                GlyphRanges = MusicGlyphRanges,
-            };
+            return cached;
+        }
 
-            if ((signature.Source is OverlayFontSource.SystemFont or OverlayFontSource.CustomFile)
-                && IsValidFontFile(fontPath))
+        var fontPath = currentFontPath;
+        var fontFaceIndex = currentFontFaceIndex;
+        var iconFontHandle = atlas.NewDelegateFontHandle(e =>
+        {
+            e.OnPreBuild(tk =>
             {
-                try
+                tk.Font = tk.AddFontAwesomeIconFont(new()
                 {
-                    var mainFont = tk.AddFontFromFile(fontPath, cfg);
+                    SizePx = sizePx,
+                    PixelSnapH = true,
+                });
+            });
+        });
 
-                    // Merge Dalamud's built-in Noto Sans CJK as fallback so Japanese,
-                    // Korean, Traditional Chinese, and symbols never show missing boxes.
-                    var mergeCfg = new SafeFontConfig
+        var handle = atlas.NewDelegateFontHandle(e =>
+        {
+            e.OnPreBuild(tk =>
+            {
+                var font = File.Exists(fontPath)
+                    ? tk.AddFontFromFile(fontPath, new()
                     {
                         SizePx = sizePx,
                         PixelSnapH = true,
-                        OversampleH = 1,
-                        OversampleV = 1,
-                        FontNo = 2, // Simplified Chinese face in TTC
-                        GlyphRanges = MusicGlyphRanges,
-                        MergeFont = mainFont,
-                    };
-                    tk.AddDalamudAssetFont(fallbackAsset, mergeCfg);
-                    tk.Font = mainFont;
-                    return;
-                }
-                catch
-                {
-                    // Fall through cleanly to built-in NotoSansCjk if custom font file is corrupt.
-                }
-            }
+                        GlyphRanges = DefaultFontRange,
+                        FontNo = fontFaceIndex,
+                    })
+                    : tk.AddDalamudDefaultFont(sizePx, DefaultFontRange);
 
-            cfg.FontNo = 2; // Simplified Chinese face in NotoSansCjk TTC
-            tk.Font = tk.AddDalamudAssetFont(primaryAsset, cfg);
-        }));
+                tk.AddGameSymbol(new()
+                {
+                    SizePx = sizePx,
+                    PixelSnapH = true,
+                    MergeFont = font,
+                });
+                tk.Font = font;
+            });
+
+            e.OnPostBuild(tk =>
+            {
+                var iconFont = tk.GetFont(iconFontHandle);
+                tk.FitRatio(iconFont);
+                iconFont.Ascent = tk.Font.Ascent;
+                tk.CopyGlyphsAcrossFonts(
+                    iconFont,
+                    tk.Font,
+                    false,
+                    rangeLow: '\ue000',
+                    rangeHigh: '\uf8ff');
+            });
+        });
+
+        fonts.Add(sizePx, handle);
+        buildRequested = true;
+        return handle;
+    }
+
+    private void StartBuild()
+    {
+        if (disposed || buildInProgress || !buildRequested || resetRequested || fontAtlas is null)
+        {
+            return;
+        }
+
+        buildRequested = false;
+        buildInProgress = true;
+        _ = BuildAtlasAsync();
+    }
+
+    private async Task BuildAtlasAsync()
+    {
+        try
+        {
+            if (fontAtlas is { } atlas)
+            {
+                await atlas.BuildFontsAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            buildError = exception;
+        }
+        finally
+        {
+            buildInProgress = false;
+            if (disposed)
+            {
+                DisposeAtlas();
+            }
+        }
+    }
+
+    private void ResetAtlas()
+    {
+        resetRequested = false;
+        DisposeAtlas();
+        if (disposed)
+        {
+            return;
+        }
+
+        fontAtlas = uiBuilder.CreateFontAtlas(FontAtlasAutoRebuildMode.Disable);
+        buildRequested = true;
+        buildError = null;
+    }
+
+    private void DisposeAtlas()
+    {
+        fonts.Clear();
+        primaryFont = null;
+        titleFont = null;
+        bodyFont = null;
+        smallFont = null;
+        fontAtlas?.Dispose();
+        fontAtlas = null;
+    }
+
+    private void RefreshHandles()
+    {
+        if (disposed || !selectionInitialized)
+        {
+            return;
+        }
+
+        primaryFont = GetOrCreateFont(primarySizePx);
+        titleFont = GetOrCreateFont(titleSizePx);
+        bodyFont = GetOrCreateFont(bodySizePx);
+        smallFont = GetOrCreateFont(smallSizePx);
+    }
+
+    private void UpdateStatus()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        if (buildError is { } error)
+        {
+            StatusMessage = "字体加载失败：" + error.Message;
+            return;
+        }
+
+        var loadException = primaryFont?.LoadException
+            ?? titleFont?.LoadException
+            ?? bodyFont?.LoadException
+            ?? smallFont?.LoadException;
+        if (loadException is { } exception)
+        {
+            StatusMessage = "字体加载失败：" + exception.Message;
+            return;
+        }
+
+        if (buildInProgress || buildRequested || resetRequested)
+        {
+            StatusMessage = "正在渲染文字…";
+            return;
+        }
+
+        StatusMessage = currentSignature.Source switch
+        {
+            OverlayFontSource.SystemFont when string.IsNullOrEmpty(currentSignature.ResolvedFilePath)
+                => "未找到所选系统字体，已自动回退到卫月默认字体",
+            OverlayFontSource.CustomFile when string.IsNullOrEmpty(currentSignature.ResolvedFilePath)
+                => "自定义字体路径无效，已自动回退到卫月默认字体",
+            _ => "文字渲染已完成",
+        };
     }
 
     public static bool IsValidFontFile(string? path)
@@ -232,36 +405,31 @@ internal sealed class OverlayFontManager : IDisposable
         return ValidFontExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase) && File.Exists(trimmed);
     }
 
-    private void DisposeHandles()
+    private static unsafe ushort[] BuildRange(ushort[]? extraRanges, params ushort*[] nativeRanges)
     {
-        primaryFont?.Dispose();
-        titleFont?.Dispose();
-        bodyFont?.Dispose();
-        smallFont?.Dispose();
+        var builder = new ImFontGlyphRangesBuilderPtr(ImGuiNative.ImFontGlyphRangesBuilder());
+        try
+        {
+            foreach (var range in nativeRanges)
+            {
+                builder.AddRanges(range);
+            }
 
-        primaryFont = null;
-        titleFont = null;
-        bodyFont = null;
-        smallFont = null;
-    }
+            if (extraRanges is { Length: > 0 })
+            {
+                fixed (ushort* p = extraRanges)
+                {
+                    builder.AddRanges(p);
+                }
+            }
 
-    private static ushort[] BuildMusicGlyphRanges()
-    {
-        return new FluentGlyphRangeBuilder()
-            .With(
-                UnicodeRanges.BasicLatin,
-                UnicodeRanges.Latin1Supplement,
-                UnicodeRanges.GeneralPunctuation,
-                UnicodeRanges.CjkSymbolsandPunctuation,
-                UnicodeRanges.Hiragana,
-                UnicodeRanges.Katakana,
-                UnicodeRanges.HalfwidthandFullwidthForms)
-            .WithLanguage("zh-CN")
-            .WithLanguage("zh-TW")
-            .WithLanguage("ja-JP")
-            .WithLanguage("ko-KR")
-            .With("♪♫•·…—–「」『』【】（）《》〈〉、，。！？：；“”‘’～★☆♥♡→←↑↓×÷±°")
-            .Build();
+            builder.AddText("↔←→↑↓《》■※☀★☆♥♡℃℉°♪✓√◎◆◇●△▽▼▲≤≥≈");
+            return builder.BuildRangesToArray();
+        }
+        finally
+        {
+            builder.Destroy();
+        }
     }
 
     private readonly record struct FontSignature(

@@ -52,6 +52,7 @@ internal sealed class MediaSessionController : IDisposable
     private string cachedCoverPath = string.Empty;
     private string cachedBlurredPath = string.Empty;
     private System.Numerics.Vector4 cachedCoverAccent;
+    private long coverTrackSettleUntilTicks;
 
     public MediaSessionController(ArtworkCache artwork)
     {
@@ -930,8 +931,18 @@ internal sealed class MediaSessionController : IDisposable
         string coverPath;
         System.Numerics.Vector4 accent;
         string blurredPath;
+        var coverTrackChanged = !string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal);
+        if (coverTrackChanged)
+        {
+            // Some players publish the new title before replacing the SMTC thumbnail.
+            // Re-read for a short settling window so a stale first thumbnail is not
+            // permanently cached under the new track key.
+            coverTrackSettleUntilTicks = Environment.TickCount64 + 2000;
+        }
+
         if (options.NeedsCover
-            && string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal)
+            && !coverTrackChanged
+            && Environment.TickCount64 >= coverTrackSettleUntilTicks
             && cachedCoverPath.Length > 0
             && File.Exists(cachedCoverPath))
         {

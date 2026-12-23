@@ -2,7 +2,7 @@
   "Author": "xiaozi",
   "Name": "BetterMusicControl",
   "InternalName": "BetterMusicControl",
-  "AssemblyVersion": "1.1.0.0",
+  "AssemblyVersion": "1.1.0.1",
   "Description": "在游戏内显示一个高颜值迷你音乐播放器，通过 Windows 系统媒体会话(SMTC)控制网易云音乐、QQ音乐、Spotify 等播放器，支持播放/暂停、切歌、音量、进度跳转、播放模式切换与实时桌面歌词。\n内置高清独立字体渲染与超采样矢量图标、7 套个性皮肤（含「星梦哈基米」与「深海鲸语」二次元主题及完全自定义配色）、迷你旋转黑胶模式、分离式播放列表悬浮窗，以及过场动画 / GPose / 战斗自动隐藏。",
   "Punchline": "游戏内迷你音乐播放器与实时桌面歌词",
   "ApplicableVersion": "any",

@@ -107,7 +107,7 @@ internal sealed class MusicPlaylistWindow : Window
 
     public override void PreDraw()
     {
-        var scale = plugin.Config.UiScale;
+        var scale = plugin.LayoutScale;
         ApplyConstraints();
         ApplyWindowSizeAndPositionBeforeBegin(scale);
         var accent = AccentColor;
@@ -140,7 +140,7 @@ internal sealed class MusicPlaylistWindow : Window
     public override void Draw()
     {
         var config = plugin.Config;
-        var scale = config.UiScale;
+        var scale = plugin.LayoutScale;
         ImGui.SetWindowFontScale(1f);
 
         lastWindowPos = ImGui.GetWindowPos();
@@ -224,7 +224,7 @@ internal sealed class MusicPlaylistWindow : Window
     private void ApplyConstraints()
     {
         var constraintScale = MathF.Max(ImGuiHelpers.GlobalScale, 0.01f);
-        var uiScale = plugin.Config.UiScale;
+        var uiScale = plugin.LayoutScale;
         var theme = plugin.Config.ThemeStyle;
         if (MathF.Abs(constraintScale - lastAppliedConstraintScale) < 0.0001f
             && MathF.Abs(uiScale - lastAppliedUiScale) < 0.0001f
@@ -321,6 +321,14 @@ internal sealed class MusicPlaylistWindow : Window
         plugin.Config.PlaylistWindowWidth = width;
         plugin.Config.PlaylistWindowHeight = height;
         plugin.SaveConfig();
+    }
+
+    private void SetPaddedTooltip(string text)
+    {
+        var scale = plugin.LayoutScale;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 6f * scale));
+        ImGui.SetTooltip(text);
+        ImGui.PopStyleVar();
     }
 
     private void DrawSurface(Vector2 pos, Vector2 size, float scale)
@@ -568,7 +576,7 @@ internal sealed class MusicPlaylistWindow : Window
         plugin.IconAtlas.TryDraw(draw, HdIcon.Close, closeCenter, closeSize * 0.66f, InkColor);
         if (closeHovered)
         {
-            ImGui.SetTooltip("关闭播放列表");
+            SetPaddedTooltip("关闭播放列表");
         }
 
         if (closeClicked)
