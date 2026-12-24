@@ -43,9 +43,9 @@ internal sealed class VectorTextEntry
 /// </summary>
 internal sealed class OverlayVectorTextCache : IDisposable
 {
-    private const int MaxCacheEntries = 48;
+    private const int MaxCacheEntries = 256;
     private const int MaxOversizedEntries = 64;
-    private const int MaxConcurrentJobs = 2;
+    private const int MaxConcurrentJobs = 4;
     private const int DisposeDelayFrames = 3;
     private const int MaxOutputWidth = 4096;
     private const float EdtInf = 1e9f;
@@ -294,9 +294,10 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
     private void DrainCompletedOnUiThread()
     {
-        // Upload up to 4 newly rasterized lines per frame to keep UI frame time silky smooth.
+        // Upload up to 12 newly rasterized lines per frame so playlist & sidebar rows
+        // snap into supersampled clarity within a few frames while keeping frame time smooth.
         var uploaded = 0;
-        while (uploaded < 4 && completedQueue.TryDequeue(out var result))
+        while (uploaded < 12 && completedQueue.TryDequeue(out var result))
         {
             inFlight.Remove(result.Spec);
             if (disposed)
@@ -478,6 +479,12 @@ internal sealed class OverlayVectorTextCache : IDisposable
         else if (measuredW1x > 900f)
         {
             ss = 2;
+        }
+        else if (fontSizePx <= 16 && measuredW1x <= 520f)
+        {
+            // Promote small UI/playlist text (12-16px) to 4x supersampling (16 samples/px)
+            // for razor-sharp small CJK & Latin strokes without changing font size.
+            ss = 4;
         }
 
         var outW = Math.Clamp(requiredOutW, padPx * 2 + 4, MaxOutputWidth);

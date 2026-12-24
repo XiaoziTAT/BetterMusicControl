@@ -521,7 +521,7 @@ internal sealed class MusicConfigWindow : Window
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("开启3x超采样矢量文字渲染与高清矢量图标渲染");
+            ImGui.SetTooltip("开启主悬浮窗与播放列表的 3x/4x 高精度矢量超采样文字渲染，以及高清矢量图标渲染。");
         }
 
         if (config.UseVectorTextRenderer)
@@ -774,10 +774,31 @@ internal sealed class MusicConfigWindow : Window
 
         SaveAfterEdit();
 
+        var autoLyricSpeed = config.AutoAdaptiveLyricSpeed;
+        if (ImGui.Checkbox("歌词智能动态滚速###AutoAdaptiveLyricSpeed", ref autoLyricSpeed))
+        {
+            config.AutoAdaptiveLyricSpeed = autoLyricSpeed;
+            plugin.SaveConfig();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip(
+                "开启后，遇到较长歌词或悬浮窗较窄时，会根据当前歌词长度、窗口宽度、字体大小与该句时间轴时长自动调节滚动速度（并限制在人眼舒适阅读上限内），确保在切下一句前平稳看完。\n关闭则始终按下方固定速度循环滚动。");
+        }
+
         var marqueeSpeed = config.MarqueeSpeed;
-        if (ImGui.SliderFloat("长文本滚动速度###MarqueeSpeed", ref marqueeSpeed, 10f, 100f, "%.0f px/s"))
+        var speedLabel = config.AutoAdaptiveLyricSpeed
+            ? "基础滚动速度###MarqueeSpeed"
+            : "长文本滚动速度###MarqueeSpeed";
+        if (ImGui.SliderFloat(speedLabel, ref marqueeSpeed, 10f, 100f, "%.0f px/s"))
         {
             config.MarqueeSpeed = Math.Clamp(marqueeSpeed, 10f, 100f);
+        }
+
+        if (ImGui.IsItemHovered() && config.AutoAdaptiveLyricSpeed)
+        {
+            ImGui.SetTooltip("歌名/歌手名的循环滚速，同时作为歌词智能动态调速的基准速度与偏快/偏慢偏好。");
         }
 
         SaveAfterEdit();
@@ -816,9 +837,9 @@ internal sealed class MusicConfigWindow : Window
         }
 
         var plWidth = config.PlaylistWindowWidth;
-        if (ImGui.SliderInt("歌单窗宽度###PlaylistWidth", ref plWidth, 280, 720))
+        if (ImGui.SliderInt("歌单窗宽度###PlaylistWidth", ref plWidth, 220, 720))
         {
-            config.PlaylistWindowWidth = Math.Clamp(plWidth, 280, 720);
+            config.PlaylistWindowWidth = Math.Clamp(plWidth, 220, 720);
             plugin.PlaylistWindow.RequestSizeApply();
         }
 

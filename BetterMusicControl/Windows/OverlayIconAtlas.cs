@@ -112,7 +112,9 @@ internal sealed class OverlayIconAtlas : IDisposable
         Vector4 color,
         float rotationRadians = 0f,
         bool useCrispVector = true,
-        float sharpness = 1.20f)
+        float sharpness = 1.20f,
+        bool animating = false,
+        float baseDrawSize = 0f)
     {
         if (drawSize <= 1f || color.W <= 0.005f)
         {
@@ -121,22 +123,59 @@ internal sealed class OverlayIconAtlas : IDisposable
 
         var tint = ImGui.GetColorU32(color);
         var snappedSize = Math.Clamp((int)MathF.Round(drawSize), 6, 96);
+        var isRotated = MathF.Abs(rotationRadians) >= 0.001f;
+        var isSmoothMotion = animating || isRotated || MathF.Abs(drawSize - snappedSize) >= 0.06f;
 
-        // Use exact 1:1 dynamically resampled icon texture for non-rotated icons when enabled.
+        // Use exact 1:1 dynamically resampled icon texture when crisp vector mode is enabled.
+        // During smooth hover/press/spring animations, reuse the button's stable rest-size
+        // texture and sample at continuous sub-pixel coordinates (zero per-frame texture churn
+        // and silky 60/120/144+ FPS fluid scaling instead of choppy 1px integer steps).
+        var targetTexPx = baseDrawSize > 1f
+            ? Math.Clamp((int)MathF.Round(baseDrawSize), 6, 72)
+            : Math.Clamp(snappedSize, 6, 72);
         if (useCrispVector
-            && MathF.Abs(rotationRadians) < 0.001f
             && masterMasks96 is not null
-            && snappedSize <= 72
-            && TryGetOrBuildDynamicIcon(icon, snappedSize, sharpness, out var dynamicTex)
+            && targetTexPx <= 72
+            && TryGetOrBuildDynamicIcon(icon, targetTexPx, sharpness, out var dynamicTex)
             && dynamicTex is not null)
         {
-            var min = new Vector2(MathF.Round(center.X - snappedSize * 0.5f), MathF.Round(center.Y - snappedSize * 0.5f));
-            var max = min + new Vector2(snappedSize, snappedSize);
-            draw.AddImage(dynamicTex.Handle, min, max, Vector2.Zero, Vector2.One, tint);
+            if (isRotated)
+            {
+                var cos = MathF.Cos(rotationRadians);
+                var sin = MathF.Sin(rotationRadians);
+                var half = drawSize * 0.5f;
+                var right = new Vector2(cos, sin) * half;
+                var down = new Vector2(-sin, cos) * half;
+                draw.AddImageQuad(
+                    dynamicTex.Handle,
+                    center - right - down,
+                    center + right - down,
+                    center + right + down,
+                    center - right + down,
+                    new Vector2(0f, 0f),
+                    new Vector2(1f, 0f),
+                    new Vector2(1f, 1f),
+                    new Vector2(0f, 1f),
+                    tint);
+            }
+            else if (isSmoothMotion)
+            {
+                var half = drawSize * 0.5f;
+                var min = new Vector2(center.X - half, center.Y - half);
+                var max = new Vector2(center.X + half, center.Y + half);
+                draw.AddImage(dynamicTex.Handle, min, max, Vector2.Zero, Vector2.One, tint);
+            }
+            else
+            {
+                var min = new Vector2(MathF.Round(center.X - snappedSize * 0.5f), MathF.Round(center.Y - snappedSize * 0.5f));
+                var max = min + new Vector2(snappedSize, snappedSize);
+                draw.AddImage(dynamicTex.Handle, min, max, Vector2.Zero, Vector2.One, tint);
+            }
+
             return true;
         }
 
-        // Static triple-mip fallback (used for rotated animations or when vector icon mode is off).
+        // Static triple-mip fallback (used when vector icon mode is off or for >72px sizes).
         var (selectedAtlas, iconPx) = drawSize <= 20f
             ? (atlas24, TinyCellIconPx)
             : drawSize <= 40f
@@ -159,12 +198,22 @@ internal sealed class OverlayIconAtlas : IDisposable
         var v0 = PadPx / totalHeight;
         var v1 = (PadPx + iconPx) / totalHeight;
 
-        if (MathF.Abs(rotationRadians) < 0.001f)
+        if (!isRotated)
         {
-            var half = snappedSize * 0.5f;
-            var min = new Vector2(MathF.Round(center.X - half), MathF.Round(center.Y - half));
-            var max = min + new Vector2(snappedSize, snappedSize);
-            draw.AddImage(texture.Handle, min, max, new Vector2(u0, v0), new Vector2(u1, v1), tint);
+            if (isSmoothMotion)
+            {
+                var half = drawSize * 0.5f;
+                var min = new Vector2(center.X - half, center.Y - half);
+                var max = new Vector2(center.X + half, center.Y + half);
+                draw.AddImage(texture.Handle, min, max, new Vector2(u0, v0), new Vector2(u1, v1), tint);
+            }
+            else
+            {
+                var half = snappedSize * 0.5f;
+                var min = new Vector2(MathF.Round(center.X - half), MathF.Round(center.Y - half));
+                var max = min + new Vector2(snappedSize, snappedSize);
+                draw.AddImage(texture.Handle, min, max, new Vector2(u0, v0), new Vector2(u1, v1), tint);
+            }
         }
         else
         {
