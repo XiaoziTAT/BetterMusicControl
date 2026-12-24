@@ -63,6 +63,30 @@ public sealed class MediaBackend : IDisposable
 
     public Task<bool> PlayPlaylistItemAsync(string songId) => controller.PlayPlaylistItemAsync(songId);
 
+    public Task<string> GetUserPlaylistsAsync()
+    {
+        return Task.Run(() =>
+        {
+            var snapshot = controller.GetUserPlaylists();
+            return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
+        });
+    }
+
+    public async Task<string> GetUserPlaylistTracksAsync(
+        string playlistId,
+        string fallbackName,
+        string currentTitle,
+        string currentArtist)
+    {
+        var snapshot = await controller.GetUserPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist).ConfigureAwait(false);
+        return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
+    }
+
+    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds) =>
+        controller.PlaySongWithQueueAsync(songId, orderedSongIds);
+
+    public Task<bool> PlayUserPlaylistAsync(string playlistId) => controller.PlayUserPlaylistAsync(playlistId);
+
     public void Dispose()
     {
         controller.Dispose();
