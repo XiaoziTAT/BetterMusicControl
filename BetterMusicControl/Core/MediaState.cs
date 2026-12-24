@@ -23,6 +23,13 @@ public sealed record MediaSnapshot
     public string BlurredCoverPath { get; init; } = string.Empty;
     public Vector4 CoverAccent { get; init; }
     public string LyricText { get; init; } = string.Empty;
+    public int LyricLineIndex { get; init; } = -1;
+    public double LyricLineStartSeconds { get; init; }
+    public double LyricLineDurationSeconds { get; init; }
+    public string NextLyricText { get; init; } = string.Empty;
+    public int NextLyricLineIndex { get; init; } = -1;
+    public double NextLyricStartSeconds { get; init; }
+    public double NextLyricDurationSeconds { get; init; }
     public string PlaybackMode { get; init; } = string.Empty;
     public float VolumePercent { get; init; }
     public bool HasVolume { get; init; }
