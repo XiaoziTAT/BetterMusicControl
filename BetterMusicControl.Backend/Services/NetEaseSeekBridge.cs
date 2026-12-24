@@ -183,6 +183,16 @@ internal static class NetEaseSeekBridge
         return TrySend("{\"cmd\":\"play\",\"type\":\"song\",\"id\":\"" + songId + "\"}");
     }
 
+    public static bool TryPlayPlaylist(string playlistId)
+    {
+        if (string.IsNullOrEmpty(playlistId) || playlistId.Any(character => !char.IsDigit(character)))
+        {
+            return false;
+        }
+
+        return TrySend("{\"cmd\":\"play\",\"type\":\"playlist\",\"id\":\"" + playlistId + "\"}");
+    }
+
     public static bool TryPlaylistAddToNext(IReadOnlyList<string> songIds)
     {
         if (songIds.Count == 0)

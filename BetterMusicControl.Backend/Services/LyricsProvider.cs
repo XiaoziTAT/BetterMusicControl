@@ -126,17 +126,32 @@ internal sealed class LyricsProvider : IDisposable
         return version;
     }
 
-    public string GetCurrentLine(string? title, string? artist, TimeSpan position)
+    public readonly record struct LyricLineState(
+        string Text,
+        int LineIndex,
+        TimeSpan StartTime,
+        TimeSpan Duration,
+        string NextText = "",
+        int NextLineIndex = -1,
+        TimeSpan NextStartTime = default,
+        TimeSpan NextDuration = default);
+
+    public string GetCurrentLine(string? title, string? artist, TimeSpan position) =>
+        GetCurrentLineState(title, artist, position, TimeSpan.Zero).Text;
+
+    public LyricLineState GetCurrentLineState(string? title, string? artist, TimeSpan position, TimeSpan trackDuration)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
-            return string.Empty;
+            return new LyricLineState(string.Empty, -1, TimeSpan.Zero, TimeSpan.Zero);
         }
 
         var key = Key(title, artist);
         lock (gate)
         {
-            return cache.TryGetValue(key, out var track) ? track.LineAt(position) : string.Empty;
+            return cache.TryGetValue(key, out var track)
+                ? track.LineStateAt(position, trackDuration)
+                : new LyricLineState(string.Empty, -1, TimeSpan.Zero, TimeSpan.Zero);
         }
     }
 
@@ -252,7 +267,12 @@ internal sealed class LyricsProvider : IDisposable
         }
 
         var anyLyricAnswered = false;
-        foreach (var (songId, _) in ordered.Take(14))
+        if (LooksNonVocal(title))
+        {
+            return (LyricTrack.Empty, metadataDuration);
+        }
+
+        foreach (var (songId, meta) in ordered.Take(14))
         {
             token.ThrowIfCancellationRequested();
             try
@@ -261,10 +281,27 @@ internal sealed class LyricsProvider : IDisposable
                 var lyricJson = await GetStringLimitedAsync(lyricUrl, token).ConfigureAwait(false);
                 using var document = JsonDocument.Parse(lyricJson);
                 anyLyricAnswered = true;
-                if (document.RootElement.TryGetProperty("lrc", out var lrc)
-                    && lrc.TryGetProperty("lyric", out var text))
+                var rawLrc = document.RootElement.TryGetProperty("lrc", out var lrc)
+                    && lrc.TryGetProperty("lyric", out var text)
+                    ? text.GetString() ?? string.Empty
+                    : string.Empty;
+
+                if (IsInstrumentalLyricResponse(document.RootElement, rawLrc))
                 {
-                    track = ParseLrc(text.GetString() ?? string.Empty);
+                    // If an exact title+artist match is explicitly marked instrumental/pure music,
+                    // stop immediately instead of grabbing fan-written lyrics from unrelated remixes.
+                    if (meta.ArtistMatch && meta.Score >= 130)
+                    {
+                        track = LyricTrack.Empty;
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (rawLrc.Length > 0)
+                {
+                    track = ParseLrc(rawLrc);
                     if (track.LineCount > 0)
                     {
                         break;
@@ -350,28 +387,51 @@ internal sealed class LyricsProvider : IDisposable
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
         var lyricEndpointAnswered = false;
+        var confirmedInstrumental = LooksNonVocal(title);
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
             var token = linked.Token;
-            try
+            if (confirmedInstrumental)
             {
-                var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
-                var lyricJson = await GetStringLimitedAsync(lyricUrl, token).ConfigureAwait(false);
-                using var document = JsonDocument.Parse(lyricJson);
+                track = LyricTrack.Empty;
                 lyricEndpointAnswered = true;
-                if (document.RootElement.TryGetProperty("lrc", out var lrc)
-                    && lrc.TryGetProperty("lyric", out var text))
-                {
-                    track = ParseLrc(text.GetString() ?? string.Empty);
-                }
             }
-            catch (Exception)
+            else
             {
-                if (token.IsCancellationRequested)
+                try
                 {
-                    throw;
+                    var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
+                    var lyricJson = await GetStringLimitedAsync(lyricUrl, token).ConfigureAwait(false);
+                    using var document = JsonDocument.Parse(lyricJson);
+                    lyricEndpointAnswered = true;
+                    var rawLrc = document.RootElement.TryGetProperty("lrc", out var lrc)
+                        && lrc.TryGetProperty("lyric", out var text)
+                        ? text.GetString() ?? string.Empty
+                        : string.Empty;
+
+                    if (IsInstrumentalLyricResponse(document.RootElement, rawLrc))
+                    {
+                        confirmedInstrumental = true;
+                        track = LyricTrack.Empty;
+                    }
+                    else if (rawLrc.Length > 0)
+                    {
+                        track = ParseLrc(rawLrc);
+                        if (track.LineCount == 0)
+                        {
+                            // Exact songId returned an LRC containing only credits/non-sung metadata.
+                            confirmedInstrumental = true;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
                 }
             }
 
@@ -405,10 +465,10 @@ internal sealed class LyricsProvider : IDisposable
                 }
             }
 
-            // If this specific NetEase songId has no synced LRC (for example a Cloud Drive
-            // upload, DJ program, or single release without uploaded LRC), fall back to
-            // title/artist search before concluding there are no lyrics.
-            if (track is not { LineCount: > 0 } && !token.IsCancellationRequested)
+            // Only fall back to metadata search when this exact songId had no lyric
+            // payload at all (e.g. Cloud Drive upload). Never search for a different
+            // song's lyrics when NetEase explicitly marked this track instrumental.
+            if (!confirmedInstrumental && track is not { LineCount: > 0 } && !token.IsCancellationRequested)
             {
                 var fallback = await SearchLyricsByMetadataAsync(title, artist, token).ConfigureAwait(false);
                 if (fallback.Track is { LineCount: > 0 })
@@ -600,6 +660,30 @@ internal sealed class LyricsProvider : IDisposable
         }
 
         return score;
+    }
+
+    private static bool IsInstrumentalLyricResponse(JsonElement root, string rawLrc)
+    {
+        if (root.TryGetProperty("pureMusic", out var pureMusic) && pureMusic.ValueKind == JsonValueKind.True)
+        {
+            return true;
+        }
+
+        if (root.TryGetProperty("nolyric", out var noLyric) && noLyric.ValueKind == JsonValueKind.True)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawLrc)
+            && (rawLrc.Contains("纯音乐，请欣赏", StringComparison.Ordinal)
+                || rawLrc.Contains("纯音乐,请欣赏", StringComparison.Ordinal)
+                || rawLrc.Contains("纯音乐，请鉴赏", StringComparison.Ordinal)
+                || rawLrc.Contains("没有填词", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static LyricTrack ParseLrc(string lrc)
@@ -884,11 +968,11 @@ internal sealed class LyricsProvider : IDisposable
 
         public int LineCount => times.Length;
 
-        public string LineAt(TimeSpan position)
+        public LyricLineState LineStateAt(TimeSpan position, TimeSpan trackDuration)
         {
             if (times.Length == 0)
             {
-                return string.Empty;
+                return new LyricLineState(string.Empty, -1, TimeSpan.Zero, TimeSpan.Zero);
             }
 
             var low = 0;
@@ -908,7 +992,74 @@ internal sealed class LyricsProvider : IDisposable
                 }
             }
 
-            return found >= 0 ? lines[found] : string.Empty;
+            TimeSpan ResolveDuration(int idx)
+            {
+                var s = times[idx];
+                var n = idx + 1;
+                while (n < times.Length && times[n] <= s)
+                {
+                    n++;
+                }
+
+                var e = n < times.Length
+                    ? times[n]
+                    : (trackDuration > s ? trackDuration : s + TimeSpan.FromSeconds(5));
+                return e > s ? e - s : TimeSpan.Zero;
+            }
+
+            if (found < 0)
+            {
+                // Before the very first lyric line: still expose line 0 as Next so the UI
+                // triggers the opening lyric on the exact 60/120+ FPS frame with zero poll lag.
+                var firstIdx = 0;
+                while (firstIdx + 1 < times.Length && times[firstIdx + 1] <= times[0])
+                {
+                    firstIdx++;
+                }
+
+                return new LyricLineState(
+                    string.Empty,
+                    -1,
+                    TimeSpan.Zero,
+                    TimeSpan.Zero,
+                    lines[firstIdx],
+                    firstIdx,
+                    times[firstIdx],
+                    ResolveDuration(firstIdx));
+            }
+
+            var start = times[found];
+            var next = found + 1;
+            while (next < times.Length && times[next] <= start)
+            {
+                next++;
+            }
+
+            // If multiple lines share the next timestamp, land on the last one (matching binary search).
+            if (next < times.Length)
+            {
+                var nextStart = times[next];
+                while (next + 1 < times.Length && times[next + 1] <= nextStart)
+                {
+                    next++;
+                }
+            }
+
+            var duration = ResolveDuration(found);
+            if (next < times.Length)
+            {
+                return new LyricLineState(
+                    lines[found],
+                    found,
+                    start,
+                    duration,
+                    lines[next],
+                    next,
+                    times[next],
+                    ResolveDuration(next));
+            }
+
+            return new LyricLineState(lines[found], found, start, duration);
         }
     }
 }

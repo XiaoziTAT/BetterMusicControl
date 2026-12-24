@@ -19,6 +19,7 @@ internal sealed class MediaSessionController : IDisposable
     private readonly LyricsProvider lyrics = new();
     private readonly NetEasePlaybackLogReader playbackLog = new();
     private readonly NetEaseQueueReader queueReader = new();
+    private readonly NetEaseUserPlaylistsReader userPlaylistsReader;
     private readonly WinRtDispatcher dispatcher = new();
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource disposeCts = new();
@@ -59,6 +60,7 @@ internal sealed class MediaSessionController : IDisposable
     public MediaSessionController(ArtworkCache artwork)
     {
         this.artwork = artwork;
+        userPlaylistsReader = new NetEaseUserPlaylistsReader(artwork.CacheDirectory);
         historyFilePath = Path.Combine(artwork.CacheDirectory, "session-history.json");
         LoadSessionHistory();
         playbackLog.Initialize();
@@ -86,6 +88,184 @@ internal sealed class MediaSessionController : IDisposable
 
     public Task<bool> PlayPlaylistItemAsync(string songId) =>
         dispatcher.InvokeAsync(() => PlayPlaylistItemOnWinRtThreadAsync(songId));
+
+    public UserPlaylistsSnapshot? GetUserPlaylists()
+    {
+        var snap = Current;
+        if (!IsNetEaseSource(snap.SourceAppUserModelId))
+        {
+            return null;
+        }
+
+        return userPlaylistsReader.TryRead();
+    }
+
+    public Task<PlaylistSnapshot?> GetUserPlaylistTracksAsync(
+        string playlistId,
+        string fallbackName,
+        string currentTitle,
+        string currentArtist)
+    {
+        var snap = Current;
+        if (!IsNetEaseSource(snap.SourceAppUserModelId))
+        {
+            return Task.FromResult<PlaylistSnapshot?>(null);
+        }
+
+        return userPlaylistsReader.GetPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist);
+    }
+
+    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds) =>
+        dispatcher.InvokeAsync(() => PlaySongWithQueueOnWinRtThreadAsync(songId, orderedSongIds));
+
+    private async Task<bool> PlaySongWithQueueOnWinRtThreadAsync(string songId, string[] orderedSongIds)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (session is null || !IsNetEaseSource(session.SourceAppUserModelId))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(songId) || songId.Any(c => !char.IsDigit(c)))
+            {
+                return false;
+            }
+
+            CancelPlaylistRebuild();
+            if (!NetEaseSeekBridge.TryPlaySong(songId))
+            {
+                return false;
+            }
+
+            if (orderedSongIds is { Length: > 1 })
+            {
+                var startIdx = Array.FindIndex(orderedSongIds, id => string.Equals(id, songId, StringComparison.Ordinal));
+                var remaining = new List<string>(Math.Min(orderedSongIds.Length, 200));
+                if (startIdx >= 0)
+                {
+                    for (var i = startIdx + 1; i < orderedSongIds.Length && remaining.Count < 200; i++)
+                    {
+                        remaining.Add(orderedSongIds[i]);
+                    }
+
+                    for (var i = 0; i < startIdx && remaining.Count < 200; i++)
+                    {
+                        remaining.Add(orderedSongIds[i]);
+                    }
+                }
+                else
+                {
+                    foreach (var id in orderedSongIds)
+                    {
+                        if (!string.Equals(id, songId, StringComparison.Ordinal) && remaining.Count < 200)
+                        {
+                            remaining.Add(id);
+                        }
+                    }
+                }
+
+                if (remaining.Count > 0)
+                {
+                    var rebuildCts = new CancellationTokenSource();
+                    var prev = Interlocked.Exchange(ref playlistRebuildCts, rebuildCts);
+                    prev?.Cancel();
+                    prev?.Dispose();
+                    var token = rebuildCts.Token;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(700, token).ConfigureAwait(false);
+                            if (!token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
+                            {
+                                NetEaseSeekBridge.TryPlaylistAddToNext(remaining);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }, token);
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public Task<bool> PlayUserPlaylistAsync(string playlistId) =>
+        dispatcher.InvokeAsync(() => PlayUserPlaylistOnWinRtThreadAsync(playlistId));
+
+    private async Task<bool> PlayUserPlaylistOnWinRtThreadAsync(string playlistId)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (session is null || !IsNetEaseSource(session.SourceAppUserModelId))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(playlistId) || playlistId.Any(c => !char.IsDigit(c)))
+            {
+                return false;
+            }
+
+            CancelPlaylistRebuild();
+
+            if (NetEaseSeekBridge.TryPlayPlaylist(playlistId))
+            {
+                return true;
+            }
+
+            // Fallback: if direct playlist protocol call failed, try cached track IDs from webdb.dat.
+            var trackIds = userPlaylistsReader.TryGetTrackIds(playlistId);
+            if (trackIds is null || trackIds.Count == 0)
+            {
+                return false;
+            }
+
+            if (!NetEaseSeekBridge.TryPlaySong(trackIds[0]))
+            {
+                return false;
+            }
+
+            if (trackIds.Count > 1)
+            {
+                var rest = trackIds.Skip(1).Take(200).ToList();
+                var rebuildCts = new CancellationTokenSource();
+                var prev = Interlocked.Exchange(ref playlistRebuildCts, rebuildCts);
+                prev?.Cancel();
+                prev?.Dispose();
+                var token = rebuildCts.Token;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(700, token).ConfigureAwait(false);
+                        if (!token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
+                        {
+                            NetEaseSeekBridge.TryPlaylistAddToNext(rest);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }, token);
+            }
+
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 
     public PlaylistSnapshot? GetPlaylist(string currentTitle, string currentArtist)
     {
@@ -130,6 +310,7 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         CancelPlaylistRebuild();
+        userPlaylistsReader.Dispose();
         lyrics.Dispose();
         try
         {
@@ -947,7 +1128,8 @@ internal sealed class MediaSessionController : IDisposable
             RecordSessionHistory(sourceId, title, artist);
         }
 
-        var lyricText = lyrics.GetCurrentLine(title, artist, effectiveTimeline.Position);
+        var lyricState = lyrics.GetCurrentLineState(title, artist, effectiveTimeline.Position, effectiveTimeline.Duration);
+        var lyricText = lyricState.Text;
         var volumeState = audioVolume.GetVolume(sourceId);
         var playbackMode = string.Empty;
         if (IsNetEaseSource(sourceId))
@@ -1060,6 +1242,13 @@ internal sealed class MediaSessionController : IDisposable
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,
             LyricText = lyricText,
+            LyricLineIndex = lyricState.LineIndex,
+            LyricLineStartSeconds = lyricState.StartTime.TotalSeconds,
+            LyricLineDurationSeconds = lyricState.Duration.TotalSeconds,
+            NextLyricText = lyricState.NextText,
+            NextLyricLineIndex = lyricState.NextLineIndex,
+            NextLyricStartSeconds = lyricState.NextStartTime.TotalSeconds,
+            NextLyricDurationSeconds = lyricState.NextDuration.TotalSeconds,
             PlaybackMode = playbackMode,
             VolumePercent = volumeState?.Percent ?? 0f,
             HasVolume = volumeState.HasValue,
