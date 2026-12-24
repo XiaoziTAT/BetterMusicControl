@@ -59,11 +59,16 @@ public sealed class Plugin : IDalamudPlugin
 
     public bool PlaylistOpen { get; private set; }
     public PlaylistSnapshot? Playlist { get; private set; }
+    public UserPlaylistsSnapshot? UserPlaylists { get; private set; }
+    public string SelectedUserPlaylistId { get; private set; } = string.Empty;
+    public string SelectedUserPlaylistName { get; private set; } = string.Empty;
+    public bool UserPlaylistsLoading { get; private set; }
     public int PlaylistScrollOffset { get; set; }
     public string PlaylistError { get; private set; } = string.Empty;
     public bool PlaylistLoading { get; private set; }
     public bool PlaylistBusy { get; private set; }
     private int playlistLoadVersion;
+    private int userPlaylistsLoadVersion;
 
     public MediaSnapshot Current => Volatile.Read(ref currentSnapshot);
 
@@ -600,15 +605,28 @@ public sealed class Plugin : IDalamudPlugin
 
         PlaylistOpen = true;
         Playlist = null;
+        SelectedUserPlaylistId = string.Empty;
+        SelectedUserPlaylistName = string.Empty;
         PlaylistScrollOffset = 0;
         PlaylistError = string.Empty;
         PlaylistLoading = true;
         PlaylistBusy = false;
+        UserPlaylistsLoading = IsNetEaseSource(Current.SourceAppUserModelId);
         var (pos, size) = OverlayWindow.LastWindowRect;
         PlaylistWindow.OnOpened(pos, size);
         PlaylistWindow.IsOpen = true;
         var version = Interlocked.Increment(ref playlistLoadVersion);
+        var sidebarVersion = Interlocked.Increment(ref userPlaylistsLoadVersion);
         _ = LoadPlaylistAsync(version);
+        if (IsNetEaseSource(Current.SourceAppUserModelId))
+        {
+            _ = LoadUserPlaylistsAsync(sidebarVersion);
+        }
+        else
+        {
+            UserPlaylists = null;
+            UserPlaylistsLoading = false;
+        }
     }
 
     public void ClosePlaylistPanel()
@@ -622,8 +640,202 @@ public sealed class Plugin : IDalamudPlugin
         PlaylistOpen = false;
         PlaylistLoading = false;
         PlaylistBusy = false;
+        UserPlaylistsLoading = false;
         PlaylistError = string.Empty;
         Interlocked.Increment(ref playlistLoadVersion);
+        Interlocked.Increment(ref userPlaylistsLoadVersion);
+    }
+
+    private async Task LoadUserPlaylistsAsync(int sidebarVersion)
+    {
+        try
+        {
+            var json = await backend.GetUserPlaylistsAsync().ConfigureAwait(false);
+            if (sidebarVersion != Volatile.Read(ref userPlaylistsLoadVersion))
+            {
+                return;
+            }
+
+            UserPlaylistsSnapshot? loaded = null;
+            if (!string.IsNullOrWhiteSpace(json))
+            {
+                loaded = JsonSerializer.Deserialize<UserPlaylistsSnapshot>(json);
+            }
+
+            RunOnMainThread(() =>
+            {
+                if (sidebarVersion != Volatile.Read(ref userPlaylistsLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                UserPlaylists = loaded;
+                UserPlaylistsLoading = false;
+            });
+        }
+        catch
+        {
+            RunOnMainThread(() =>
+            {
+                if (sidebarVersion != Volatile.Read(ref userPlaylistsLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                UserPlaylistsLoading = false;
+            });
+        }
+    }
+
+    public void SelectCurrentQueueView()
+    {
+        if (!PlaylistOpen)
+        {
+            return;
+        }
+
+        SelectedUserPlaylistId = string.Empty;
+        SelectedUserPlaylistName = string.Empty;
+        Playlist = null;
+        PlaylistError = string.Empty;
+        PlaylistLoading = true;
+        PlaylistScrollOffset = 0;
+        PlaylistWindow.SyncScrollVisual(0);
+        var version = Interlocked.Increment(ref playlistLoadVersion);
+        _ = LoadPlaylistAsync(version);
+    }
+
+    public void BrowseUserPlaylist(string playlistId, string playlistName)
+    {
+        if (!PlaylistOpen || string.IsNullOrWhiteSpace(playlistId))
+        {
+            return;
+        }
+
+        SelectedUserPlaylistId = playlistId;
+        SelectedUserPlaylistName = playlistName;
+        Playlist = null;
+        PlaylistError = string.Empty;
+        PlaylistLoading = true;
+        PlaylistScrollOffset = 0;
+        PlaylistWindow.SyncScrollVisual(0);
+        var version = Interlocked.Increment(ref playlistLoadVersion);
+        _ = LoadUserPlaylistTracksAsync(version, playlistId, playlistName);
+    }
+
+    private async Task LoadUserPlaylistTracksAsync(int version, string playlistId, string playlistName)
+    {
+        try
+        {
+            var current = Current;
+            var json = await backend.GetUserPlaylistTracksAsync(playlistId, playlistName, current.Title, current.Artist).ConfigureAwait(false);
+            if (version != Volatile.Read(ref playlistLoadVersion))
+            {
+                return;
+            }
+
+            PlaylistSnapshot? loaded = null;
+            if (!string.IsNullOrWhiteSpace(json))
+            {
+                loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
+            }
+
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                if (loaded is null || loaded.Items.Count == 0)
+                {
+                    Playlist = null;
+                    PlaylistError = $"未能读取歌单「{playlistName}」的歌曲列表（隐私歌单请先在网易云客户端内点开一次缓存）";
+                    PlaylistLoading = false;
+                    return;
+                }
+
+                Playlist = loaded;
+                PlaylistError = string.Empty;
+                PlaylistScrollOffset = 0;
+                PlaylistWindow.SyncScrollVisual(0);
+                PlaylistLoading = false;
+            });
+        }
+        catch (Exception exception)
+        {
+            var message = "读取歌单歌曲失败: " + exception.Message;
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                Playlist = null;
+                PlaylistError = message;
+                PlaylistLoading = false;
+            });
+        }
+    }
+
+    public async Task PlaySelectedUserPlaylistAsync()
+    {
+        if (PlaylistBusy || string.IsNullOrWhiteSpace(SelectedUserPlaylistId))
+        {
+            return;
+        }
+
+        var playlistId = SelectedUserPlaylistId;
+        var playlistName = SelectedUserPlaylistName;
+        var version = Volatile.Read(ref playlistLoadVersion);
+        PlaylistBusy = true;
+        PlaylistError = string.Empty;
+        try
+        {
+            var accepted = await backend.PlayUserPlaylistAsync(playlistId).ConfigureAwait(false);
+            if (accepted)
+            {
+                ApplyOptimisticPlaybackState(MediaControlKind.Play);
+            }
+
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                PlaylistBusy = false;
+                if (accepted)
+                {
+                    if (Playlist is not null && Playlist.Items.Count > 0)
+                    {
+                        Playlist.CurrentIndex = 0;
+                    }
+
+                    RequestRefresh();
+                }
+                else
+                {
+                    PlaylistError = $"播放歌单「{playlistName}」失败";
+                }
+            });
+        }
+        catch (Exception exception)
+        {
+            var message = "播放歌单失败: " + exception.Message;
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                {
+                    return;
+                }
+
+                PlaylistBusy = false;
+                PlaylistError = message;
+            });
+        }
     }
 
     private async Task LoadPlaylistAsync(int version)
@@ -706,11 +918,17 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var version = Volatile.Read(ref playlistLoadVersion);
+        var browsingUserPlaylist = !string.IsNullOrEmpty(SelectedUserPlaylistId);
+        var orderedIds = browsingUserPlaylist && Playlist is not null
+            ? Playlist.Items.Select(item => item.Id).ToArray()
+            : Array.Empty<string>();
         PlaylistBusy = true;
         PlaylistError = string.Empty;
         try
         {
-            var accepted = await backend.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
+            var accepted = browsingUserPlaylist && orderedIds.Length > 0
+                ? await backend.PlaySongWithQueueAsync(songId, orderedIds).ConfigureAwait(false)
+                : await backend.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
             if (accepted)
             {
                 ApplyOptimisticPlaybackState(MediaControlKind.Play);

@@ -19,7 +19,7 @@ public enum OverlayThemeStyle
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 5;
+    public int Version { get; set; } = 6;
 
     public string PreferredPlayer { get; set; } = PlayerOptions.Auto;
     public bool OverlayEnabled { get; set; } = true;
@@ -70,9 +70,12 @@ public sealed class Configuration : IPluginConfiguration
     // Detached playlist window
     public bool PlaylistAttachToOverlay { get; set; } = true;
     public bool PlaylistCloseOnOutsideClick { get; set; }
+    public bool PlaylistSidebarOpen { get; set; }
+    public int PlaylistSidebarWidth { get; set; } = 192;
     public int PlaylistWindowWidth { get; set; } = 360;
     public int PlaylistWindowHeight { get; set; } = 360;
 
+    public bool AutoAdaptiveLyricSpeed { get; set; } = true;
     public float MarqueeSpeed { get; set; } = 32f;
     public float MarqueeGap { get; set; } = 42f;
 
@@ -125,6 +128,12 @@ public sealed class Configuration : IPluginConfiguration
             }
         }
 
+        if (Version < 6)
+        {
+            Version = 6;
+            AutoAdaptiveLyricSpeed = true;
+        }
+
         PreferredPlayer = PlayerOptions.Normalize(PreferredPlayer);
         if (!Enum.IsDefined(ThemeStyle))
         {
@@ -148,7 +157,8 @@ public sealed class Configuration : IPluginConfiguration
 
         MiniHoverDelayMs = Math.Clamp(MiniHoverDelayMs, 0, 400);
         MiniVinylSize = MiniVinylSize <= 0 ? 70 : Math.Clamp(MiniVinylSize, 48, 240);
-        PlaylistWindowWidth = PlaylistWindowWidth <= 0 ? 360 : Math.Clamp(PlaylistWindowWidth, 280, 720);
+        PlaylistSidebarWidth = PlaylistSidebarWidth <= 0 ? 192 : Math.Clamp(PlaylistSidebarWidth, 130, 360);
+        PlaylistWindowWidth = PlaylistWindowWidth <= 0 ? 360 : Math.Clamp(PlaylistWindowWidth, 220, 720);
         PlaylistWindowHeight = PlaylistWindowHeight <= 0 ? 360 : Math.Clamp(PlaylistWindowHeight, 200, 760);
 
         BackgroundOpacity = ClampFinite(BackgroundOpacity, 0f, 1f, 0.88f);

@@ -29,6 +29,10 @@ internal sealed class BackendClient : IDisposable
     private readonly MethodInfo setPlaybackModeMethod;
     private readonly MethodInfo getPlaylistMethod;
     private readonly MethodInfo playPlaylistItemMethod;
+    private readonly MethodInfo getUserPlaylistsMethod;
+    private readonly MethodInfo getUserPlaylistTracksMethod;
+    private readonly MethodInfo playSongWithQueueMethod;
+    private readonly MethodInfo playUserPlaylistMethod;
     private readonly MethodInfo disposeMethod;
     private readonly BackendLoadContext loadContext;
 
@@ -62,6 +66,10 @@ internal sealed class BackendClient : IDisposable
         setPlaybackModeMethod = GetRequiredMethod(backendType, "SetPlaybackModeAsync", [typeof(string)]);
         getPlaylistMethod = GetRequiredMethod(backendType, "GetPlaylistAsync", [typeof(string), typeof(string)]);
         playPlaylistItemMethod = GetRequiredMethod(backendType, "PlayPlaylistItemAsync", [typeof(string)]);
+        getUserPlaylistsMethod = GetRequiredMethod(backendType, "GetUserPlaylistsAsync", Type.EmptyTypes);
+        getUserPlaylistTracksMethod = GetRequiredMethod(backendType, "GetUserPlaylistTracksAsync", [typeof(string), typeof(string), typeof(string), typeof(string)]);
+        playSongWithQueueMethod = GetRequiredMethod(backendType, "PlaySongWithQueueAsync", [typeof(string), typeof(string[])]);
+        playUserPlaylistMethod = GetRequiredMethod(backendType, "PlayUserPlaylistAsync", [typeof(string)]);
         disposeMethod = backendType.GetMethod("Dispose", BindingFlags.Instance | BindingFlags.Public)
             ?? throw new MissingMethodException(backendType.FullName, "Dispose");
     }
@@ -103,6 +111,18 @@ internal sealed class BackendClient : IDisposable
 
     public Task<bool> PlayPlaylistItemAsync(string songId) =>
         (Task<bool>)playPlaylistItemMethod.Invoke(backend, [songId])!;
+
+    public Task<string> GetUserPlaylistsAsync() =>
+        (Task<string>)getUserPlaylistsMethod.Invoke(backend, null)!;
+
+    public Task<string> GetUserPlaylistTracksAsync(string playlistId, string fallbackName, string currentTitle, string currentArtist) =>
+        (Task<string>)getUserPlaylistTracksMethod.Invoke(backend, [playlistId, fallbackName, currentTitle, currentArtist])!;
+
+    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds) =>
+        (Task<bool>)playSongWithQueueMethod.Invoke(backend, [songId, orderedSongIds])!;
+
+    public Task<bool> PlayUserPlaylistAsync(string playlistId) =>
+        (Task<bool>)playUserPlaylistMethod.Invoke(backend, [playlistId])!;
 
     public void Dispose()
     {

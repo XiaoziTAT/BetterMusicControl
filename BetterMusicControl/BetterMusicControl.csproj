@@ -11,7 +11,7 @@
         <SatelliteResourceLanguages>xxx</SatelliteResourceLanguages>
         <AssemblyName>BetterMusicControl</AssemblyName>
         <RootNamespace>BetterMusicControl</RootNamespace>
-        <Version>1.1.0.1</Version>
+        <Version>1.2.0.0</Version>
         <Authors>xiaozi</Authors>
         <Description>精致的 FFXIV 游戏内迷你音乐控制悬浮窗，支持歌词显示、黑胶特效、网易云完整歌单/进度跳转/播放模式与 QQ 音乐等 SMTC 播放器控制。</Description>
         <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
