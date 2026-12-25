@@ -9,6 +9,7 @@ public sealed record PlayerOption(string Key, string DisplayName)
         new("spotify", "Spotify"),
         new("qqmusic", "QQ 音乐"),
         new("netease", "网易云音乐"),
+        new("kugou", "酷狗音乐"),
     ];
 
     public static bool IsKnown(string? key) =>
@@ -70,6 +71,7 @@ public static class MediaSessionSelection
             "netease" => text.Contains("cloudmusic", StringComparison.Ordinal)
                          || text.Contains("netease", StringComparison.Ordinal)
                          || text.Contains("网易云", StringComparison.Ordinal),
+            "kugou" => text.Contains("kugou", StringComparison.Ordinal),
             _ => false,
         };
     }
@@ -95,13 +97,19 @@ public static class MediaSessionSelection
             return "网易云音乐";
         }
 
+        if (text.Contains("kugou", StringComparison.Ordinal))
+        {
+            return "酷狗音乐";
+        }
+
         return string.IsNullOrWhiteSpace(source) ? "当前媒体会话" : source;
     }
 
     public static bool IsKnownPlayer(string? source) =>
         MatchesPreferredPlayer(source, "spotify")
         || MatchesPreferredPlayer(source, "qqmusic")
-        || MatchesPreferredPlayer(source, "netease");
+        || MatchesPreferredPlayer(source, "netease")
+        || MatchesPreferredPlayer(source, "kugou");
 
     /// <summary>
     /// Picks an index from a snapshot of the Windows session list.
