@@ -29,6 +29,7 @@ internal enum HdIcon
     VolumeHigh = 16,
     Music = 17,
     Settings = 18,
+    Link = 19,
 }
 
 /// <summary>
@@ -40,7 +41,8 @@ internal enum HdIcon
 /// </summary>
 internal sealed class OverlayIconAtlas : IDisposable
 {
-    private const int IconCount = 19;
+    private const int AtlasIconCount = 19;
+    private const int IconCount = 20;
     private const int PadPx = 4;
     private const int TinyCellIconPx = 24;
     private const int SmallCellIconPx = 48;
@@ -60,15 +62,18 @@ internal sealed class OverlayIconAtlas : IDisposable
     private long frameCounter;
     private bool disposed;
 
-    public OverlayIconAtlas(ITextureProvider textureProvider)
+    public OverlayIconAtlas(ITextureProvider textureProvider, byte[][]? precomputedMasterMasks = null)
     {
         this.textureProvider = textureProvider;
         var assembly = typeof(OverlayIconAtlas).Assembly;
         atlas24 = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.icons_hd_24.png");
         atlas48 = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.icons_hd_48.png");
         atlas96 = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.icons_hd_96.png");
-        masterMasks96 = ExtractMasterAlphaMasks(assembly);
+        masterMasks96 = precomputedMasterMasks ?? ExtractMasterAlphaMasks(assembly);
     }
+
+    internal static byte[][]? PrepareMasterMasks() =>
+        ExtractMasterAlphaMasks(typeof(OverlayIconAtlas).Assembly);
 
     public void Tick()
     {
@@ -114,9 +119,10 @@ internal sealed class OverlayIconAtlas : IDisposable
         bool useCrispVector = true,
         float sharpness = 1.20f,
         bool animating = false,
-        float baseDrawSize = 0f)
+        float baseDrawSize = 0f,
+        float scaleX = 1f)
     {
-        if (drawSize <= 1f || color.W <= 0.005f)
+        if (drawSize <= 1f || color.W <= 0.005f || scaleX <= 0.01f)
         {
             return true;
         }
@@ -124,7 +130,8 @@ internal sealed class OverlayIconAtlas : IDisposable
         var tint = ImGui.GetColorU32(color);
         var snappedSize = Math.Clamp((int)MathF.Round(drawSize), 6, 96);
         var isRotated = MathF.Abs(rotationRadians) >= 0.001f;
-        var isSmoothMotion = animating || isRotated || MathF.Abs(drawSize - snappedSize) >= 0.06f;
+        var isSqueezed = MathF.Abs(scaleX - 1f) >= 0.005f;
+        var isSmoothMotion = animating || isRotated || isSqueezed || MathF.Abs(drawSize - snappedSize) >= 0.06f;
 
         // Use exact 1:1 dynamically resampled icon texture when crisp vector mode is enabled.
         // During smooth hover/press/spring animations, reuse the button's stable rest-size
@@ -133,19 +140,19 @@ internal sealed class OverlayIconAtlas : IDisposable
         var targetTexPx = baseDrawSize > 1f
             ? Math.Clamp((int)MathF.Round(baseDrawSize), 6, 72)
             : Math.Clamp(snappedSize, 6, 72);
-        if (useCrispVector
+        if ((useCrispVector || (int)icon >= AtlasIconCount)
             && masterMasks96 is not null
             && targetTexPx <= 72
             && TryGetOrBuildDynamicIcon(icon, targetTexPx, sharpness, out var dynamicTex)
             && dynamicTex is not null)
         {
-            if (isRotated)
+            if (isRotated || isSqueezed)
             {
                 var cos = MathF.Cos(rotationRadians);
                 var sin = MathF.Sin(rotationRadians);
                 var half = drawSize * 0.5f;
-                var right = new Vector2(cos, sin) * half;
-                var down = new Vector2(-sin, cos) * half;
+                var right = new Vector2(cos * scaleX, sin) * half;
+                var down = new Vector2(-sin * scaleX, cos) * half;
                 draw.AddImageQuad(
                     dynamicTex.Handle,
                     center - right - down,
@@ -175,6 +182,12 @@ internal sealed class OverlayIconAtlas : IDisposable
             return true;
         }
 
+        // Procedural icons outside the static PNG sheet cannot fall back to the PNG atlas.
+        if ((int)icon >= AtlasIconCount)
+        {
+            return false;
+        }
+
         // Static triple-mip fallback (used when vector icon mode is off or for >72px sizes).
         var (selectedAtlas, iconPx) = drawSize <= 20f
             ? (atlas24, TinyCellIconPx)
@@ -189,7 +202,7 @@ internal sealed class OverlayIconAtlas : IDisposable
         }
 
         var cellPx = iconPx + PadPx * 2;
-        var totalWidth = (float)(cellPx * IconCount);
+        var totalWidth = (float)(cellPx * AtlasIconCount);
         var totalHeight = (float)cellPx;
         var idx = (int)icon;
 
@@ -363,7 +376,7 @@ internal sealed class OverlayIconAtlas : IDisposable
 
             using var bmp = new Bitmap(stream);
             var cellPx = LargeCellIconPx + PadPx * 2;
-            if (bmp.Width < cellPx * IconCount || bmp.Height < cellPx)
+            if (bmp.Width < cellPx * AtlasIconCount || bmp.Height < cellPx)
             {
                 return null;
             }
@@ -375,7 +388,7 @@ internal sealed class OverlayIconAtlas : IDisposable
             {
                 var basePtr = (byte*)data.Scan0;
                 var stride = data.Stride;
-                for (var iconIdx = 0; iconIdx < IconCount; iconIdx++)
+                for (var iconIdx = 0; iconIdx < AtlasIconCount; iconIdx++)
                 {
                     var mask = new byte[LargeCellIconPx * LargeCellIconPx];
                     var srcX0 = iconIdx * cellPx + PadPx;
@@ -398,12 +411,92 @@ internal sealed class OverlayIconAtlas : IDisposable
                 bmp.UnlockBits(data);
             }
 
+            masks[(int)HdIcon.Link] = RasterizeLinkMasterMask96();
             return masks;
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Generates a mathematically exact 4x4-supersampled 96x96 master alpha mask
+    /// for a crisp 45-degree diagonal two-link chain icon matching the stroke weight
+    /// and visual density of the embedded icon sheet.
+    /// </summary>
+    private static byte[] RasterizeLinkMasterMask96()
+    {
+        const int size = LargeCellIconPx;
+        const int ss = 4;
+        const float strokeHalf = 0.092f;
+        const float radius = 0.285f;
+        const float arcCenter = 0.44f;
+        const float innerEnd = 0.14f;
+        const float bridgeHalf = 0.30f;
+        const float invSqrt2 = 0.70710678f;
+
+        static float Hypot(float a, float b) => MathF.Sqrt(a * a + b * b);
+
+        static float DistSegment(float px, float py, float ax, float ay, float bx, float by)
+        {
+            var dx = bx - ax;
+            var dy = by - ay;
+            var lenSq = dx * dx + dy * dy;
+            var t = lenSq > 1e-6f ? Math.Clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0f, 1f) : 0f;
+            var cx = ax + dx * t;
+            var cy = ay + dy * t;
+            return Hypot(px - cx, py - cy);
+        }
+
+        static float DistArch(float u, float v)
+        {
+            // Symmetric U-arch along +u with semicircular cap centered at (+arcCenter, 0)
+            // and open arms extending inward to +innerEnd at v = +/-radius.
+            var absU = MathF.Abs(u);
+            var absV = MathF.Abs(v);
+            var dCap = absU >= arcCenter
+                ? MathF.Abs(Hypot(absU - arcCenter, absV) - radius)
+                : MathF.Min(
+                    Hypot(absU - arcCenter, absV - radius),
+                    Hypot(absU - arcCenter, absV + radius));
+            var dArm = DistSegment(absU, absV, innerEnd, radius, arcCenter, radius);
+            return MathF.Min(dCap, dArm);
+        }
+
+        var mask = new byte[size * size];
+        var halfPixelNorm = 1f / size;
+        var edgeAA = halfPixelNorm * 0.85f;
+
+        for (var y = 0; y < size; y++)
+        {
+            var row = y * size;
+            for (var x = 0; x < size; x++)
+            {
+                var cov = 0f;
+                for (var sy = 0; sy < ss; sy++)
+                {
+                    var ny = ((y + (sy + 0.5f) / ss) / size) * 2f - 1f;
+                    for (var sx = 0; sx < ss; sx++)
+                    {
+                        var nx = ((x + (sx + 0.5f) / ss) / size) * 2f - 1f;
+                        // Rotate -45 deg so chain links run cleanly from bottom-left to top-right.
+                        var u = (nx - ny) * invSqrt2;
+                        var v = (nx + ny) * invSqrt2;
+
+                        var dArch = DistArch(u, v);
+                        var dBridge = DistSegment(u, v, -bridgeHalf, 0f, bridgeHalf, 0f);
+                        var sd = MathF.Min(dArch, dBridge) - strokeHalf;
+                        var sampleAlpha = Math.Clamp(0.5f - sd / (2f * edgeAA), 0f, 1f);
+                        cov += sampleAlpha;
+                    }
+                }
+
+                mask[row + x] = (byte)Math.Clamp((int)MathF.Round((cov / (ss * ss)) * 255f), 0, 255);
+            }
+        }
+
+        return mask;
     }
 
     private void EvictIfNeeded()

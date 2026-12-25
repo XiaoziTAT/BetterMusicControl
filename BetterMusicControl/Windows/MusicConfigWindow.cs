@@ -1021,6 +1021,219 @@ internal sealed class MusicConfigWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
+        ImGui.TextUnformatted("一键启动播放器（待机黑胶按钮）");
+
+        var quickLaunchEnabled = config.QuickLaunchEnabled;
+        if (ImGui.Checkbox("启用一键启动播放器（未检测到媒体会话时，左侧黑胶变为启动按钮）###QuickLaunchEnabled", ref quickLaunchEnabled))
+        {
+            config.QuickLaunchEnabled = quickLaunchEnabled;
+            plugin.SaveConfig();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("开启后，在未检测到媒体会话时，左侧黑胶唱片会变成带链接图标的一键启动按钮，点击即可在后台静默启动预设播放器并在连接后播放专属主题觉醒动画。\n关闭后，黑胶唱片恢复普通待机样式，且插件启动时不会自动启动任何播放器。");
+        }
+
+        if (config.QuickLaunchEnabled)
+        {
+            var treeDraw = ImGui.GetWindowDrawList();
+            var treeLineColor = ImGui.GetColorU32(new Vector4(0.55f, 0.60f, 0.68f, 0.42f));
+            var treeStart = ImGui.GetCursorScreenPos();
+            var branchX = MathF.Round(treeStart.X + 8f);
+            var branchTopY = treeStart.Y + 2f;
+
+            ImGui.Indent(20f);
+
+            // Branch 1: 预设播放器与路径检测
+            var node1Y = ImGui.GetCursorScreenPos().Y + ImGui.GetFrameHeight() * 0.5f;
+            treeDraw.AddLine(new Vector2(branchX, node1Y), new Vector2(branchX + 9f, node1Y), treeLineColor, 1.2f);
+
+            using (var combo = ImRaii.Combo("预设默认播放器###QuickLaunchPlayer", PlayerLauncher.GetOptionLabel(config.QuickLaunchPlayer)))
+            {
+                if (combo)
+                {
+                    if (ImGui.Selectable(
+                            PlayerLauncher.GetOptionLabel(PlayerLauncher.AutoKey) + "###QLOpt_auto",
+                            string.Equals(config.QuickLaunchPlayer, PlayerLauncher.AutoKey, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        config.QuickLaunchPlayer = PlayerLauncher.AutoKey;
+                        plugin.SaveConfig();
+                    }
+
+                    foreach (var preset in PlayerLauncher.BuiltInPresets)
+                    {
+                        var selected = string.Equals(config.QuickLaunchPlayer, preset.Key, StringComparison.OrdinalIgnoreCase);
+                        if (ImGui.Selectable(preset.DisplayName + "###QLOpt_" + preset.Key, selected))
+                        {
+                            config.QuickLaunchPlayer = preset.Key;
+                            plugin.SaveConfig();
+                        }
+                    }
+
+                    if (ImGui.Selectable(
+                            PlayerLauncher.GetOptionLabel(PlayerLauncher.CustomKey) + "###QLOpt_custom",
+                            string.Equals(config.QuickLaunchPlayer, PlayerLauncher.CustomKey, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        config.QuickLaunchPlayer = PlayerLauncher.CustomKey;
+                        plugin.SaveConfig();
+                    }
+                }
+            }
+
+            var resolved = plugin.ResolveQuickLaunchTarget();
+            if (string.Equals(config.QuickLaunchPlayer, PlayerLauncher.CustomKey, StringComparison.OrdinalIgnoreCase))
+            {
+                var customExe = config.QuickLaunchCustomPath;
+                if (ImGui.InputTextWithHint("播放器程序路径 (.exe)###QuickLaunchCustomPath", @"例如：D:\App\MusicPlayer\player.exe", ref customExe, 512))
+                {
+                    config.QuickLaunchCustomPath = customExe;
+                }
+
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    config.QuickLaunchCustomPath = PlayerLauncher.NormalizeExecutablePath(config.QuickLaunchCustomPath);
+                    plugin.SaveConfig();
+                }
+
+                var customArgs = config.QuickLaunchCustomArgs;
+                if (ImGui.InputTextWithHint("启动参数（可选）###QuickLaunchCustomArgs", "留空即可；部分播放器支持如 --minimized", ref customArgs, 256))
+                {
+                    config.QuickLaunchCustomArgs = customArgs;
+                }
+
+                SaveAfterEdit();
+            }
+            else if (!string.Equals(resolved.Key, PlayerLauncher.CustomKey, StringComparison.OrdinalIgnoreCase))
+            {
+                config.QuickLaunchPlayerPaths.TryGetValue(resolved.Key, out var overridePath);
+                overridePath ??= string.Empty;
+                var editedOverride = overridePath;
+                if (ImGui.InputTextWithHint(
+                        $"手动指定 {resolved.DisplayName} 路径（可选）###QuickLaunchOverridePath",
+                        "留空则自动从系统注册表与常见目录检测",
+                        ref editedOverride,
+                        512))
+                {
+                    if (string.IsNullOrWhiteSpace(editedOverride))
+                    {
+                        config.QuickLaunchPlayerPaths.Remove(resolved.Key);
+                    }
+                    else
+                    {
+                        config.QuickLaunchPlayerPaths[resolved.Key] = editedOverride;
+                    }
+                }
+
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    if (config.QuickLaunchPlayerPaths.TryGetValue(resolved.Key, out var rawVal))
+                    {
+                        var norm = PlayerLauncher.NormalizeExecutablePath(rawVal);
+                        if (string.IsNullOrWhiteSpace(norm))
+                        {
+                            config.QuickLaunchPlayerPaths.Remove(resolved.Key);
+                        }
+                        else
+                        {
+                            config.QuickLaunchPlayerPaths[resolved.Key] = norm;
+                        }
+                    }
+
+                    plugin.InvalidateQuickLaunchCache();
+                    plugin.SaveConfig();
+                }
+            }
+
+            if (resolved.IsAvailable)
+            {
+                var locationDesc = !string.IsNullOrWhiteSpace(resolved.ExecutablePath)
+                    ? resolved.ExecutablePath
+                    : $"系统协议 ({resolved.ProtocolUri})";
+                ImGui.TextColored(AccentGreen, $"就绪（{resolved.DisplayName}）：{locationDesc}");
+            }
+            else
+            {
+                ImGui.TextColored(WarnColor, $"未自动找到 {resolved.DisplayName} 安装路径，请在上方手动填写 .exe 路径。");
+            }
+
+            if (ImGui.Button("重新检测安装路径###RedetectQuickLaunch"))
+            {
+                plugin.InvalidateQuickLaunchCache();
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("预览当前皮肤连接动画###PreviewConnectAnim"))
+            {
+                plugin.PreviewConnectionAnimation();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("立即在主悬浮窗播放一次当前皮肤专属的「待机黑胶 → 连接觉醒」转场动画。");
+            }
+
+            // Direct one-click launch row for all detected players (consolidates former context-menu actions)
+            var allTargets = plugin.ResolveAllQuickLaunchTargets();
+            var availableTargets = allTargets.Where(t => t.IsAvailable).ToArray();
+            if (availableTargets.Length > 0)
+            {
+                ImGui.TextDisabled("本机已检测到以下播放器（点击立即后台启动）：");
+                var drawnAny = false;
+                foreach (var item in availableTargets)
+                {
+                    if (drawnAny)
+                    {
+                        ImGui.SameLine();
+                    }
+
+                    drawnAny = true;
+                    var isPreset = string.Equals(item.Key, resolved.Key, StringComparison.OrdinalIgnoreCase);
+                    var label = (isPreset ? "★ 启动 " : "启动 ") + item.DisplayName + "###QLBtn_" + item.Key;
+                    using (ImRaii.Disabled(plugin.QuickLaunchInProgress))
+                    {
+                        if (ImGui.Button(label))
+                        {
+                            _ = plugin.LaunchQuickPlayerAsync(item.Key);
+                        }
+                    }
+                }
+            }
+
+            // Branch 2: 插件启动时自动后台启动
+            var node2Y = ImGui.GetCursorScreenPos().Y + ImGui.GetFrameHeight() * 0.5f;
+            treeDraw.AddLine(new Vector2(branchX, branchTopY), new Vector2(branchX, node2Y), treeLineColor, 1.2f);
+            treeDraw.AddLine(new Vector2(branchX, node2Y), new Vector2(branchX + 9f, node2Y), treeLineColor, 1.2f);
+
+            var autoStart = config.AutoLaunchPlayerOnStartup;
+            if (ImGui.Checkbox("插件启动时未检测到运行中的播放器，自动在后台启动预设播放器###AutoLaunchOnStartup", ref autoStart))
+            {
+                config.AutoLaunchPlayerOnStartup = autoStart;
+                plugin.SaveConfig();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("勾选后，每次启动插件若未检测到任何运行中的音乐播放器或活跃媒体会话，将自动在后台静默启动上方预设的播放器（不抢占游戏焦点）。\n若电脑上已经打开了音乐播放器，则不会重复启动。");
+            }
+
+            ImGui.Unindent(20f);
+        }
+        else
+        {
+            ImGui.TextDisabled("已关闭：未检测到媒体会话时黑胶唱片不作为启动按钮，插件启动时也不会自动启动任何播放器。");
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawWinRtDependencySection();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         ImGui.TextUnformatted("快捷指令与实时状态");
         ImGui.TextDisabled("/music 或 /bmc（支持 playpause / next / prev / seek <秒> / lock / hide / config）");
         ImGui.Spacing();
@@ -1038,6 +1251,105 @@ internal sealed class MusicConfigWindow : Window
         else
         {
             ImGui.TextDisabled("等待 Windows 媒体会话（请在播放器设置中开启 SMTC）…");
+        }
+    }
+
+    private void DrawWinRtDependencySection()
+    {
+        ImGui.TextUnformatted("WinRT 运行库与云端下载源状态");
+
+        var report = plugin.DependencyReport;
+        if (report is null)
+        {
+            ImGui.TextDisabled("正在读取 WinRT 运行库状态…");
+            plugin.RefreshDependencyReportAsync(forceDiskRehash: false);
+            return;
+        }
+
+        DrawDependencyFileRow(report.WinRtRuntime);
+        DrawDependencyFileRow(report.WindowsSdkNet);
+
+        ImGui.TextDisabled("最近状态：" + report.LastActionSummary);
+        if (!string.IsNullOrWhiteSpace(report.CacheDirectory))
+        {
+            ImGui.TextDisabled("缓存目录：" + report.CacheDirectory);
+        }
+
+        var busy = plugin.DependencyCheckInProgress;
+        using (ImRaii.Disabled(busy))
+        {
+            if (ImGui.Button(busy ? "检查/下载中…###RecheckWinRt" : "重新校验本地文件###RecheckWinRt"))
+            {
+                plugin.RefreshDependencyReportAsync(forceDiskRehash: true);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("修复 / 下载缺失运行库###RepairWinRt"))
+            {
+                plugin.RepairDependenciesAsync();
+            }
+        }
+
+        ImGui.SameLine();
+        var probing = plugin.SourceProbeInProgress;
+        using (ImRaii.Disabled(probing))
+        {
+            if (ImGui.Button(probing ? "正在测速检测…###ProbeWinRtSources" : "检测下载源连通性###ProbeWinRtSources"))
+            {
+                plugin.ProbeDownloadSourcesAsync();
+            }
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("打开缓存目录###OpenWinRtDir"))
+        {
+            plugin.OpenDependencyCacheFolder();
+        }
+
+        var probeResults = plugin.SourceProbeResults;
+        if (probeResults is { Count: > 0 })
+        {
+            ImGui.Spacing();
+            var ts = plugin.SourceProbeTimestamp;
+            ImGui.TextDisabled(string.IsNullOrEmpty(ts) ? "下载源连通性检测结果：" : $"下载源连通性检测结果（{ts}）：");
+            foreach (var item in probeResults)
+            {
+                var statusCol = item.Reachable
+                    ? AccentGreen
+                    : (item.HashMatched == false ? WarnColor : ErrorColor);
+                var statusTag = item.Reachable ? "[通畅]" : "[不可用]";
+                ImGui.TextColored(statusCol, $"  {statusTag} {item.Name}（{item.LatencyMs} ms）— {item.Detail}");
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip("检测地址：" + item.Url);
+                }
+            }
+        }
+        else if (!probing)
+        {
+            ImGui.TextDisabled("点击「检测下载源连通性」可实时测试主下载源与各 GitHub 备用源是否通畅及哈希是否匹配。");
+        }
+    }
+
+    private static void DrawDependencyFileRow(EmbeddedDependencies.DependencyFileStatus file)
+    {
+        var sizeText = file.ExpectedBytes >= 1024 * 1024
+            ? $"{file.ExpectedBytes / (1024.0 * 1024.0):F2} MB"
+            : $"{file.ExpectedBytes / 1024.0:F0} KB";
+
+        var col = file.VerifiedOnDisk ? AccentGreen : (file.LoadedInMemory ? WarnColor : ErrorColor);
+        var stateTag = file.VerifiedOnDisk
+            ? (file.LoadedInMemory ? "[已就绪 · 已加载]" : "[本地校验通过]")
+            : (file.LoadedInMemory ? "[仅内存中 · 建议修复缓存]" : "[缺失 / 校验失败]");
+
+        ImGui.TextColored(col, $"  {stateTag} {file.FileName}（{sizeText}）— {file.SourceLabel}");
+        if (ImGui.IsItemHovered())
+        {
+            var pathLine = string.IsNullOrWhiteSpace(file.VerifiedPath)
+                ? "本地路径：未在缓存或插件目录找到"
+                : "本地路径：" + file.VerifiedPath;
+            var memLine = file.LoadedInMemory ? "内存状态：已加载至 Default ALC" : "内存状态：尚未加载";
+            ImGui.SetTooltip($"{pathLine}\n{memLine}\n内置 SHA-256：{file.ExpectedSha256Hex}");
         }
     }
 
