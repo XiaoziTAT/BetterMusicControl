@@ -43,6 +43,7 @@ internal sealed class LyricsProvider : IDisposable
     private readonly object gate = new();
     private readonly Dictionary<string, LyricTrack> cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TimeSpan> durations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> fullArtists = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> loading = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> failedAt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> requestVersions = new(StringComparer.OrdinalIgnoreCase);
@@ -171,6 +172,21 @@ internal sealed class LyricsProvider : IDisposable
         }
     }
 
+    public bool TryGetFullArtist(string? title, string? artist, out string fullArtist)
+    {
+        fullArtist = string.Empty;
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return false;
+        }
+
+        lock (gate)
+        {
+            return fullArtists.TryGetValue(Key(title, artist), out fullArtist!)
+                && !string.IsNullOrWhiteSpace(fullArtist);
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -195,19 +211,20 @@ internal sealed class LyricsProvider : IDisposable
         }
     }
 
-    private async Task<(LyricTrack? Track, TimeSpan? Duration)> SearchLyricsByMetadataAsync(
+    private async Task<(LyricTrack? Track, TimeSpan? Duration, string? FullArtist)> SearchLyricsByMetadataAsync(
         string title,
         string artist,
         CancellationToken token)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
+        string? metadataFullArtist = null;
         var queries = new[]
         {
             title + " " + artist,
             title,
         };
-        var candidates = new Dictionary<long, (int Score, bool ArtistMatch, int DurationMs)>();
+        var candidates = new Dictionary<long, (int Score, bool ArtistMatch, int DurationMs, string ArtistsText)>();
         var anySearchAnswered = false;
         foreach (var rawQuery in queries)
         {
@@ -226,13 +243,13 @@ internal sealed class LyricsProvider : IDisposable
                         continue;
                     }
 
-                    foreach (var (songId, score, artistMatch, durationMs) in parsed.Take(10))
+                    foreach (var (songId, score, artistMatch, durationMs, artistsText) in parsed.Take(10))
                     {
                         if (!candidates.TryGetValue(songId, out var existing)
                             || (artistMatch && !existing.ArtistMatch)
                             || (artistMatch == existing.ArtistMatch && score > existing.Score))
                         {
-                            candidates[songId] = (score, artistMatch, durationMs);
+                            candidates[songId] = (score, artistMatch, durationMs, artistsText);
                         }
                     }
 
@@ -256,6 +273,13 @@ internal sealed class LyricsProvider : IDisposable
             .ThenByDescending(item => item.Value.Score)
             .ThenBy(item => item.Key)
             .ToList();
+        var exactArtistEntry = ordered.FirstOrDefault(item =>
+            item.Value.ArtistMatch && item.Value.Score >= 135 && !string.IsNullOrWhiteSpace(item.Value.ArtistsText));
+        if (!string.IsNullOrWhiteSpace(exactArtistEntry.Value.ArtistsText))
+        {
+            metadataFullArtist = exactArtistEntry.Value.ArtistsText;
+        }
+
         var durationEntry = ordered.FirstOrDefault(item => item.Value.ArtistMatch && item.Value.DurationMs > 0);
         if (durationEntry.Value.DurationMs <= 0)
         {
@@ -270,7 +294,7 @@ internal sealed class LyricsProvider : IDisposable
         var anyLyricAnswered = false;
         if (LooksNonVocal(title))
         {
-            return (LyricTrack.Empty, metadataDuration);
+            return (LyricTrack.Empty, metadataDuration, metadataFullArtist);
         }
 
         foreach (var (songId, meta) in ordered.Take(14))
@@ -305,6 +329,11 @@ internal sealed class LyricsProvider : IDisposable
                     track = ParseLrc(rawLrc);
                     if (track.LineCount > 0)
                     {
+                        if (meta.ArtistMatch && meta.Score >= 135 && !string.IsNullOrWhiteSpace(meta.ArtistsText))
+                        {
+                            metadataFullArtist = meta.ArtistsText;
+                        }
+
                         break;
                     }
                 }
@@ -323,18 +352,19 @@ internal sealed class LyricsProvider : IDisposable
             track = LyricTrack.Empty;
         }
 
-        return (track, metadataDuration);
+        return (track, metadataDuration, metadataFullArtist);
     }
 
     private async Task FetchAsync(string key, string title, string artist, int version)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
+        string? metadataFullArtist = null;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
-            (track, metadataDuration) = await SearchLyricsByMetadataAsync(title, artist, linked.Token).ConfigureAwait(false);
+            (track, metadataDuration, metadataFullArtist) = await SearchLyricsByMetadataAsync(title, artist, linked.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -356,6 +386,16 @@ internal sealed class LyricsProvider : IDisposable
                         }
 
                         durations[key] = resolvedDuration;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(metadataFullArtist))
+                    {
+                        if (fullArtists.Count >= 64)
+                        {
+                            fullArtists.Clear();
+                        }
+
+                        fullArtists[key] = metadataFullArtist;
                     }
 
                     if (track != null)
@@ -387,6 +427,7 @@ internal sealed class LyricsProvider : IDisposable
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
+        string? metadataFullArtist = null;
         var lyricEndpointAnswered = false;
         var confirmedInstrumental = LooksNonVocal(title);
         try
@@ -454,6 +495,12 @@ internal sealed class LyricsProvider : IDisposable
                             metadataDuration = TimeSpan.FromMilliseconds(durationMs);
                         }
 
+                        var detailArtists = ReadArtistNames(song);
+                        if (detailArtists.Count > 0)
+                        {
+                            metadataFullArtist = string.Join(" / ", detailArtists);
+                        }
+
                         break;
                     }
                 }
@@ -482,6 +529,10 @@ internal sealed class LyricsProvider : IDisposable
                 }
 
                 metadataDuration ??= fallback.Duration;
+                if (string.IsNullOrWhiteSpace(metadataFullArtist))
+                {
+                    metadataFullArtist = fallback.FullArtist;
+                }
             }
         }
         catch
@@ -504,6 +555,16 @@ internal sealed class LyricsProvider : IDisposable
                         }
 
                         durations[key] = resolvedDuration;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(metadataFullArtist))
+                    {
+                        if (fullArtists.Count >= 64)
+                        {
+                            fullArtists.Clear();
+                        }
+
+                        fullArtists[key] = metadataFullArtist;
                     }
 
                     if (track is not null)
@@ -609,9 +670,33 @@ internal sealed class LyricsProvider : IDisposable
         return text.TrimStart('\uFEFF');
     }
 
-    private static List<(long Id, int Score, bool ArtistMatch, int DurationMs)> PickSongs(string json, string title, string artist)
+    private static List<string> ReadArtistNames(JsonElement song)
     {
-        var resultItems = new List<(long Id, int Score, bool ArtistMatch, int DurationMs)>();
+        var artistNames = new List<string>();
+        var artistArray = song.TryGetProperty("artists", out var legacyArtists)
+            ? legacyArtists
+            : song.TryGetProperty("ar", out var cloudArtists) ? cloudArtists : default;
+        if (artistArray.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in artistArray.EnumerateArray())
+            {
+                if (item.TryGetProperty("name", out var artistName))
+                {
+                    var nameText = artistName.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(nameText))
+                    {
+                        artistNames.Add(nameText);
+                    }
+                }
+            }
+        }
+
+        return artistNames;
+    }
+
+    private static List<(long Id, int Score, bool ArtistMatch, int DurationMs, string ArtistsText)> PickSongs(string json, string title, string artist)
+    {
+        var resultItems = new List<(long Id, int Score, bool ArtistMatch, int DurationMs, string ArtistsText)>();
         try
         {
             using var document = JsonDocument.Parse(json);
@@ -634,24 +719,7 @@ internal sealed class LyricsProvider : IDisposable
                 var name = song.TryGetProperty("name", out var nameElement)
                     ? nameElement.GetString() ?? string.Empty
                     : string.Empty;
-                var artistNames = new List<string>();
-                var artistArray = song.TryGetProperty("artists", out var legacyArtists)
-                    ? legacyArtists
-                    : song.TryGetProperty("ar", out var cloudArtists) ? cloudArtists : default;
-                if (artistArray.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var item in artistArray.EnumerateArray())
-                    {
-                        if (item.TryGetProperty("name", out var artistName))
-                        {
-                            var nameText = artistName.GetString();
-                            if (!string.IsNullOrWhiteSpace(nameText))
-                            {
-                                artistNames.Add(nameText);
-                            }
-                        }
-                    }
-                }
+                var artistNames = ReadArtistNames(song);
 
                 long durationMs = 0;
                 if (song.TryGetProperty("duration", out var legacyDuration))
@@ -689,7 +757,12 @@ internal sealed class LyricsProvider : IDisposable
 
                 if (score >= 30)
                 {
-                    resultItems.Add((id, score, ArtistsMatch(artist, artistNames), (int)Math.Clamp(durationMs, 0, int.MaxValue)));
+                    resultItems.Add((
+                        id,
+                        score,
+                        ArtistsMatch(artist, artistNames),
+                        (int)Math.Clamp(durationMs, 0, int.MaxValue),
+                        artistNames.Count > 0 ? string.Join(" / ", artistNames) : string.Empty));
                 }
             }
         }

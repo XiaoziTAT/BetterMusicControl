@@ -58,6 +58,7 @@ internal sealed class MediaSessionController : IDisposable
     private long lastOverlaySeekUptimeMs;
     private string lyricTrackKey = string.Empty;
     private string lyricSongId = string.Empty;
+    private string resolvedQueueArtist = string.Empty;
     private long lyricIdRetryAfterTicks;
     private long lyricIdRetryUntilTicks;
     private string pendingPlaybackMode = string.Empty;
@@ -1114,7 +1115,7 @@ internal sealed class MediaSessionController : IDisposable
         }
     }
 
-    private string ResolveNetEaseSongId(string title, string artist)
+    private (string SongId, string FullArtist) ResolveNetEaseTrackMetadata(string title, string artist)
     {
         try
         {
@@ -1123,7 +1124,8 @@ internal sealed class MediaSessionController : IDisposable
                 && snapshot.CurrentIndex >= 0
                 && snapshot.CurrentIndex < snapshot.Items.Count)
             {
-                return snapshot.Items[snapshot.CurrentIndex].Id;
+                var item = snapshot.Items[snapshot.CurrentIndex];
+                return (item.Id, item.Artist ?? string.Empty);
             }
         }
         catch
@@ -1131,7 +1133,121 @@ internal sealed class MediaSessionController : IDisposable
             // Fall back to the public title/artist search.
         }
 
-        return string.Empty;
+        return (string.Empty, string.Empty);
+    }
+
+    private string ResolveDisplayArtist(
+        string sourceId,
+        string title,
+        string smtcArtist,
+        string smtcAlbumArtist,
+        QqMusicNativeSnapshot? qqNativeSnapshot,
+        KugouNativeSnapshot? kugouSnapshot)
+    {
+        var best = smtcArtist.Trim();
+        if (IsEnrichedArtist(smtcAlbumArtist, best))
+        {
+            best = smtcAlbumArtist.Trim();
+        }
+
+        if (IsNetEaseSource(sourceId))
+        {
+            if (IsEnrichedArtist(resolvedQueueArtist, smtcArtist))
+            {
+                best = resolvedQueueArtist.Trim();
+            }
+        }
+        else if (IsQqMusicSource(sourceId) && qqNativeSnapshot is { SongId: > 0 } qqRead)
+        {
+            var queue = qqQueueReader.TryRead(qqRead.SongId, title, smtcArtist);
+            if (queue is not null
+                && queue.CurrentIndex >= 0
+                && queue.CurrentIndex < queue.Items.Count)
+            {
+                var queueItem = queue.Items[queue.CurrentIndex];
+                var idMatched = string.Equals(
+                    queueItem.Id,
+                    qqRead.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    StringComparison.Ordinal);
+                if (!string.IsNullOrWhiteSpace(queueItem.Artist)
+                    && (idMatched && queueItem.Artist.Trim().Length > best.Length
+                        || IsEnrichedArtist(queueItem.Artist, best)))
+                {
+                    best = queueItem.Artist.Trim();
+                }
+            }
+        }
+        else if (IsKugouSource(sourceId) && kugouSnapshot is { } kugouRead)
+        {
+            if (kugouRead.MixSongId > 0)
+            {
+                var queue = kugouQueueReader.TryRead(kugouRead.MixSongId, title, smtcArtist);
+                if (queue is not null
+                    && queue.CurrentIndex >= 0
+                    && queue.CurrentIndex < queue.Items.Count)
+                {
+                    var queueItem = queue.Items[queue.CurrentIndex];
+                    var prefix = "kg:" + kugouRead.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":";
+                    var idMatched = queueItem.Id.StartsWith(prefix, StringComparison.Ordinal);
+                    if (!string.IsNullOrWhiteSpace(queueItem.Artist)
+                        && (idMatched && queueItem.Artist.Trim().Length > best.Length
+                            || IsEnrichedArtist(queueItem.Artist, best)))
+                    {
+                        best = queueItem.Artist.Trim();
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(kugouRead.Caption))
+            {
+                var caption = kugouRead.Caption.Trim();
+                var sep = caption.IndexOf(" - ", StringComparison.Ordinal);
+                if (sep > 0 && sep < caption.Length - 3)
+                {
+                    var captionArtist = caption[..sep].Trim();
+                    var captionTitle = caption[(sep + 3)..].Trim();
+                    if (string.Equals(captionTitle, title.Trim(), StringComparison.OrdinalIgnoreCase)
+                        && IsEnrichedArtist(captionArtist, best))
+                    {
+                        best = captionArtist;
+                    }
+                }
+            }
+        }
+
+        if (lyrics.TryGetFullArtist(title, smtcArtist, out var apiFullArtist)
+            && IsEnrichedArtist(apiFullArtist, best))
+        {
+            best = apiFullArtist.Trim();
+        }
+
+        return best;
+    }
+
+    private static bool IsEnrichedArtist(string? candidate, string? current)
+    {
+        var cand = candidate?.Trim() ?? string.Empty;
+        var curr = current?.Trim() ?? string.Empty;
+        if (cand.Length == 0 || cand.Length <= curr.Length)
+        {
+            return false;
+        }
+
+        if (curr.Length == 0)
+        {
+            return true;
+        }
+
+        if (cand.Contains(curr, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var firstCurr = curr.Split(['/', '&', ',', '、', ';', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault();
+        return !string.IsNullOrWhiteSpace(firstCurr)
+            && firstCurr.Length >= 2
+            && cand.Contains(firstCurr, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsNetEaseSource(string? sourceAppUserModelId) =>
@@ -2033,23 +2149,48 @@ internal sealed class MediaSessionController : IDisposable
         if (lyricsTrackChanged)
         {
             lyricTrackKey = externalTrackKey;
-            lyricSongId = IsNetEaseSource(sourceId)
-                ? ResolveNetEaseSongId(title, artist)
-                : string.Empty;
+            if (IsNetEaseSource(sourceId))
+            {
+                (lyricSongId, resolvedQueueArtist) = ResolveNetEaseTrackMetadata(title, artist);
+            }
+            else
+            {
+                lyricSongId = string.Empty;
+                resolvedQueueArtist = string.Empty;
+            }
+
             lyricIdRetryAfterTicks = Environment.TickCount64 + 1500;
             lyricIdRetryUntilTicks = Environment.TickCount64 + 15000;
         }
         else if (IsNetEaseSource(sourceId)
-                 && lyricSongId.Length == 0
+                 && (lyricSongId.Length == 0 || resolvedQueueArtist.Length == 0)
                  && Environment.TickCount64 >= lyricIdRetryAfterTicks
                  && Environment.TickCount64 < lyricIdRetryUntilTicks)
         {
             // The queue file can lag behind a track change by a moment; retry a
-            // few times for the exact NetEase song id so version-specific or
-            // locally uploaded tracks don't rely on fuzzy search.
-            lyricSongId = ResolveNetEaseSongId(title, artist);
+            // few times for the exact NetEase song id and full multi-artist list
+            // so version-specific tracks and collaborations resolve accurately.
+            var (retriedId, retriedArtist) = ResolveNetEaseTrackMetadata(title, artist);
+            if (retriedId.Length > 0)
+            {
+                lyricSongId = retriedId;
+            }
+
+            if (retriedArtist.Length > 0)
+            {
+                resolvedQueueArtist = retriedArtist;
+            }
+
             lyricIdRetryAfterTicks = Environment.TickCount64 + 1500;
         }
+
+        var displayArtist = ResolveDisplayArtist(
+            sourceId,
+            title,
+            artist,
+            properties.AlbumArtist ?? string.Empty,
+            qqNativeSnapshot,
+            kugouSnapshot);
 
         if (lyricSongId.Length > 0)
         {
@@ -2102,7 +2243,7 @@ internal sealed class MediaSessionController : IDisposable
         // and other SMTC players can also open the playlist panel and jump back.
         if (!IsNetEaseSource(sourceId) && !string.IsNullOrWhiteSpace(title))
         {
-            RecordSessionHistory(sourceId, title, artist);
+            RecordSessionHistory(sourceId, title, displayArtist);
         }
 
         var lyricState = lyrics.GetCurrentLineState(title, artist, effectiveTimeline.Position, effectiveTimeline.Duration);
@@ -2209,7 +2350,7 @@ internal sealed class MediaSessionController : IDisposable
             SourceAppUserModelId = sourceId,
             SourceDisplayName = MediaSessionSelection.GetSourceDisplayName(sourceId),
             Title = title,
-            Artist = artist,
+            Artist = displayArtist,
             AlbumTitle = properties.AlbumTitle ?? string.Empty,
             IsPlaying = isPlaying,
             CanPlayPause = controls.IsPlayPauseToggleEnabled
