@@ -435,7 +435,16 @@ internal sealed class MusicConfigWindow : Window
         if (config.AutoLayoutSizing)
         {
             var summary = string.IsNullOrEmpty(plugin.LastAdaptiveLayoutSummary)
-                ? AdaptiveLayoutEngine.Compute(ImGui.GetMainViewport().Size, ImGuiHelpers.GlobalScale, config.ThemeStyle).Summary
+                ? AdaptiveLayoutEngine.Compute(
+                    ImGui.GetMainViewport().Size,
+                    ImGuiHelpers.GlobalScale,
+                    config.ThemeStyle,
+                    config.FontSource,
+                    config.FontSource == OverlayFontSource.SystemFont
+                        ? config.SystemFontFile
+                        : config.FontSource == OverlayFontSource.CustomFile
+                            ? config.CustomFontPath
+                            : config.FontSource.ToString()).Summary
                 : plugin.LastAdaptiveLayoutSummary;
             ImGui.TextDisabled(summary);
         }
@@ -505,6 +514,24 @@ internal sealed class MusicConfigWindow : Window
             {
                 ImGui.SetTooltip("独立调节播放列表的歌名与歌手字号；调大时会自动加高每行空间并减少同屏曲目数，避免文字拥挤或重叠。");
             }
+
+            var fontWeightPct = config.FontWeight * 100f;
+            if (ImGui.SliderFloat("字体粗细###FontWeight", ref fontWeightPct, 0f, 100f, "%.0f%%"))
+            {
+                config.FontWeight = Math.Clamp(fontWeightPct / 100f, 0f, 1f);
+                plugin.RequestFontRebuild();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                plugin.SaveConfig();
+                plugin.RequestFontRebuild(immediate: true);
+            }
+
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            {
+                ImGui.SetTooltip("字体粗细会同时影响原生和矢量文字。自动适配时会根据字体来源、分辨率和字号自动选择合适值。");
+            }
         }
 
         ImGui.Spacing();
@@ -515,13 +542,23 @@ internal sealed class MusicConfigWindow : Window
         if (ImGui.Checkbox("高精度矢量超采样渲染模式###UseVectorSupersampling", ref useVectorMode))
         {
             config.UseVectorTextRenderer = useVectorMode;
-            config.UseVectorIconRenderer = useVectorMode;
             plugin.SaveConfig();
         }
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("开启主悬浮窗与播放列表的 3x/4x 高精度矢量超采样文字渲染，以及高清矢量图标渲染。");
+            ImGui.SetTooltip("开启主悬浮窗与播放列表的高精度矢量超采样文字渲染；矢量图标可单独开关。");
+        }
+
+        var useVectorIcons = config.UseVectorIconRenderer;
+        if (ImGui.Checkbox("矢量图标渲染###UseVectorIcons", ref useVectorIcons))
+        {
+            config.UseVectorIconRenderer = useVectorIcons;
+            plugin.SaveConfig();
+        }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("开启 1:1 高清矢量图标渲染；关闭后使用内置图标图集。");
         }
 
         if (config.UseVectorTextRenderer)
@@ -669,6 +706,100 @@ internal sealed class MusicConfigWindow : Window
             plugin.SaveConfig();
         }
 
+        if (config.IdleMode == OverlayIdleMode.Lyrics)
+        {
+            var treeDraw = ImGui.GetWindowDrawList();
+            var treeLineColor = ImGui.GetColorU32(new Vector4(0.55f, 0.60f, 0.68f, 0.42f));
+            var treeStart = ImGui.GetCursorScreenPos();
+            var branchX = MathF.Round(treeStart.X + 8f);
+            var branchTopY = treeStart.Y + 2f;
+
+            ImGui.Indent(20f);
+
+            // Branch 1: 滚动歌词 (with exclusive sub-settings)
+            var node1Y = ImGui.GetCursorScreenPos().Y + ImGui.GetFrameHeight() * 0.5f;
+            treeDraw.AddLine(new Vector2(branchX, node1Y), new Vector2(branchX + 9f, node1Y), treeLineColor, 1.2f);
+            if (ImGui.RadioButton("滚动歌词###LyricModeScrolling", config.LyricMode == OverlayLyricMode.Scrolling))
+            {
+                config.LyricMode = OverlayLyricMode.Scrolling;
+                plugin.OverlayWindow.RequestSizeApply();
+                plugin.SaveConfig();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("单行显示当前歌词，超出悬浮窗宽度时从右向左平滑滚动。");
+            }
+
+            if (config.LyricMode == OverlayLyricMode.Scrolling)
+            {
+                ImGui.Indent(18f);
+
+                var autoLyricSpeed = config.AutoAdaptiveLyricSpeed;
+                if (ImGui.Checkbox("歌词智能动态滚速###AutoAdaptiveLyricSpeed", ref autoLyricSpeed))
+                {
+                    config.AutoAdaptiveLyricSpeed = autoLyricSpeed;
+                    plugin.SaveConfig();
+                }
+
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(
+                        "仅作用于滚动歌词模式：遇到较长歌词或悬浮窗较窄时，会根据当前歌词长度、窗口宽度、字体大小与该句时间轴时长自动调节滚动速度（并限制在人眼舒适阅读上限内），确保在切下一句前平稳看完。\n关闭则始终按下方固定速度循环滚动。");
+                }
+
+                var marqueeSpeed = config.MarqueeSpeed;
+                var speedLabel = config.AutoAdaptiveLyricSpeed
+                    ? "基础滚动速度###MarqueeSpeed"
+                    : "长文本滚动速度###MarqueeSpeed";
+                if (ImGui.SliderFloat(speedLabel, ref marqueeSpeed, 10f, 100f, "%.0f px/s"))
+                {
+                    config.MarqueeSpeed = Math.Clamp(marqueeSpeed, 10f, 100f);
+                }
+
+                if (ImGui.IsItemHovered() && config.AutoAdaptiveLyricSpeed)
+                {
+                    ImGui.SetTooltip("歌名/歌手名的循环滚速，同时作为滚动歌词智能动态调速的基准速度与偏快/偏慢偏好。");
+                }
+
+                SaveAfterEdit();
+
+                var marqueeGap = config.MarqueeGap;
+                if (ImGui.SliderFloat("滚动循环间距###MarqueeGap", ref marqueeGap, 12f, 100f, "%.0f px"))
+                {
+                    config.MarqueeGap = Math.Clamp(marqueeGap, 12f, 100f);
+                }
+
+                SaveAfterEdit();
+
+                ImGui.Unindent(18f);
+            }
+
+            // Branch 2: 双排歌词 (mutually exclusive with 滚动歌词)
+            var node2Y = ImGui.GetCursorScreenPos().Y + ImGui.GetFrameHeight() * 0.5f;
+            treeDraw.AddLine(new Vector2(branchX, branchTopY), new Vector2(branchX, node2Y), treeLineColor, 1.2f);
+            treeDraw.AddLine(new Vector2(branchX, node2Y), new Vector2(branchX + 9f, node2Y), treeLineColor, 1.2f);
+            if (ImGui.RadioButton("双排歌词###LyricModeDoubleLine", config.LyricMode == OverlayLyricMode.DoubleLine))
+            {
+                config.LyricMode = OverlayLyricMode.DoubleLine;
+                plugin.OverlayWindow.RequestSizeApply();
+                plugin.SaveConfig();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("短歌词保持单行清晰展示；长歌词超出悬浮窗宽度时自动均衡拆分为上下两排，并微调字号与行距保持精致不臃肿。");
+            }
+
+            if (config.LyricMode == OverlayLyricMode.DoubleLine)
+            {
+                ImGui.Indent(18f);
+                ImGui.TextDisabled("超出悬浮框宽度时自动均衡拆为两排展示（不滚动、自动微调字号与行距）。");
+                ImGui.Unindent(18f);
+            }
+
+            ImGui.Unindent(20f);
+        }
         if (config.IdleMode == OverlayIdleMode.MiniVinyl)
         {
             var dirLabel = config.MiniExpandDirection switch
@@ -770,43 +901,6 @@ internal sealed class MusicConfigWindow : Window
         {
             config.WindowHeight = Math.Clamp(height, 110, 220);
             plugin.OverlayWindow.RequestSizeApply();
-        }
-
-        SaveAfterEdit();
-
-        var autoLyricSpeed = config.AutoAdaptiveLyricSpeed;
-        if (ImGui.Checkbox("歌词智能动态滚速###AutoAdaptiveLyricSpeed", ref autoLyricSpeed))
-        {
-            config.AutoAdaptiveLyricSpeed = autoLyricSpeed;
-            plugin.SaveConfig();
-        }
-
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip(
-                "开启后，遇到较长歌词或悬浮窗较窄时，会根据当前歌词长度、窗口宽度、字体大小与该句时间轴时长自动调节滚动速度（并限制在人眼舒适阅读上限内），确保在切下一句前平稳看完。\n关闭则始终按下方固定速度循环滚动。");
-        }
-
-        var marqueeSpeed = config.MarqueeSpeed;
-        var speedLabel = config.AutoAdaptiveLyricSpeed
-            ? "基础滚动速度###MarqueeSpeed"
-            : "长文本滚动速度###MarqueeSpeed";
-        if (ImGui.SliderFloat(speedLabel, ref marqueeSpeed, 10f, 100f, "%.0f px/s"))
-        {
-            config.MarqueeSpeed = Math.Clamp(marqueeSpeed, 10f, 100f);
-        }
-
-        if (ImGui.IsItemHovered() && config.AutoAdaptiveLyricSpeed)
-        {
-            ImGui.SetTooltip("歌名/歌手名的循环滚速，同时作为歌词智能动态调速的基准速度与偏快/偏慢偏好。");
-        }
-
-        SaveAfterEdit();
-
-        var marqueeGap = config.MarqueeGap;
-        if (ImGui.SliderFloat("滚动循环间距###MarqueeGap", ref marqueeGap, 12f, 100f, "%.0f px"))
-        {
-            config.MarqueeGap = Math.Clamp(marqueeGap, 12f, 100f);
         }
 
         SaveAfterEdit();

@@ -10,6 +10,7 @@ internal readonly record struct ResolvedVectorTuning(
     Vector4 CustomOutlineColor,
     float ShadowOpacity,
     float IconSharpness,
+    int Supersampling,
     string Summary);
 
 /// <summary>
@@ -42,6 +43,7 @@ internal static class VectorRenderTuning
             var manualOutline = Math.Clamp(config.TextOutlineThickness, 0f, 3f);
             var manualShadow = config.TextShadow ? Math.Clamp(config.TextShadowOpacity, 0.1f, 1f) : 0f;
             var manualIconSharp = Math.Clamp(manualSharp + 0.06f, 0.90f, 1.50f);
+            var manualSupersampling = ChooseSupersampling(fontSizePx, viewportHeight, config.FontWeight, autoTune: false);
             return new ResolvedVectorTuning(
                 manualSharp,
                 manualOutline,
@@ -49,6 +51,7 @@ internal static class VectorRenderTuning
                 config.TextOutlineColor,
                 manualShadow,
                 manualIconSharp,
+                manualSupersampling,
                 $"手动模式 · 锐度 {manualSharp:F2} · 描边 {manualOutline:F2} px");
         }
 
@@ -101,8 +104,9 @@ internal static class VectorRenderTuning
 
         var iconBaseSharp = isDarkSurface || isTransparent ? 1.16f : 1.26f;
         var iconSharpness = Math.Clamp(MathF.Round(iconBaseSharp + iconResDelta, 2), 1.05f, 1.42f);
+        var supersampling = ChooseSupersampling(fontSizePx, viewportHeight, config.FontWeight, autoTune: true);
 
-        var summary = $"当前自动适配：{resLabel} · {sceneLabel} · 文字锐度 {textSharpness:F2} · 描边 {outlinePx:F2} px · 图标锐度 {iconSharpness:F2}";
+        var summary = $"当前自动适配：{resLabel} · {sceneLabel} · 文字锐度 {textSharpness:F2} · 描边 {outlinePx:F2} px · 图标锐度 {iconSharpness:F2} · 字重 {Math.Clamp(config.FontWeight, 0f, 1f) * 100f:F0}%";
         return new ResolvedVectorTuning(
             textSharpness,
             outlinePx,
@@ -110,6 +114,30 @@ internal static class VectorRenderTuning
             config.TextOutlineColor,
             shadowOpacity,
             iconSharpness,
+            supersampling,
             summary);
+    }
+
+    /// <summary>
+    /// Couples supersampling to the final physical font size and viewport density. Small CJK
+    /// text gets 4x coverage, regular text 3x, and very large text 2x to avoid needless work.
+    /// Long lines are still reduced by OverlayVectorTextCache when their buffers would be huge.
+    /// </summary>
+    private static int ChooseSupersampling(float fontSizePx, float viewportHeight, float fontWeight, bool autoTune)
+    {
+        var size = MathF.Max(8f, fontSizePx);
+        var weight = Math.Clamp(fontWeight, 0f, 1f);
+        var result = size <= 14f ? 4 : size <= 26f ? 3 : 2;
+        if (size <= 30f && (weight <= 0.32f || weight >= 0.70f))
+        {
+            result = Math.Min(4, result + 1);
+        }
+
+        if (viewportHeight >= 2160f && size >= 20f)
+        {
+            result = Math.Min(result, 3);
+        }
+
+        return autoTune ? Math.Clamp(result, 2, 4) : Math.Clamp(result, 2, 3);
     }
 }

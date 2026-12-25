@@ -20,7 +20,7 @@ internal sealed class OverlayFontManager : IDisposable
     private static readonly string[] ValidFontExtensions = [".ttf", ".otf", ".ttc"];
 
     private readonly IUiBuilder uiBuilder;
-    private readonly Dictionary<(int SizePx, bool PreferMedium), IFontHandle> fontCache = [];
+    private readonly Dictionary<(int SizePx, bool PreferMedium, int WeightHundredths), IFontHandle> fontCache = [];
 
     private IFontAtlas? isolatedAtlas;
     private IFontHandle? primaryFont;
@@ -298,7 +298,8 @@ internal sealed class OverlayFontManager : IDisposable
         var faceChanged = forceFaceReset
             || (hadSelection
                 && (signature.Source != currentSignature.Source
-                    || !string.Equals(signature.ResolvedFilePath, currentSignature.ResolvedFilePath, StringComparison.OrdinalIgnoreCase)));
+                    || !string.Equals(signature.ResolvedFilePath, currentSignature.ResolvedFilePath, StringComparison.OrdinalIgnoreCase)
+                    || MathF.Abs(signature.FontWeight - currentSignature.FontWeight) > 0.001f));
 
         currentSignature = signature;
         selectionInitialized = true;
@@ -338,7 +339,7 @@ internal sealed class OverlayFontManager : IDisposable
 
         var useMediumFallback = preferMediumFallback
             && currentSignature.Source is OverlayFontSource.SystemFont or OverlayFontSource.CustomFile;
-        var key = (sizePx, useMediumFallback);
+        var key = (sizePx, useMediumFallback, (int)MathF.Round(currentSignature.FontWeight * 100f));
         if (fontCache.TryGetValue(key, out var cached))
         {
             return cached;
@@ -363,6 +364,7 @@ internal sealed class OverlayFontManager : IDisposable
 
         var fontPath = signature.ResolvedFilePath;
         var primaryAsset = signature.Source == OverlayFontSource.NotoSansCjkRegular
+            && signature.FontWeight < 0.62f
             ? DalamudAsset.NotoSansCjkRegular
             : DalamudAsset.NotoSansCjkMedium;
         var fallbackAsset = preferMediumFallback
@@ -539,6 +541,10 @@ internal sealed class OverlayFontManager : IDisposable
                 UnicodeRanges.Latin1Supplement,
                 UnicodeRanges.GeneralPunctuation,
                 UnicodeRanges.CjkSymbolsandPunctuation,
+                // Include the complete common CJK block instead of relying
+                // only on the language presets, which omit some characters
+                // that occur in modern song lyrics.
+                UnicodeRanges.CjkUnifiedIdeographs,
                 UnicodeRanges.Hiragana,
                 UnicodeRanges.Katakana,
                 UnicodeRanges.HalfwidthandFullwidthForms)
@@ -556,7 +562,8 @@ internal sealed class OverlayFontManager : IDisposable
         float PrimarySizePx,
         float SecondarySizePx,
         float PlaylistSizePx,
-        float UiScale)
+        float UiScale,
+        float FontWeight)
     {
         public static FontSignature FromConfig(Configuration config)
         {
@@ -576,7 +583,8 @@ internal sealed class OverlayFontManager : IDisposable
                 MathF.Round(config.PrimaryFontSize, 1),
                 MathF.Round(config.SecondaryFontSize, 1),
                 MathF.Round(config.PlaylistFontSize, 1),
-                MathF.Round(config.UiScale, 2));
+                MathF.Round(config.UiScale, 2),
+                MathF.Round(config.FontWeight, 2));
         }
     }
 }

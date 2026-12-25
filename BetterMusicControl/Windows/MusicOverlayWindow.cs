@@ -24,8 +24,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private const float ModernTextX = 96f;
     private const float MiniWindowPadding = 26f;
     private const float ModernCoverSpinSpeed = 0.24f;
-    private const float ModernHoverInSeconds = 0.27f;
-    private const float ModernHoverOutSeconds = 0.22f;
+    private const float ModernHoverInSeconds = 0.24f;
+    private const float ModernHoverOutSeconds = 0.20f;
     private const float MiniExpandSeconds = 0.30f;
     private const float MiniCollapseSeconds = 0.26f;
     private const float ModernBackdropFadeSeconds = 0.40f;
@@ -99,12 +99,31 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private string currentLyricText = string.Empty;
     private string currentLyricKey = string.Empty;
     private string previousLyricText = string.Empty;
+    private string previousDualLine1 = string.Empty;
+    private string previousDualLine2 = string.Empty;
+    private float previousDualFontSize;
+    private float previousDualRowGap;
+    private float previousDualStartY;
+    private bool previousLyricWasDual;
     private float lyricTransitionProgress = 1f;
     private float lyricMarqueeStartedAt;
     private float activeLyricAvailableSeconds;
     private float lastPrimaryMarqueeOffset;
     private float previousLyricScrollOffset;
     private bool previousLyricWasAdaptive;
+
+    private string cachedDualWrapKey = string.Empty;
+    private WrappedLyricLines cachedDualWrapLines;
+    private float cachedDualLyricSize;
+    private float cachedDualArtistSize;
+    private float cachedDualRowGap;
+    private float cachedDualArtistGap;
+    private string lastRenderedDualLine1 = string.Empty;
+    private string lastRenderedDualLine2 = string.Empty;
+    private float lastRenderedDualFontSize;
+    private float lastRenderedDualRowGap;
+    private float lastRenderedDualStartY;
+    private bool lastRenderedWasDual;
 
     private float playPauseMorph;
     private bool lastKnownPlaying;
@@ -123,6 +142,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private string lastMarqueePrimary = string.Empty;
     private string lastMarqueeSecondary = string.Empty;
     private float marqueeStartedAt;
+    private string lastIdleSecondaryMarquee = string.Empty;
+    private float idleSecondaryMarqueeStartedAt;
     private int cachedPosSeconds = -1;
     private string cachedPosText = "00:00";
     private int cachedDurSeconds = -1;
@@ -245,10 +266,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var headerAvailH = MathF.Max(22f * scale, controlsTopY - headerTop);
         var headerLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailH, minGap: 6f * scale, maxGap: 13f * scale, scale);
 
+        var dualPrimaryCompact = MathF.Max(13f * scale, MathF.Round(idleLayout.FirstSize * 0.84f));
+        var dualPrimaryExtraCompact = MathF.Max(12f * scale, MathF.Round(idleLayout.FirstSize * 0.76f));
+        var dualArtistCompact = MathF.Max(10f * scale, MathF.Round(idleLayout.SecondSize * 0.92f));
+
         plugin.FontManager.PrewarmFonts(
         [
             primaryRawSize,
             idleLayout.FirstSize,
+            dualPrimaryCompact,
+            dualPrimaryExtraCompact,
             transitionLayout.FirstSize,
             headerLayout.FirstSize,
         ], preferMediumFallback: true);
@@ -257,6 +284,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         [
             secondaryRawSize,
             idleLayout.SecondSize,
+            dualArtistCompact,
             transitionLayout.SecondSize,
             headerLayout.SecondSize,
         ], preferMediumFallback: false);
@@ -308,6 +336,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         prevModernBackdropTexture = null;
         lyricTransitionProgress = 1f;
         previousLyricText = string.Empty;
+        previousDualLine1 = string.Empty;
+        previousDualLine2 = string.Empty;
+        previousLyricWasDual = false;
+        cachedDualWrapKey = string.Empty;
+        lastRenderedWasDual = false;
+        lastRenderedDualLine1 = string.Empty;
+        lastRenderedDualLine2 = string.Empty;
         currentLyricKey = string.Empty;
         activeLyricAvailableSeconds = 0f;
         lastPrimaryMarqueeOffset = 0f;
@@ -968,18 +1003,22 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         if (!isMini)
         {
-            var idleFade = 1f - SubProgress(modernHoverProgress, 0.0f, 0.72f);
+            // Staged lift-out -> settle-in choreography:
+            // Idle text glides gently up and exits cleanly over [0.00 .. 0.44] at its
+            // constant native font size (zero mid-flight size snap or cache-miss flash),
+            // before the pre-warmed hover header emerges over [0.34 .. 0.94].
+            var idleFade = 1f - SubProgress(modernHoverProgress, 0.0f, 0.44f);
             if (idleFade > 0.002f)
             {
-                var idleMorph = EaseOutCubic(SubProgress(modernHoverProgress, 0.0f, 0.78f));
-                var idleAlpha = MathF.Pow(SmoothStep(idleFade), 1.15f);
+                var idleMorph = EaseOutCubic(SubProgress(modernHoverProgress, 0.0f, 0.48f));
+                var idleAlpha = SmoothStep(idleFade);
                 var idleStart = drawList.VtxBuffer.Size;
                 DrawIdle(cardPos, cardSize, state, scale, deltaTime, idleMorph);
                 ApplyLayerAlpha(drawList, idleStart, idleAlpha);
             }
         }
 
-        if (modernHoverProgress > (isMini ? 0.22f : 0.002f))
+        if (modernHoverProgress > (isMini ? 0.22f : 0.14f))
         {
             var controlsReveal = isMini ? SmoothStep(SubProgress(modernHoverProgress, 0.22f, 1.0f)) : modernHoverProgress;
             drawList.PushClipRect(cardPos, cardEnd, true);
@@ -1903,7 +1942,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             && !seekDragging
             && !string.IsNullOrWhiteSpace(state.NextLyricText)
             && state.NextLyricLineIndex >= 0
-            && state.NextLyricStartSeconds > 0.0
+            && state.NextLyricStartSeconds >= 0.0
             && smoothPosSeconds >= state.NextLyricStartSeconds;
 
         var activeLyricText = usePredictedNext ? state.NextLyricText : state.LyricText;
@@ -1924,7 +1963,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             {
                 previousLyricText = currentLyricText;
                 previousLyricScrollOffset = lastPrimaryMarqueeOffset;
-                previousLyricWasAdaptive = plugin.Config.AutoAdaptiveLyricSpeed && currentLyricKey.Length > 0 && !currentLyricKey.StartsWith("title\u001f", StringComparison.Ordinal);
+                previousLyricWasAdaptive = plugin.Config.AutoAdaptiveLyricSpeed
+                    && plugin.Config.LyricMode == OverlayLyricMode.Scrolling
+                    && currentLyricKey.Length > 0
+                    && !currentLyricKey.StartsWith("title\u001f", StringComparison.Ordinal);
+                previousLyricWasDual = lastRenderedWasDual;
+                previousDualLine1 = lastRenderedDualLine1;
+                previousDualLine2 = lastRenderedDualLine2;
+                previousDualFontSize = lastRenderedDualFontSize;
+                previousDualRowGap = lastRenderedDualRowGap;
+                previousDualStartY = lastRenderedDualStartY;
                 lyricTransitionProgress = 0f;
             }
 
@@ -1953,6 +2001,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             if (lyricTransitionProgress >= 1f)
             {
                 previousLyricText = string.Empty;
+                previousDualLine1 = string.Empty;
+                previousDualLine2 = string.Empty;
+                previousLyricWasDual = false;
                 previousLyricScrollOffset = 0f;
             }
         }
@@ -1963,7 +2014,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var laneWidth = MathF.Max(10f, cardSize.X - rightReserve - textX);
         var draw = ImGui.GetWindowDrawList();
         var lyricElapsed = MathF.Max(0f, (float)ImGui.GetTime() - lyricMarqueeStartedAt);
-        var secondaryElapsed = UpdateMarquee(secondary, string.Empty);
+        var secondaryElapsed = UpdateIdleSecondaryMarquee(secondary);
 
         float primaryRawSize;
         using (PushFont(PrimaryFont))
@@ -1986,20 +2037,128 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var idlePrimaryY = idleTopBound + MathF.Max(0f, (idleAvailH - idleLayout.TotalHeight) * 0.45f);
         var idleSecondaryY = idlePrimaryY + idleLayout.FirstSize + idleLayout.Gap;
 
-        var controlsCenterY = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
-        var headerTopBound = 6f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.10f;
-        var headerAvailH = MathF.Max(22f * scale, (controlsCenterY - 20f * scale - 4f * scale) - headerTopBound);
-        var targetLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailH, minGap: 6f * scale, maxGap: 13f * scale, scale);
-        var targetTitleY = headerTopBound;
-        var targetArtistY = targetTitleY + targetLayout.FirstSize + targetLayout.Gap;
+        // Silently pre-warm the hover header's exact vector text textures while idle
+        // so the very first hover frame renders razor-sharp vector text with zero pop.
+        if (hoverMorph <= 0.01f
+            && plugin.Config.UseVectorTextRenderer
+            && plugin.Config.FontSource != OverlayFontSource.GameAxis)
+        {
+            var headerShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.14f;
+            var controlsCenterYPre = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
+            var headerTopYPre = 6f * scale + headerShiftPre;
+            var headerAvailHPre = MathF.Max(22f * scale, (controlsCenterYPre - 20f * scale - 4f * scale) - headerTopYPre);
+            var hoverHeaderLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailHPre, minGap: 6f * scale, maxGap: 13f * scale, scale);
+            PrewarmVectorLine(copy.Title, hoverHeaderLayout.FirstSize, InkColor, bold: true);
+            PrewarmVectorLine(copy.Subtitle, hoverHeaderLayout.SecondSize, MutedColor, bold: false);
+        }
 
-        var morphedPrimaryY = idlePrimaryY + (targetTitleY - idlePrimaryY) * hoverMorph;
-        // Switch cleanly between the two prewarmed integer sizes at peak transition softness.
-        var primaryFontSize = hoverMorph < 0.5f ? idleLayout.FirstSize : targetLayout.FirstSize;
-        var softenFactor = MathF.Sin(hoverMorph * MathF.PI);
+        // Dual-Line Lyrics mode: short lyrics stay in the exact crisp single-line layout;
+        // only when a lyric overflows the lane does it split cleanly into two balanced rows.
+        var isDualLineMode = plugin.Config.LyricMode == OverlayLyricMode.DoubleLine && hasTimedLyric;
+        var useDualLayout = false;
+        WrappedLyricLines dualLines = default;
+        float dualLyricSize = idleLayout.FirstSize;
+        float dualArtistSize = idleLayout.SecondSize;
+        float dualRowGap = 0f;
+        float dualArtistGap = idleLayout.Gap;
+
+        if (isDualLineMode)
+        {
+            EnsureDualWrapCached(primary, laneWidth, idleLayout.FirstSize, idleLayout.SecondSize, idleAvailH, scale);
+            if (cachedDualWrapLines.IsDualLine)
+            {
+                useDualLayout = true;
+                dualLines = cachedDualWrapLines;
+                dualLyricSize = cachedDualLyricSize;
+                dualArtistSize = cachedDualArtistSize;
+                dualRowGap = cachedDualRowGap;
+                dualArtistGap = cachedDualArtistGap;
+            }
+        }
+
         var ink = InkColor;
-
         var idleMotionY = lyricEased < 0.999f || hoverMorph > 0.004f;
+        // Subtle upward lift during hover exit (no size snap, no fake motion-blur ghosts).
+        var hoverLiftY = -9f * scale * hoverMorph;
+
+        if (useDualLayout)
+        {
+            var dualLyricBlockH = dualLyricSize * 2f + dualRowGap;
+            var dualTotalH = dualLyricBlockH + dualArtistGap + dualArtistSize;
+            var dualTopBound = 8f * scale;
+            var dualAvailH = MathF.Max(24f * scale, (cardSize.Y - 24f * scale) - dualTopBound);
+            var dualIdlePrimaryY = dualTopBound + MathF.Max(0f, (dualAvailH - dualTotalH) * 0.44f);
+            var dualIdleSecondaryY = dualIdlePrimaryY + dualLyricBlockH + dualArtistGap;
+
+            var morphedDualY = dualIdlePrimaryY + hoverLiftY;
+            var morphedDualSecY = dualIdleSecondaryY + hoverLiftY * 0.78f;
+
+            using (PushFont(PrimaryFont))
+            {
+                var lineSize = new Vector2(laneWidth, dualLyricSize + 5f * scale);
+
+                // Smoothly fade out the outgoing lyric (whether it was single-line or dual-line).
+                if (previousLyricText.Length > 0 && lyricEased < 0.999f)
+                {
+                    DrawOutgoingLyric(draw, cardPos, textX, laneWidth, morphedDualY, idleLayout.FirstSize, scale, lyricEased, ink);
+                }
+
+                var inOffsetY = 7f * scale * (1f - lyricEased);
+                var line1Pos = cardPos + new Vector2(textX, morphedDualY + inOffsetY);
+                var line2Pos = cardPos + new Vector2(textX, morphedDualY + dualLyricSize + dualRowGap + inOffsetY);
+
+                var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
+                DrawMarqueeText(draw, dualLines.FirstLine, line1Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY);
+                DrawMarqueeText(draw, dualLines.SecondLine, line2Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY);
+            }
+
+            lastRenderedWasDual = true;
+            lastRenderedDualLine1 = dualLines.FirstLine;
+            lastRenderedDualLine2 = dualLines.SecondLine;
+            lastRenderedDualFontSize = dualLyricSize;
+            lastRenderedDualRowGap = dualRowGap;
+            lastRenderedDualStartY = morphedDualY;
+            lastPrimaryMarqueeOffset = 0f;
+
+            var eqReserveDual = state.HasSession ? 24f * scale : 0f;
+            using (PushFont(BodyFont))
+            {
+                DrawMarqueeText(
+                    draw,
+                    secondary,
+                    cardPos + new Vector2(textX, morphedDualSecY),
+                    new Vector2(MathF.Max(10f, laneWidth - eqReserveDual), dualArtistSize + 4f * scale),
+                    dualArtistSize,
+                    ImGui.GetColorU32(MutedColor),
+                    bold: false,
+                    secondaryElapsed,
+                    allowSubpixelY: hoverMorph > 0.004f);
+
+                if (state.HasSession)
+                {
+                    var eqRightOffset = (IsGeminiAnime ? 62f : 30f) * scale;
+                    DrawMiniEqualizer(
+                        draw,
+                        new Vector2(cardPos.X + cardSize.X - eqRightOffset, cardPos.Y + morphedDualSecY + dualArtistSize * 0.78f),
+                        scale,
+                        eqActivityAnim);
+                }
+            }
+
+            DrawIdleProgress(cardPos, cardSize, state, scale, hoverMorph);
+            return;
+        }
+
+        // Keep constant native integer font sizes throughout the exit lift so
+        // VectorTextCache never misses or snaps mid-transition.
+        var morphedPrimaryY = idlePrimaryY + hoverLiftY;
+        var primaryFontSize = idleLayout.FirstSize;
+        var allowScrollingLyric = hasTimedLyric && plugin.Config.LyricMode == OverlayLyricMode.Scrolling;
+        // Instrumental / no-lyric tracks display the song title in the primary slot:
+        // always allow smooth marquee scrolling when a long song title exceeds the lane width,
+        // regardless of whether Scrolling or Dual-Line lyric mode is selected.
+        var allowMarqueeScroll = !hasTimedLyric || allowScrollingLyric;
+
         using (PushFont(PrimaryFont))
         {
             var fontSize = primaryFontSize;
@@ -2008,37 +2167,23 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             if (previousLyricText.Length > 0 && lyricEased < 0.999f)
             {
-                var outOffset = new Vector2(0f, -8f * scale * lyricEased);
-                var outColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, 1f - lyricEased));
-                DrawMarqueeText(
-                    draw,
-                    previousLyricText,
-                    basePos + outOffset,
-                    laneSize,
-                    fontSize,
-                    outColor,
-                    bold: true,
-                    elapsed: 0f,
-                    isTimedLyric: previousLyricWasAdaptive,
-                    fixedOffset: previousLyricScrollOffset,
-                    allowSubpixelY: true);
+                DrawOutgoingLyric(draw, cardPos, textX, laneWidth, morphedPrimaryY, fontSize, scale, lyricEased, ink);
             }
 
             var inPos = basePos + new Vector2(0f, 8f * scale * (1f - lyricEased));
-            if (softenFactor > 0.05f)
-            {
-                var blurShift = 1.6f * scale * softenFactor;
-                var blurColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, 0.22f * softenFactor * lyricEased));
-                DrawMarqueeText(draw, primary, inPos + new Vector2(0f, -blurShift), laneSize, fontSize, blurColor, bold: true, lyricElapsed, isTimedLyric: hasTimedLyric, availableDurationSeconds: activeLyricAvailableSeconds, allowSubpixelY: true);
-                DrawMarqueeText(draw, primary, inPos + new Vector2(0f, blurShift), laneSize, fontSize, blurColor, bold: true, lyricElapsed, isTimedLyric: hasTimedLyric, availableDurationSeconds: activeLyricAvailableSeconds, allowSubpixelY: true);
-            }
-
             var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
-            lastPrimaryMarqueeOffset = DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, lyricElapsed, isTimedLyric: hasTimedLyric, availableDurationSeconds: activeLyricAvailableSeconds, allowSubpixelY: idleMotionY);
+            lastPrimaryMarqueeOffset = DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, lyricElapsed, isTimedLyric: allowScrollingLyric, availableDurationSeconds: activeLyricAvailableSeconds, fixedOffset: allowMarqueeScroll ? null : 0f, allowSubpixelY: idleMotionY);
         }
 
-        var morphedSecondaryY = idleSecondaryY + (targetArtistY - idleSecondaryY) * hoverMorph;
-        var secondaryFontSize = hoverMorph < 0.5f ? idleLayout.SecondSize : targetLayout.SecondSize;
+        lastRenderedWasDual = false;
+        lastRenderedDualLine1 = primary;
+        lastRenderedDualLine2 = string.Empty;
+        lastRenderedDualFontSize = primaryFontSize;
+        lastRenderedDualRowGap = 0f;
+        lastRenderedDualStartY = morphedPrimaryY;
+
+        var morphedSecondaryY = idleSecondaryY + hoverLiftY * 0.78f;
+        var secondaryFontSize = idleLayout.SecondSize;
         var eqReserve = state.HasSession ? 24f * scale : 0f;
 
         using (PushFont(BodyFont))
@@ -2069,6 +2214,180 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         DrawIdleProgress(cardPos, cardSize, state, scale, hoverMorph);
     }
 
+    private void DrawOutgoingLyric(
+        ImDrawListPtr draw,
+        Vector2 cardPos,
+        float textX,
+        float laneWidth,
+        float fallbackY,
+        float fallbackFontSize,
+        float scale,
+        float lyricEased,
+        Vector4 ink)
+    {
+        var outOffsetY = -8f * scale * lyricEased;
+        var outColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, 1f - lyricEased));
+        if (previousLyricWasDual && previousDualLine1.Length > 0 && previousDualFontSize > 1f)
+        {
+            var lineSize = new Vector2(laneWidth, previousDualFontSize + 5f * scale);
+            DrawMarqueeText(draw, previousDualLine1, cardPos + new Vector2(textX, previousDualStartY + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true);
+            if (previousDualLine2.Length > 0)
+            {
+                DrawMarqueeText(draw, previousDualLine2, cardPos + new Vector2(textX, previousDualStartY + previousDualFontSize + previousDualRowGap + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true);
+            }
+
+            return;
+        }
+
+        var singleLane = new Vector2(laneWidth, fallbackFontSize + 6f * scale);
+        DrawMarqueeText(
+            draw,
+            previousLyricText,
+            cardPos + new Vector2(textX, fallbackY + outOffsetY),
+            singleLane,
+            fallbackFontSize,
+            outColor,
+            bold: true,
+            elapsed: 0f,
+            isTimedLyric: previousLyricWasAdaptive,
+            fixedOffset: previousLyricScrollOffset,
+            allowSubpixelY: true);
+    }
+
+    private void EnsureDualWrapCached(
+        string text,
+        float laneWidth,
+        float singlePrimarySize,
+        float singleArtistSize,
+        float idleAvailH,
+        float scale)
+    {
+        var widthBucket = (int)MathF.Floor(laneWidth);
+        var config = plugin.Config;
+        var resolvedFontPath = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis
+            ? plugin.VectorTextCache.ResolveFontPath(config)
+            : string.Empty;
+        var key = $"{text}\u001f{widthBucket}\u001f{(int)MathF.Round(singlePrimarySize)}\u001f{(int)MathF.Round(singleArtistSize)}\u001f{(int)MathF.Round(idleAvailH)}\u001f{(int)config.FontSource}\u001f{resolvedFontPath}\u001f{(config.UseVectorTextRenderer ? 1 : 0)}\u001f{(int)MathF.Round(config.FontWeight * 100f)}\u001f{(int)MathF.Round(config.TextOutlineThickness * 100f)}";
+        if (string.Equals(key, cachedDualWrapKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        cachedDualWrapKey = key;
+
+        // Leave a small 4px safety margin so GDI+ glyph overhang never grazes the right clip edge.
+        var wrapBudget = MathF.Max(24f, laneWidth - 4f * scale);
+
+        // First check if the lyric fits cleanly on 1 line at normal primary size.
+        var fullWidth = MeasureOverlayText(text, singlePrimarySize);
+        if (fullWidth <= wrapBudget)
+        {
+            cachedDualWrapLines = new WrappedLyricLines(text, string.Empty, IsDualLine: false, Truncated: false);
+            cachedDualLyricSize = singlePrimarySize;
+            cachedDualArtistSize = singleArtistSize;
+            cachedDualRowGap = 0f;
+            cachedDualArtistGap = MathF.Max(6f * scale, singleArtistSize * 0.44f);
+            return;
+        }
+
+        // Compute refined dual-row typography: slightly gentler font size + tight coupled gap
+        // between the two lyric lines + clear separation before the artist row so it stays airy and unbloated.
+        var lyricSize = MathF.Max(13f * scale, MathF.Round(singlePrimarySize * 0.84f));
+        var artistSize = MathF.Max(10f * scale, MathF.Round(singleArtistSize * 0.92f));
+        var rowGap = MathF.Max(2f * scale, MathF.Round(lyricSize * 0.16f));
+        var artistGap = MathF.Max(5f * scale, MathF.Round(artistSize * 0.44f));
+
+        var totalH = lyricSize * 2f + rowGap + artistGap + artistSize;
+        if (totalH > idleAvailH)
+        {
+            var fit = Math.Clamp((idleAvailH - rowGap - artistGap) / MathF.Max(1f, lyricSize * 2f + artistSize), 0.72f, 1f);
+            lyricSize = MathF.Max(12f * scale, MathF.Round(lyricSize * fit));
+            artistSize = MathF.Max(10f * scale, MathF.Round(artistSize * fit));
+            rowGap = MathF.Max(2f * scale, MathF.Round(lyricSize * 0.14f));
+            artistGap = MathF.Max(4f * scale, MathF.Round(artistSize * 0.36f));
+        }
+
+        var wrapped = LyricWrapLayout.SplitBalanced(text, wrapBudget, s => MeasureOverlayText(s, lyricSize));
+
+        // If an extra-long lyric would be truncated at 0.84x, try one slightly trimmer step (down to 0.76x, >=12px)
+        // so the full sentence can fit cleanly across two rows without losing ending words.
+        if (wrapped.Truncated)
+        {
+            var altSize = MathF.Max(12f * scale, MathF.Round(singlePrimarySize * 0.76f));
+            if (altSize < lyricSize - 0.5f)
+            {
+                var altWrapped = LyricWrapLayout.SplitBalanced(text, wrapBudget, s => MeasureOverlayText(s, altSize));
+                if (!altWrapped.Truncated || altWrapped.SecondLine.Length > wrapped.SecondLine.Length + 2)
+                {
+                    lyricSize = altSize;
+                    rowGap = MathF.Max(2f * scale, MathF.Round(lyricSize * 0.16f));
+                    wrapped = altWrapped;
+                }
+            }
+        }
+
+        // If the lyric still fit on 1 line at the slightly smaller 0.84x size (e.g., it barely
+        // overflowed singlePrimarySize by a few pixels), split it cleanly into 2 balanced rows
+        // using a balanced midpoint width so the user clearly sees two tidy rows instead of
+        // a shrunk single line.
+        if (!wrapped.IsDualLine)
+        {
+            var balancedCap = MathF.Min(wrapBudget, MeasureOverlayText(text, lyricSize) * 0.62f);
+            var forced = LyricWrapLayout.SplitBalanced(text, MathF.Max(40f, balancedCap), s => MeasureOverlayText(s, lyricSize));
+            if (forced.IsDualLine && !forced.Truncated)
+            {
+                wrapped = forced;
+            }
+        }
+
+        cachedDualWrapLines = wrapped;
+        cachedDualLyricSize = lyricSize;
+        cachedDualArtistSize = artistSize;
+        cachedDualRowGap = rowGap;
+        cachedDualArtistGap = artistGap;
+    }
+
+    private float MeasureOverlayText(string text, float fontSize)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0f;
+        }
+
+        var config = plugin.Config;
+        if (config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis)
+        {
+            var roundedSize = Math.Clamp((int)MathF.Round(fontSize), 8, 96);
+            var tuning = VectorRenderTuning.Resolve(
+                config,
+                IsDark,
+                roundedSize,
+                ImGui.GetMainViewport().Size.Y);
+            var measured = plugin.VectorTextCache.MeasureLineWidthPx(
+                text,
+                config.FontSource,
+                plugin.VectorTextCache.ResolveFontPath(config),
+                roundedSize,
+                bold: true,
+                config.FontWeight,
+                tuning.OutlineThicknessPx);
+            if (measured > 0.5f)
+            {
+                return measured;
+            }
+        }
+
+        var exact = plugin.FontManager.GetCachedFont(fontSize, preferMediumFallback: true);
+        if (exact is { Available: true })
+        {
+            using var scope = PushFont(exact);
+            return ImGui.CalcTextSize(text).X;
+        }
+
+        using var fallback = PushFont(PrimaryFont);
+        var nativeSize = MathF.Max(1f, ImGui.GetFontSize());
+        return ImGui.CalcTextSize(text).X * (fontSize / nativeSize);
+    }
     private void DrawMiniEqualizer(ImDrawListPtr draw, Vector2 basePos, float scale, float activity)
     {
         var accent = AccentColor;
@@ -2312,9 +2631,11 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var headerTopY = 6f * scale + headerShift;
         var headerAvailableH = MathF.Max(22f * scale, controlsTopY - headerTopY);
 
-        var headerRaw = SubProgress(revealProgress, 0.14f, 0.85f);
+        var headerRaw = smoothNoOvershoot
+            ? SubProgress(revealProgress, 0.14f, 0.85f)
+            : SubProgress(revealProgress, 0.34f, 0.94f);
         var headerAlpha = SmoothStep(headerRaw);
-        var headerSlide = (1f - EaseOutQuart(headerRaw)) * 8f * scale;
+        var headerSlide = (1f - EaseOutQuart(headerRaw)) * 6f * scale;
         if (headerAlpha > 0.005f)
         {
             float titleRawH;
@@ -2438,9 +2759,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var nextCenterX = playCenterX + playSize * 0.5f + gap + previousSize * 0.5f;
         var playlistCenterX = nextCenterX + previousSize * 0.5f + modeGap + listSize * 0.5f;
 
-        var playSpring = ComputeStaggerSpring(revealProgress, entering, 0.04f, 0.72f, 15f * scale, 0.78f, 1.40f, smoothNoOvershoot);
-        var innerSpring = ComputeStaggerSpring(revealProgress, entering, 0.12f, 0.82f, 13f * scale, 0.84f, 1.35f, smoothNoOvershoot);
-        var outerSpring = ComputeStaggerSpring(revealProgress, entering, 0.20f, 0.92f, 11f * scale, 0.86f, 1.25f, smoothNoOvershoot);
+        var playSpring = ComputeStaggerSpring(revealProgress, entering, smoothNoOvershoot ? 0.04f : 0.22f, smoothNoOvershoot ? 0.72f : 0.86f, 12f * scale, 0.84f, 1.32f, smoothNoOvershoot);
+        var innerSpring = ComputeStaggerSpring(revealProgress, entering, smoothNoOvershoot ? 0.12f : 0.28f, smoothNoOvershoot ? 0.82f : 0.92f, 10f * scale, 0.88f, 1.25f, smoothNoOvershoot);
+        var outerSpring = ComputeStaggerSpring(revealProgress, entering, smoothNoOvershoot ? 0.20f : 0.34f, smoothNoOvershoot ? 0.92f : 0.98f, 9f * scale, 0.90f, 1.18f, smoothNoOvershoot);
 
         var hasPlaybackMode = !string.IsNullOrEmpty(state.PlaybackMode);
         if (outerSpring.Alpha > 0.005f)
@@ -2535,7 +2856,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             ApplyLayerAlpha(draw, nextVtx, innerSpring.Alpha);
         }
 
-        var hasNetEasePlaylist = Plugin.IsNetEaseSource(state.SourceAppUserModelId);
+        var hasNativePlaylist = Plugin.IsNetEaseSource(state.SourceAppUserModelId)
+            || Plugin.IsQQMusicSource(state.SourceAppUserModelId)
+            || Plugin.IsKugouSource(state.SourceAppUserModelId);
         if (outerSpring.Alpha > 0.005f)
         {
             var listVtx = draw.VtxBuffer.Size;
@@ -2546,7 +2869,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     listSize,
                     scale,
                     state.HasSession,
-                    plugin.PlaylistOpen ? "关闭播放列表" : (hasNetEasePlaylist ? "打开播放列表" : "打开播放记录（当前会话）"),
+                    plugin.PlaylistOpen ? "关闭播放列表" : (hasNativePlaylist ? "打开播放列表" : "打开播放记录（当前会话）"),
                     interactive: interactive,
                     deltaTime: deltaTime,
                     toggled: plugin.PlaylistOpen,
@@ -3196,6 +3519,62 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         draw.AddText(snapped, color, text);
     }
 
+    private VectorTextSpec BuildVectorTextSpec(string text, float fontSize, uint color, bool bold)
+    {
+        // Dear ImGui packs uint color in ABGR order (R in low byte).
+        var r = color & 0xFFu;
+        var g = (color >> 8) & 0xFFu;
+        var b = (color >> 16) & 0xFFu;
+        var fillRgb = (r << 16) | (g << 8) | b;
+
+        var tuning = VectorRenderTuning.Resolve(
+            plugin.Config,
+            IsDark,
+            fontSize,
+            ImGui.GetMainViewport().Size.Y);
+
+        uint outlineRgba;
+        if (tuning.AutoOutlineColor)
+        {
+            var lum = (r * 0.2126f + g * 0.7152f + b * 0.0722f) / 255f;
+            outlineRgba = lum >= 0.48f ? 0xE8080A10u : 0xE0FCFDFDu;
+        }
+        else
+        {
+            var oc = tuning.CustomOutlineColor;
+            var or = (uint)Math.Clamp((int)MathF.Round(oc.X * 255f), 0, 255);
+            var og = (uint)Math.Clamp((int)MathF.Round(oc.Y * 255f), 0, 255);
+            var ob = (uint)Math.Clamp((int)MathF.Round(oc.Z * 255f), 0, 255);
+            var oa = (uint)Math.Clamp((int)MathF.Round(oc.W * 255f), 0, 255);
+            outlineRgba = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+
+        return new VectorTextSpec(
+            text,
+            plugin.Config.FontSource,
+            plugin.VectorTextCache.ResolveFontPath(plugin.Config),
+            (int)MathF.Max(1f, MathF.Round(fontSize)),
+            bold,
+            fillRgb,
+            (int)MathF.Round(tuning.OutlineThicknessPx * 100f),
+            outlineRgba,
+            (int)MathF.Round(tuning.ShadowOpacity * 100f),
+            (int)MathF.Round(tuning.TextSharpness * 100f),
+            (int)MathF.Round(plugin.Config.FontWeight * 100f),
+            tuning.Supersampling);
+    }
+
+    private void PrewarmVectorLine(string text, float fontSize, Vector4 color, bool bold)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        var spec = BuildVectorTextSpec(text, fontSize, ImGui.GetColorU32(color), bold);
+        plugin.VectorTextCache.TryGetOrQueue(spec, out _);
+    }
+
     private float DrawMarqueeText(
         ImDrawListPtr draw,
         string text,
@@ -3225,45 +3604,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 return 0f;
             }
 
-            // Dear ImGui packs uint color in ABGR order (R in low byte).
-            var r = color & 0xFFu;
-            var g = (color >> 8) & 0xFFu;
-            var b = (color >> 16) & 0xFFu;
-            var fillRgb = (r << 16) | (g << 8) | b;
-
-            var tuning = VectorRenderTuning.Resolve(
-                plugin.Config,
-                IsDark,
-                fontSize,
-                ImGui.GetMainViewport().Size.Y);
-
-            uint outlineRgba;
-            if (tuning.AutoOutlineColor)
-            {
-                var lum = (r * 0.2126f + g * 0.7152f + b * 0.0722f) / 255f;
-                outlineRgba = lum >= 0.48f ? 0xE8080A10u : 0xE0FCFDFDu;
-            }
-            else
-            {
-                var oc = tuning.CustomOutlineColor;
-                var or = (uint)Math.Clamp((int)MathF.Round(oc.X * 255f), 0, 255);
-                var og = (uint)Math.Clamp((int)MathF.Round(oc.Y * 255f), 0, 255);
-                var ob = (uint)Math.Clamp((int)MathF.Round(oc.Z * 255f), 0, 255);
-                var oa = (uint)Math.Clamp((int)MathF.Round(oc.W * 255f), 0, 255);
-                outlineRgba = (oa << 24) | (or << 16) | (og << 8) | ob;
-            }
-
-            var spec = new VectorTextSpec(
-                text,
-                plugin.Config.FontSource,
-                plugin.VectorTextCache.ResolveFontPath(plugin.Config),
-                (int)fontSize,
-                bold,
-                fillRgb,
-                (int)MathF.Round(tuning.OutlineThicknessPx * 100f),
-                outlineRgba,
-                (int)MathF.Round(tuning.ShadowOpacity * 100f),
-                (int)MathF.Round(tuning.TextSharpness * 100f));
+            var spec = BuildVectorTextSpec(text, fontSize, color, bold);
 
             if (plugin.VectorTextCache.TryGetOrQueue(spec, out var vecEntry) && vecEntry is not null)
             {
@@ -3339,10 +3680,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var exactReady = exactFont is { Available: true };
         using var cachedFont = PushFont(exactFont);
 
-        // Only apply faux bold offset on GameAxis; modern FreeType fonts (NotoSansCjkMedium etc.)
-        // are already crisp at target weight and double-drawing horizontally makes CJK blurry.
-        var useFauxBold = bold && plugin.Config.FontSource == OverlayFontSource.GameAxis;
-        var boldOffset = useFauxBold ? 1f : 0f;
+        // Apply a small controlled second pass for the native fallback path. Vector text
+        // receives the same weight through VectorTextSpec, so both paths stay visually close.
+        var fontWeight = Math.Clamp(plugin.Config.FontWeight, 0f, 1f);
+        var boldOffset = plugin.Config.FontSource == OverlayFontSource.GameAxis
+            ? (bold ? 1f : 0f)
+            : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);
+        var useFauxBold = boldOffset > 0.01f;
         var font = ImGui.GetFont();
         var textWidth = exactReady
             ? ImGui.CalcTextSize(text).X + boldOffset
@@ -3377,7 +3721,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             DrawNativeText(draw, origin, color, text);
             if (useFauxBold)
             {
-                draw.AddText(new Vector2(MathF.Round(origin.X + boldOffset), MathF.Round(origin.Y)), color, text);
+                draw.AddText(new Vector2(MathF.Round(origin.X) + boldOffset, MathF.Round(origin.Y)), color, text);
             }
 
             if (wrap)
@@ -3386,7 +3730,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 DrawNativeText(draw, wrapped, color, text);
                 if (useFauxBold)
                 {
-                    draw.AddText(new Vector2(MathF.Round(wrapped.X + boldOffset), MathF.Round(wrapped.Y)), color, text);
+                    draw.AddText(new Vector2(MathF.Round(wrapped.X) + boldOffset, MathF.Round(wrapped.Y)), color, text);
                 }
             }
         }
@@ -3395,7 +3739,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             DrawCrispText(draw, font, fontSize, origin, color, text);
             if (useFauxBold)
             {
-                draw.AddText(font, fontSize, new Vector2(MathF.Round(origin.X + boldOffset), MathF.Round(origin.Y)), color, text);
+                draw.AddText(font, fontSize, new Vector2(MathF.Round(origin.X) + boldOffset, MathF.Round(origin.Y)), color, text);
             }
 
             if (wrap)
@@ -3404,13 +3748,24 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 DrawCrispText(draw, font, fontSize, wrapped, color, text);
                 if (useFauxBold)
                 {
-                    draw.AddText(font, fontSize, new Vector2(MathF.Round(wrapped.X + boldOffset), MathF.Round(wrapped.Y)), color, text);
+                    draw.AddText(font, fontSize, new Vector2(MathF.Round(wrapped.X) + boldOffset, MathF.Round(wrapped.Y)), color, text);
                 }
             }
         }
 
         draw.PopClipRect();
         return offset;
+    }
+
+    private float UpdateIdleSecondaryMarquee(string text)
+    {
+        if (!string.Equals(text, lastIdleSecondaryMarquee, StringComparison.Ordinal))
+        {
+            lastIdleSecondaryMarquee = text;
+            idleSecondaryMarqueeStartedAt = (float)ImGui.GetTime();
+        }
+
+        return MathF.Max(0f, (float)ImGui.GetTime() - idleSecondaryMarqueeStartedAt);
     }
 
     private float UpdateMarquee(string primary, string secondary)

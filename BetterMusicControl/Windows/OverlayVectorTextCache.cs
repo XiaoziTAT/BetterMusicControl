@@ -21,7 +21,9 @@ internal readonly record struct VectorTextSpec(
     int OutlinePxHundredths,
     uint OutlineColorRgba,
     int ShadowOpacityHundredths,
-    int SharpnessHundredths);
+    int SharpnessHundredths,
+    int FontWeightHundredths,
+    int Supersampling = 3);
 
 internal sealed class VectorTextEntry
 {
@@ -60,7 +62,14 @@ internal sealed class OverlayVectorTextCache : IDisposable
     private readonly object fontLock = new();
     private readonly Dictionary<string, LoadedFontFamily> loadedFonts = new(StringComparer.OrdinalIgnoreCase);
 
+    private Bitmap? measureBitmap;
+    private Graphics? measureGraphics;
+    private StringFormat? measureFormat;
     private FontFamily? cachedDefaultSystemFamily;
+    private FontFamily? cachedDefaultCjkRegularFamily;
+    private PrivateFontCollection? cachedDefaultCjkRegularCollection;
+    private FontFamily? cachedDefaultCjkMediumFamily;
+    private PrivateFontCollection? cachedDefaultCjkMediumCollection;
     private OverlayFontSource cachedPathSource = (OverlayFontSource)(-1);
     private string cachedPathSystemFile = string.Empty;
     private string cachedPathCustomFile = string.Empty;
@@ -129,6 +138,79 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         return false;
+    }
+
+    public float MeasureLineWidthPx(
+        string text,
+        OverlayFontSource fontSource,
+        string resolvedFontPath,
+        int sizePx,
+        bool bold,
+        float fontWeight,
+        float outlineThicknessPx = 0f)
+    {
+        if (disposed || string.IsNullOrEmpty(text) || fontSource == OverlayFontSource.GameAxis)
+        {
+            return 0f;
+        }
+
+        if (!TryAcquireFontUser())
+        {
+            return 0f;
+        }
+
+        try
+        {
+            var clampedSize = Math.Clamp(sizePx, 8, 96);
+            var clampedWeight = Math.Clamp(fontWeight, 0f, 1f);
+            var clampedOutline = Math.Clamp(outlineThicknessPx, 0f, 3.0f);
+            var fontFamily = GetOrLoadFontFamily(
+                resolvedFontPath,
+                text,
+                fontSource,
+                preferMediumCjk: fontSource == OverlayFontSource.NotoSansCjkMedium || bold || clampedWeight >= 0.62f);
+            var wantsBold = (bold && fontSource != OverlayFontSource.NotoSansCjkMedium)
+                || clampedWeight >= 0.72f;
+            var fontStyle = wantsBold && fontFamily.IsStyleAvailable(FontStyle.Bold)
+                ? FontStyle.Bold
+                : fontFamily.IsStyleAvailable(FontStyle.Regular)
+                    ? FontStyle.Regular
+                    : FontStyle.Bold;
+            var fauxBoldOffsetPx = fontStyle == FontStyle.Bold
+                ? 0f
+                : Math.Clamp((clampedWeight - 0.45f) * 0.70f, 0f, 0.38f);
+
+            const int probeSs = 3;
+            lock (fontLock)
+            {
+                if (disposed)
+                {
+                    return 0f;
+                }
+
+                measureBitmap ??= new Bitmap(1, 1, PixelFormat.Format32bppArgb);
+                measureGraphics ??= Graphics.FromImage(measureBitmap);
+                measureGraphics.TextRenderingHint = TextRenderingHint.AntiAlias;
+                measureFormat ??= new StringFormat(StringFormat.GenericTypographic)
+                {
+                    FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoClip,
+                    Trimming = StringTrimming.None,
+                };
+
+                using var probeFont = new Font(fontFamily, clampedSize * probeSs, fontStyle, GraphicsUnit.Pixel);
+                var sz = measureGraphics.MeasureString(text, probeFont, int.MaxValue, measureFormat);
+                var measuredW1x = MathF.Ceiling(sz.Width / probeSs);
+                return measuredW1x + fauxBoldOffsetPx + clampedOutline * 2f;
+            }
+        }
+        catch
+        {
+            return 0f;
+        }
+        finally
+        {
+            ReleaseFontUser();
+        }
     }
 
     public void InvalidateFontPath() => hasCachedResolvedPath = false;
@@ -226,6 +308,20 @@ internal sealed class OverlayVectorTextCache : IDisposable
         loadedFonts.Clear();
         DisposeFontFamilySafe(cachedDefaultSystemFamily);
         cachedDefaultSystemFamily = null;
+        DisposeFontFamilySafe(cachedDefaultCjkRegularFamily);
+        cachedDefaultCjkRegularFamily = null;
+        cachedDefaultCjkRegularCollection?.Dispose();
+        cachedDefaultCjkRegularCollection = null;
+        DisposeFontFamilySafe(cachedDefaultCjkMediumFamily);
+        cachedDefaultCjkMediumFamily = null;
+        cachedDefaultCjkMediumCollection?.Dispose();
+        cachedDefaultCjkMediumCollection = null;
+        measureFormat?.Dispose();
+        measureFormat = null;
+        measureGraphics?.Dispose();
+        measureGraphics = null;
+        measureBitmap?.Dispose();
+        measureBitmap = null;
     }
 
     private static void DisposeFontFamilySafe(FontFamily? family)
@@ -430,20 +526,34 @@ internal sealed class OverlayVectorTextCache : IDisposable
         var outlinePx = Math.Clamp(spec.OutlinePxHundredths / 100f, 0f, 3.0f);
         var shadowOpacity = Math.Clamp(spec.ShadowOpacityHundredths / 100f, 0f, 1f);
         var sharpness = Math.Clamp(spec.SharpnessHundredths / 100f, 0.80f, 1.60f);
+        var fontWeight = Math.Clamp(spec.FontWeightHundredths / 100f, 0f, 1f);
 
         var shadowRadius = shadowOpacity > 0.01f ? outlinePx + 2.4f : 0f;
         var shadowOffX = shadowOpacity > 0.01f ? 0.8f : 0f;
         var shadowOffY = shadowOpacity > 0.01f ? 1.4f : 0f;
         var padPx = Math.Max(3, (int)MathF.Ceiling(MathF.Max(outlinePx, shadowRadius + shadowOffY) + 2f));
 
-        var ss = 3;
-        var fontFamily = GetOrLoadFontFamily(spec.ResolvedFontPath);
-        var wantsBold = spec.Bold && spec.FontSource != OverlayFontSource.NotoSansCjkMedium;
+        var ss = Math.Clamp(spec.Supersampling, 1, 4);
+        // GDI+ does not merge the ImGui font fallback chain. A selected system
+        // font can therefore render some CJK lyrics as tofu even though the
+        // regular ImGui path has Noto Sans CJK available. Use the same CJK
+        // fallback for CJK-containing lines when the selected family is not a
+        // CJK-capable face.
+        var fontFamily = GetOrLoadFontFamily(
+            spec.ResolvedFontPath,
+            spec.Text,
+            spec.FontSource,
+            preferMediumCjk: spec.FontSource == OverlayFontSource.NotoSansCjkMedium || spec.Bold || fontWeight >= 0.62f);
+        var wantsBold = (spec.Bold && spec.FontSource != OverlayFontSource.NotoSansCjkMedium)
+            || fontWeight >= 0.72f;
         var fontStyle = wantsBold && fontFamily.IsStyleAvailable(FontStyle.Bold)
             ? FontStyle.Bold
             : fontFamily.IsStyleAvailable(FontStyle.Regular)
                 ? FontStyle.Regular
                 : FontStyle.Bold;
+        var fauxBoldOffsetPx = fontStyle == FontStyle.Bold
+            ? 0f
+            : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);
 
         using var format = new StringFormat(StringFormat.GenericTypographic)
         {
@@ -466,7 +576,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         // Step down supersampling for long marquee lines so working buffers stay compact,
         // and decline ultra-wide strings (>4096px) so they fall back cleanly to ImGui glyph
         // marquee rendering instead of being truncated mid-sentence.
-        var requiredOutW = (int)MathF.Ceiling(measuredW1x) + padPx * 2 + 2;
+        var requiredOutW = (int)MathF.Ceiling(measuredW1x + fauxBoldOffsetPx) + padPx * 2 + 2;
         if (requiredOutW > MaxOutputWidth)
         {
             return new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f, Oversized: true);
@@ -510,6 +620,15 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 g.CompositingQuality = CompositingQuality.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAlias;
                 g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
+                if (fauxBoldOffsetPx > 0.01f)
+                {
+                    g.DrawString(
+                        spec.Text,
+                        font,
+                        Brushes.White,
+                        new PointF(padSS + fauxBoldOffsetPx * ss, padSS),
+                        format);
+                }
             }
 
             ExtractAlphaChannel(bmp, alphaSS);
@@ -626,7 +745,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
             }
         }
 
-        var advanceWidth = MathF.Min(measuredW1x, MaxOutputWidth - padPx * 2);
+        var advanceWidth = MathF.Min(measuredW1x + fauxBoldOffsetPx, MaxOutputWidth - padPx * 2);
         return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx);
     }
 
@@ -760,18 +879,30 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
     }
 
-    private FontFamily GetOrLoadFontFamily(string fontPath)
+    private FontFamily GetOrLoadFontFamily(
+        string fontPath,
+        string text,
+        OverlayFontSource fontSource,
+        bool preferMediumCjk)
     {
         lock (fontLock)
         {
+            var isBundledCjk = fontSource is OverlayFontSource.NotoSansCjkMedium or OverlayFontSource.NotoSansCjkRegular;
+            FontFamily family;
             if (string.IsNullOrWhiteSpace(fontPath) || !File.Exists(fontPath))
             {
-                return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+                family = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+                return ContainsCjk(text) && !LooksCjkCapable(family)
+                    ? GetDefaultCjkFamily(preferMediumCjk)
+                    : family;
             }
 
             if (loadedFonts.TryGetValue(fontPath, out var existing))
             {
-                return existing.Family;
+                family = existing.Family;
+                return !isBundledCjk && ContainsCjk(text) && !LooksCjkCapable(family)
+                    ? GetDefaultCjkFamily(preferMediumCjk)
+                    : family;
             }
 
             try
@@ -781,13 +912,11 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 var families = pfc.Families;
                 if (families.Length > 0)
                 {
-                    // Prefer Simplified Chinese face inside TTC collections (e.g. "Source Han Sans SC").
-                    var picked = families.FirstOrDefault(f =>
-                            f.Name.EndsWith(" SC", StringComparison.OrdinalIgnoreCase)
-                            && !f.Name.Contains("HW", StringComparison.OrdinalIgnoreCase))
-                        ?? families.FirstOrDefault(f =>
-                            f.Name.Contains("SC", StringComparison.OrdinalIgnoreCase)
-                            && !f.Name.Contains("HW", StringComparison.OrdinalIgnoreCase))
+                    // Prefer the same Simplified Chinese face used by Dalamud's FontNo = 2.
+                    // PrivateFontCollection.Name may be a localized name, so checking only
+                    // f.Name misses "Source Han Sans SC" on Chinese Windows and selects the
+                    // first Japanese face in the TTC instead.
+                    var picked = families.FirstOrDefault(IsSimplifiedChineseFace)
                         ?? families.FirstOrDefault(f => !f.Name.StartsWith("@", StringComparison.Ordinal))
                         ?? families[0];
 
@@ -800,7 +929,9 @@ internal sealed class OverlayVectorTextCache : IDisposable
                     }
 
                     loadedFonts[fontPath] = new LoadedFontFamily(pfc, picked);
-                    return picked;
+                    return !isBundledCjk && ContainsCjk(text) && !LooksCjkCapable(picked)
+                        ? GetDefaultCjkFamily(preferMediumCjk)
+                        : picked;
                 }
 
                 pfc.Dispose();
@@ -809,9 +940,189 @@ internal sealed class OverlayVectorTextCache : IDisposable
             {
             }
 
-            var fallback = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
-            return fallback;
+            family = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+            return ContainsCjk(text) && !LooksCjkCapable(family)
+                ? GetDefaultCjkFamily(preferMediumCjk)
+                : family;
         }
+    }
+
+    private FontFamily GetDefaultCjkFamily(bool preferMedium)
+    {
+        if (preferMedium && cachedDefaultCjkMediumFamily is not null)
+        {
+            return cachedDefaultCjkMediumFamily;
+        }
+
+        if (!preferMedium && cachedDefaultCjkRegularFamily is not null)
+        {
+            return cachedDefaultCjkRegularFamily;
+        }
+
+        var fileName = preferMedium ? "NotoSansCJK-Medium.ttc" : "NotoSansCJK-Regular.ttc";
+        var path = string.IsNullOrWhiteSpace(dalamudAssetDirectory)
+            ? string.Empty
+            : Path.Combine(dalamudAssetDirectory, "UIRes", fileName);
+        if (!File.Exists(path) && preferMedium)
+        {
+            path = string.IsNullOrWhiteSpace(dalamudAssetDirectory)
+                ? string.Empty
+                : Path.Combine(dalamudAssetDirectory, "UIRes", "NotoSansCJK-Regular.ttc");
+        }
+
+        if (!File.Exists(path))
+        {
+            return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+        }
+
+        try
+        {
+            var collection = new PrivateFontCollection();
+            collection.AddFontFile(path);
+            var families = collection.Families;
+            if (families.Length > 0)
+            {
+                var picked = families.FirstOrDefault(IsSimplifiedChineseFace)
+                    ?? families.FirstOrDefault(f => !f.Name.StartsWith("@", StringComparison.Ordinal))
+                    ?? families[0];
+                foreach (var family in families)
+                {
+                    if (!ReferenceEquals(family, picked))
+                    {
+                        DisposeFontFamilySafe(family);
+                    }
+                }
+
+                if (preferMedium)
+                {
+                    cachedDefaultCjkMediumCollection = collection;
+                    cachedDefaultCjkMediumFamily = picked;
+                }
+                else
+                {
+                    cachedDefaultCjkRegularCollection = collection;
+                    cachedDefaultCjkRegularFamily = picked;
+                }
+
+                return picked;
+            }
+
+            collection.Dispose();
+        }
+        catch
+        {
+        }
+
+        return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+    }
+
+    private static bool ContainsCjk(string text)
+    {
+        foreach (var character in text)
+        {
+            if (character is >= '\u3400' and <= '\u9FFF'
+                or >= '\uF900' and <= '\uFAFF'
+                or >= '\u3000' and <= '\u30FF')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSimplifiedChineseFace(FontFamily family)
+    {
+        // 0x409 is en-US and exposes the stable Source Han Sans SC family name even
+        // when FontFamily.Name returns the current Windows UI-language name. The
+        // additional LCIDs cover systems whose font name table is localized.
+        foreach (var languageId in new[] { 0x409, 0x804, 0x4, 0 })
+        {
+            string name;
+            try
+            {
+                name = family.GetName(languageId);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (name.Contains(" SC", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Simplified", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Hans", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("简", StringComparison.Ordinal)
+                || name.Contains("简体", StringComparison.Ordinal))
+            {
+                return !name.Contains("HW", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool LooksCjkCapable(FontFamily family)
+    {
+        // On Chinese/Japanese/Korean Windows, FontFamily.Name returns the
+        // localized name (e.g. "思源黑体" or "微软雅黑") rather than the
+        // English name ("Source Han Sans SC" / "Microsoft YaHei"). Check both
+        // en-US (0x409) and localized names so CJK-capable fonts are never
+        // erroneously downgraded to the Regular CJK fallback.
+        foreach (var languageId in new[] { 0x409, 0x804, 0x404, 0x411, 0 })
+        {
+            string name;
+            try
+            {
+                name = languageId == 0 ? family.Name : family.GetName(languageId);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            if (name.Contains("CJK", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Noto", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Han", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("YaHei", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Sim", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Song", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Ming", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Jheng", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("PingFang", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Meiryo", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Gothic", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Unicode", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("WenQuanYi", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("DengXian", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("HarmonyOS", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("MiSans", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Sarasa", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("思源", StringComparison.Ordinal)
+                || name.Contains("微软雅黑", StringComparison.Ordinal)
+                || name.Contains("微軟正黑", StringComparison.Ordinal)
+                || name.Contains("黑体", StringComparison.Ordinal)
+                || name.Contains("黑體", StringComparison.Ordinal)
+                || name.Contains("宋体", StringComparison.Ordinal)
+                || name.Contains("宋體", StringComparison.Ordinal)
+                || name.Contains("楷体", StringComparison.Ordinal)
+                || name.Contains("仿宋", StringComparison.Ordinal)
+                || name.Contains("等线", StringComparison.Ordinal)
+                || name.Contains("苹方", StringComparison.Ordinal)
+                || name.Contains("蘋方", StringComparison.Ordinal)
+                || name.Contains("华文", StringComparison.Ordinal)
+                || name.Contains("方正", StringComparison.Ordinal)
+                || name.Contains("冬青", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static FontFamily GetDefaultSystemFamily()
