@@ -24,6 +24,7 @@
 - 内置 8 套个性皮肤（浅色磨砂、暗夜黑胶、极简透明歌词、网易云红黑、「星梦哈基米」「深海鲸语」「小克小克」二次元主题及自定义配色）
 - 高精度 3× 超采样矢量文字渲染（支持圆润描边）与 1:1 高清矢量图标，适配 1080p / 2K / 4K 与高全局字体缩放
 - 支持过场动画、GPose、隐藏界面（ScrollLock）及战斗中自动隐藏
+- **待机黑胶一键后台启动与 8 套皮肤连接觉醒动效**：未检测到媒体会话时保持纯净待机界面（悬停不展开空控制栏），左侧黑胶唱片化身一键启动按钮，自动探测本机网易云、QQ 音乐、酷狗、Spotify、Apple Music 或自定义 `.exe` 路径并在后台静默拉起（不抢占游戏焦点）；连上播放器瞬间播放各皮肤专属觉醒转场动画，可在设置中勾选「启动时自动后台拉起」或彻底关闭
 - **QQ 音乐 / 酷狗音乐原生适配**：内存读取曲目信息、原生进度跳转、播放模式切换、真实播放队列读取（详见下文）
 
 ## 安装
@@ -36,6 +37,10 @@ https://raw.githubusercontent.com/XiaoziTAT/BetterMusicControl/main/pluginmaster
 ```
 
 3. 打开 `/xlplugins`，搜索 **BetterMusicControl** 安装并启用。
+
+> [!TIP]
+> 自 **v1.4.0.0** 起，插件安装包瘦身至约 **1.5 MB**，并采用全异步加载消除启动卡顿。首次启动时，插件会在游戏主线程之外自动下载 `WinRT.Runtime.dll` 与 `Microsoft.Windows.SDK.NET.dll` 到配置目录 `pluginConfigs\BetterMusicControl\dependencies\`（仅需一次，后续版本更新直接复用）。
+> 下载过程内置 **SHA-256 指纹预校验与多源容灾**（主下载源 → 国内 GitHub 加速镜像 → GitHub 官方备用包 `deps-winrt`）；在游戏内「设置 → 播放器与状态」可随时查看两个运行库的加载/校验状态、一键检测各下载源连通性或打开缓存目录（完全离线环境可从 [deps-winrt Release](https://github.com/XiaoziTAT/BetterMusicControl/releases/tag/deps-winrt) 手动下载 `winrt-deps.zip` 解压至上述目录）。
 
 > [!NOTE]
 > 若提示未检测到媒体会话，请在播放器设置中开启 **SMTC（系统媒体传输控件）**（网易云音乐：`设置 → 常规 → 系统`；QQ 音乐：`设置 → 常规设置 → 通知`），切歌一次即可连接。QQ 音乐和酷狗音乐的封面、歌词及基础曲目元数据仍来自 Windows 媒体会话。
@@ -118,7 +123,7 @@ https://raw.githubusercontent.com/XiaoziTAT/BetterMusicControl/main/pluginmaster
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-plugin.ps1
 ```
 
-打包输出位于 `dist/latest.zip`。
+打包输出位于 `dist/latest.zip`（瘦身插件包）与 `dist/winrt-deps.zip`（WinRT 运行库备用压缩包），脚本会在打包时自动校验运行库 SHA-256 与源码内置指纹一致。
 
 ## 本地实测（2026-12-25）
 
