@@ -20,10 +20,16 @@ internal sealed class MediaSessionController : IDisposable
     private readonly NetEasePlaybackLogReader playbackLog = new();
     private readonly NetEaseQueueReader queueReader = new();
     private readonly NetEaseUserPlaylistsReader userPlaylistsReader;
+    private readonly QqMusicNativeAdapter qqMusicNative = new();
+    private readonly KugouMusicNativeAdapter kugouNative = new();
+    private readonly QqMusicQueueReader qqQueueReader;
+    private readonly KugouQueueReader kugouQueueReader;
     private readonly WinRtDispatcher dispatcher = new();
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly SemaphoreSlim nativeStepGate = new(1, 1);
     private readonly CancellationTokenSource disposeCts = new();
     private readonly object historyGate = new();
+    private readonly object netEaseQueueCacheGate = new();
     private readonly List<PlaylistItem> sessionHistory = [];
     private readonly string historyFilePath;
     private string sessionHistorySource = string.Empty;
@@ -34,6 +40,10 @@ internal sealed class MediaSessionController : IDisposable
     private MediaRefreshOptions? lastRefreshOptions;
     private int eventRefreshPending;
     private CancellationTokenSource? playlistRebuildCts;
+    private CancellationTokenSource? nativeStepCts;
+    private string lastActionError = string.Empty;
+
+    public string LastActionError => Volatile.Read(ref lastActionError);
     private MediaSnapshot current = MediaSnapshot.Initial;
     private long timelineStartTicks;
     private long timelineEndTicks;
@@ -45,6 +55,7 @@ internal sealed class MediaSessionController : IDisposable
     private DateTime localLastUtc;
     private bool localWasPlaying;
     private long seekHoldUntilTicks;
+    private long lastOverlaySeekUptimeMs;
     private string lyricTrackKey = string.Empty;
     private string lyricSongId = string.Empty;
     private long lyricIdRetryAfterTicks;
@@ -56,11 +67,15 @@ internal sealed class MediaSessionController : IDisposable
     private string cachedBlurredPath = string.Empty;
     private System.Numerics.Vector4 cachedCoverAccent;
     private long coverTrackSettleUntilTicks;
+    private PlaylistSnapshot? cachedNetEaseQueue;
+    private long cachedNetEaseQueueAtTicks;
 
     public MediaSessionController(ArtworkCache artwork)
     {
         this.artwork = artwork;
         userPlaylistsReader = new NetEaseUserPlaylistsReader(artwork.CacheDirectory);
+        qqQueueReader = new QqMusicQueueReader(artwork.CacheDirectory);
+        kugouQueueReader = new KugouQueueReader(artwork.CacheDirectory);
         historyFilePath = Path.Combine(artwork.CacheDirectory, "session-history.json");
         LoadSessionHistory();
         playbackLog.Initialize();
@@ -86,18 +101,44 @@ internal sealed class MediaSessionController : IDisposable
     public Task<bool> SetMutedAsync(bool muted) =>
         dispatcher.InvokeAsync(() => SetMutedOnWinRtThreadAsync(muted));
 
-    public Task<bool> PlayPlaylistItemAsync(string songId) =>
-        dispatcher.InvokeAsync(() => PlayPlaylistItemOnWinRtThreadAsync(songId));
+    public Task<bool> PlayPlaylistItemAsync(string songId)
+    {
+        var observed = Volatile.Read(ref current);
+        if (!songId.StartsWith("hist:", StringComparison.Ordinal))
+        {
+            if (IsQqMusicSource(observed.SourceAppUserModelId))
+            {
+                return PlayQqQueueItemOffGateAsync(songId);
+            }
+
+            if (IsKugouSource(observed.SourceAppUserModelId))
+            {
+                return PlayKugouQueueItemOffGateAsync(songId);
+            }
+        }
+
+        return dispatcher.InvokeAsync(() => PlayPlaylistItemOnWinRtThreadAsync(songId));
+    }
 
     public UserPlaylistsSnapshot? GetUserPlaylists()
     {
         var snap = Current;
-        if (!IsNetEaseSource(snap.SourceAppUserModelId))
+        if (IsNetEaseSource(snap.SourceAppUserModelId))
         {
-            return null;
+            return userPlaylistsReader.TryRead();
         }
 
-        return userPlaylistsReader.TryRead();
+        if (IsQqMusicSource(snap.SourceAppUserModelId))
+        {
+            return qqQueueReader.TryReadUserPlaylists();
+        }
+
+        if (IsKugouSource(snap.SourceAppUserModelId))
+        {
+            return kugouQueueReader.TryReadUserPlaylists();
+        }
+
+        return null;
     }
 
     public Task<PlaylistSnapshot?> GetUserPlaylistTracksAsync(
@@ -107,23 +148,179 @@ internal sealed class MediaSessionController : IDisposable
         string currentArtist)
     {
         var snap = Current;
-        if (!IsNetEaseSource(snap.SourceAppUserModelId))
+        if (IsNetEaseSource(snap.SourceAppUserModelId))
         {
-            return Task.FromResult<PlaylistSnapshot?>(null);
+            return userPlaylistsReader.GetPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist);
         }
 
-        return userPlaylistsReader.GetPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist);
+        if (IsQqMusicSource(snap.SourceAppUserModelId))
+        {
+            return Task.Run(() =>
+            {
+                long? songId = qqMusicNative.TryRead(out var read) ? read.SongId : null;
+                return qqQueueReader.TryReadUserPlaylistTracks(
+                    playlistId, fallbackName, songId, currentTitle, currentArtist);
+            });
+        }
+
+        if (IsKugouSource(snap.SourceAppUserModelId))
+        {
+            return Task.Run(() =>
+            {
+                uint? mixSongId = kugouNative.TryRead(out var read) ? read.MixSongId : null;
+                return kugouQueueReader.TryReadUserPlaylistTracks(
+                    playlistId, fallbackName, mixSongId, currentTitle, currentArtist);
+            });
+        }
+
+        return Task.FromResult<PlaylistSnapshot?>(null);
     }
 
-    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds) =>
-        dispatcher.InvokeAsync(() => PlaySongWithQueueOnWinRtThreadAsync(songId, orderedSongIds));
+    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds, string playlistId = "")
+    {
+        var observed = Volatile.Read(ref current);
+        if (observed.HasSession && IsQqMusicSource(observed.SourceAppUserModelId))
+        {
+            return PlayQqUserPlaylistSongAsync(songId, orderedSongIds, playlistId);
+        }
+
+        if (observed.HasSession && IsKugouSource(observed.SourceAppUserModelId))
+        {
+            return PlayKugouUserPlaylistTrackAsync(songId);
+        }
+
+        return dispatcher.InvokeAsync(() => PlaySongWithQueueOnWinRtThreadAsync(songId, orderedSongIds));
+    }
+
+    private async Task<bool> PlayQqUserPlaylistSongAsync(string songId, string[] orderedSongIds, string playlistId)
+    {
+        Volatile.Write(ref lastActionError, string.Empty);
+        if (string.IsNullOrWhiteSpace(songId)
+            || songId.Length > 19
+            || !songId.All(char.IsAsciiDigit))
+        {
+            return false;
+        }
+
+        var stepCts = BeginNativeStep();
+        await nativeStepGate.WaitAsync(disposeCts.Token).ConfigureAwait(false);
+        try
+        {
+            var token = stepCts.Token;
+            token.ThrowIfCancellationRequested();
+
+            if (long.TryParse(songId, out var requestedSongId)
+                && requestedSongId > 0
+                && qqMusicNative.TryRead(out var liveSample)
+                && liveSample.SongId == requestedSongId)
+            {
+                return RestartCurrentQqTrack();
+            }
+
+            // Use QQ Music's multi-song /playbysongid (AddPlaySongsQueue) to
+            // switch immediately to the clicked song in a single IPC call while
+            // loading the rest of the playlist behind it — zero Next/Prev stepping.
+            var rotated = BuildRotatedQqSongIds(songId, orderedSongIds);
+            return await Task.Run(() => qqMusicNative.TryPlaySongsQueue(rotated), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            nativeStepGate.Release();
+        }
+    }
+
+    private static List<string> BuildRotatedQqSongIds(string targetSongId, IReadOnlyList<string>? sourceIds)
+    {
+        const int maxCount = 120;
+        var result = new List<string>(maxCount) { targetSongId };
+        if (sourceIds is null || sourceIds.Count <= 1)
+        {
+            return result;
+        }
+
+        var startIdx = -1;
+        for (var i = 0; i < sourceIds.Count; i++)
+        {
+            if (string.Equals(sourceIds[i], targetSongId, StringComparison.Ordinal))
+            {
+                startIdx = i;
+                break;
+            }
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal) { targetSongId };
+        if (startIdx >= 0)
+        {
+            for (var offset = 1; offset < sourceIds.Count && result.Count < maxCount; offset++)
+            {
+                var candidate = sourceIds[(startIdx + offset) % sourceIds.Count];
+                if (!string.IsNullOrWhiteSpace(candidate) && seen.Add(candidate))
+                {
+                    result.Add(candidate);
+                }
+            }
+        }
+        else
+        {
+            foreach (var candidate in sourceIds)
+            {
+                if (result.Count >= maxCount)
+                {
+                    break;
+                }
+
+                if (!string.IsNullOrWhiteSpace(candidate) && seen.Add(candidate))
+                {
+                    result.Add(candidate);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private bool RestartCurrentQqTrack()
+    {
+        var snapshotNow = Current;
+        if (!qqMusicNative.TrySeek(TimeSpan.Zero, snapshotNow.Duration))
+        {
+            return false;
+        }
+
+        if (!snapshotNow.IsPlaying && qqMusicNative.TryGetValidatedProcessId(out var playPid))
+        {
+            QqMusicWindow.TryControl(playPid, MediaControlKind.Play);
+        }
+
+        var nowTicks = Environment.TickCount64;
+        localPosition = TimeSpan.Zero;
+        localLastUtc = DateTime.UtcNow;
+        localWasPlaying = true;
+        seekHoldUntilTicks = nowTicks + 1500;
+        Volatile.Write(ref current, Volatile.Read(ref current) with
+        {
+            Position = TimeSpan.Zero,
+            IsPlaying = true,
+            PositionSampledAtTick = nowTicks,
+            Error = string.Empty,
+        });
+        return true;
+    }
 
     private async Task<bool> PlaySongWithQueueOnWinRtThreadAsync(string songId, string[] orderedSongIds)
     {
-        await gate.WaitAsync();
+        // This command only talks to NetEase through its protocol bridge. Do a
+        // non-blocking gate acquisition so a metadata refresh cannot delay a
+        // click while it is waiting on a WinRT call.
+        var gateTaken = await gate.WaitAsync(0).ConfigureAwait(true);
         try
         {
-            if (session is null || !IsNetEaseSource(session.SourceAppUserModelId))
+            var observed = Volatile.Read(ref current);
+            if (!observed.HasSession || !IsNetEaseSource(observed.SourceAppUserModelId))
             {
                 return false;
             }
@@ -194,7 +391,10 @@ internal sealed class MediaSessionController : IDisposable
         }
         finally
         {
-            gate.Release();
+            if (gateTaken)
+            {
+                gate.Release();
+            }
         }
     }
 
@@ -206,7 +406,40 @@ internal sealed class MediaSessionController : IDisposable
         await gate.WaitAsync();
         try
         {
-            if (session is null || !IsNetEaseSource(session.SourceAppUserModelId))
+            if (session is null)
+            {
+                return false;
+            }
+
+            if (IsQqMusicSource(session.SourceAppUserModelId))
+            {
+                if (!playlistId.StartsWith("qqpl:", StringComparison.Ordinal)
+                    || !long.TryParse(
+                        playlistId.AsSpan(5),
+                        System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var categoryId)
+                    || categoryId <= 0)
+                {
+                    return false;
+                }
+
+                var ok = await Task.Run(() => qqMusicNative.TryCatPlay(categoryId)).ConfigureAwait(true);
+                if (!ok)
+                {
+                    return false;
+                }
+
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    IsPlaying = true,
+                    Position = TimeSpan.Zero,
+                    PositionSampledAtTick = Environment.TickCount64,
+                });
+                return true;
+            }
+
+            if (!IsNetEaseSource(session.SourceAppUserModelId))
             {
                 return false;
             }
@@ -272,7 +505,39 @@ internal sealed class MediaSessionController : IDisposable
         var snap = Current;
         if (IsNetEaseSource(snap.SourceAppUserModelId))
         {
-            return queueReader.TryRead(currentTitle, currentArtist);
+            var playlist = queueReader.TryRead(currentTitle, currentArtist);
+            if (playlist is not null)
+            {
+                lock (netEaseQueueCacheGate)
+                {
+                    cachedNetEaseQueue = playlist;
+                    cachedNetEaseQueueAtTicks = Environment.TickCount64;
+                }
+            }
+
+            return playlist;
+        }
+
+        if (IsQqMusicSource(snap.SourceAppUserModelId))
+        {
+            long? songId = qqMusicNative.TryRead(out var qqSample) ? qqSample.SongId : null;
+            var playlist = qqQueueReader.TryRead(songId, currentTitle, currentArtist);
+            if (playlist is not null)
+            {
+                return playlist;
+            }
+        }
+
+        if (IsKugouSource(snap.SourceAppUserModelId))
+        {
+            uint? mixSongId = kugouNative.TryRead(out var kugouSample)
+                ? kugouSample.MixSongId
+                : null;
+            var playlist = kugouQueueReader.TryRead(mixSongId, currentTitle, currentArtist);
+            if (playlist is not null)
+            {
+                return playlist;
+            }
         }
 
         lock (historyGate)
@@ -310,7 +575,10 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         CancelPlaylistRebuild();
+        CancelNativeStep();
         userPlaylistsReader.Dispose();
+        qqMusicNative.Dispose();
+        kugouNative.Dispose();
         lyrics.Dispose();
         try
         {
@@ -342,6 +610,77 @@ internal sealed class MediaSessionController : IDisposable
             {
             }
         }
+    }
+
+    private void CancelNativeStep()
+    {
+        var previous = Interlocked.Exchange(ref nativeStepCts, null);
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private CancellationTokenSource BeginNativeStep()
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+        var previous = Interlocked.Exchange(ref nativeStepCts, cts);
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        return cts;
+    }
+
+    private void SetNativePlaylistError(string message)
+    {
+        Volatile.Write(ref lastActionError, message ?? string.Empty);
+    }
+
+    private static bool QueueIdsMatch(IReadOnlyList<PlaylistItem> items, string[] expectedIds)
+    {
+        if (items.Count != expectedIds.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < expectedIds.Length; i++)
+        {
+            if (!string.Equals(items[i].Id, expectedIds[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int ComputeShortestStepDelta(int currentIndex, int targetIndex, int count, bool allowWrap)
+    {
+        var direct = targetIndex - currentIndex;
+        if (!allowWrap || count <= 1)
+        {
+            return direct;
+        }
+
+        var wrapForward = (targetIndex - currentIndex + count) % count;
+        var wrapBackward = -((currentIndex - targetIndex + count) % count);
+        return Math.Abs(wrapForward) <= Math.Abs(wrapBackward) ? wrapForward : wrapBackward;
     }
 
     private void AttachSessionEvents(GlobalSystemMediaTransportControlsSession? target)
@@ -450,6 +789,40 @@ internal sealed class MediaSessionController : IDisposable
             if (IsNetEaseSource(selected.SourceAppUserModelId))
             {
                 if (!NetEaseSeekBridge.TrySetPlaybackMode(normalized))
+                {
+                    return false;
+                }
+
+                pendingPlaybackMode = normalized;
+                pendingPlaybackModeUntilTicks = Environment.TickCount64 + 1800;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    PlaybackMode = normalized,
+                });
+                return true;
+            }
+
+            if (IsQqMusicSource(selected.SourceAppUserModelId))
+            {
+                var ok = await Task.Run(() => qqMusicNative.TrySetPlaybackMode(normalized)).ConfigureAwait(true);
+                if (!ok)
+                {
+                    return false;
+                }
+
+                pendingPlaybackMode = normalized;
+                pendingPlaybackModeUntilTicks = Environment.TickCount64 + 1800;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    PlaybackMode = normalized,
+                });
+                return true;
+            }
+
+            if (IsKugouSource(selected.SourceAppUserModelId))
+            {
+                var ok = await Task.Run(() => kugouNative.TrySetPlaybackMode(normalized)).ConfigureAwait(true);
+                if (!ok)
                 {
                     return false;
                 }
@@ -616,8 +989,61 @@ internal sealed class MediaSessionController : IDisposable
                 return false;
             }
 
-            var targetTicks = Math.Clamp(relativePosition.Ticks, 0, timelineEndTicks - timelineStartTicks);
+            if (!TryGetTimelineDurationTicks(out var durationTicks))
+            {
+                return false;
+            }
+
+            var targetTicks = Math.Clamp(relativePosition.Ticks, 0, durationTicks);
             var target = TimeSpan.FromTicks(targetTicks);
+
+            if (IsQqMusicSource(session.SourceAppUserModelId))
+            {
+                var durationSpan = TimeSpan.FromTicks(durationTicks);
+                var ok = await Task.Run(() => qqMusicNative.TrySeek(target, durationSpan)).ConfigureAwait(true);
+                if (!ok)
+                {
+                    return false;
+                }
+
+                var nowTicks = Environment.TickCount64;
+                localPosition = target;
+                localLastUtc = DateTime.UtcNow;
+                localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
+                    == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                seekHoldUntilTicks = nowTicks + 1500;
+                lastOverlaySeekUptimeMs = nowTicks;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    Position = target,
+                    PositionSampledAtTick = nowTicks,
+                });
+                return true;
+            }
+
+            if (IsKugouSource(session.SourceAppUserModelId))
+            {
+                var durationSpan = TimeSpan.FromTicks(durationTicks);
+                var ok = await Task.Run(() => kugouNative.TrySeek(target, durationSpan)).ConfigureAwait(true);
+                if (!ok)
+                {
+                    return false;
+                }
+
+                var nowTicks = Environment.TickCount64;
+                localPosition = target;
+                localLastUtc = DateTime.UtcNow;
+                localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
+                    == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                seekHoldUntilTicks = nowTicks + 1500;
+                lastOverlaySeekUptimeMs = nowTicks;
+                Volatile.Write(ref current, Volatile.Read(ref current) with
+                {
+                    Position = target,
+                    PositionSampledAtTick = nowTicks,
+                });
+                return true;
+            }
 
             // NetEase can return true from SMTC's TryChangePlaybackPositionAsync
             // while silently ignoring the request (its timeline is often all
@@ -632,6 +1058,7 @@ internal sealed class MediaSessionController : IDisposable
                     localWasPlaying = session.GetPlaybackInfo().PlaybackStatus
                         == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
                     seekHoldUntilTicks = nowTicks + 1500;
+                    lastOverlaySeekUptimeMs = nowTicks;
                     Volatile.Write(ref current, Volatile.Read(ref current) with
                     {
                         Position = target,
@@ -712,6 +1139,53 @@ internal sealed class MediaSessionController : IDisposable
         && (sourceAppUserModelId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
             || sourceAppUserModelId.Contains("netease", StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsQqMusicSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && (sourceAppUserModelId.Contains("qqmusic", StringComparison.OrdinalIgnoreCase)
+            || sourceAppUserModelId.Contains("tencent.qqmusic", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsKugouSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && sourceAppUserModelId.Contains("kugou", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// KuGou's song-object caption is "artist - title". Prefer SMTC's split
+    /// metadata when present, and only use the caption to fill in whichever
+    /// piece SMTC did not provide.
+    /// </summary>
+    private static void FillMetadataFromKugouCaption(string caption, ref string title, ref string artist)
+    {
+        var captionText = caption.Trim();
+        var separator = captionText.IndexOf(" - ", StringComparison.Ordinal);
+        if (separator <= 0 || separator >= captionText.Length - 3)
+        {
+            return;
+        }
+
+        var captionArtist = captionText[..separator].Trim();
+        var captionTitle = captionText[(separator + 3)..].Trim();
+        if (captionArtist.Length == 0 || captionTitle.Length == 0)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(artist))
+        {
+            artist = captionArtist;
+            title = captionTitle;
+        }
+        else if (string.IsNullOrWhiteSpace(title)
+                 && string.Equals(artist.Trim(), captionArtist, StringComparison.OrdinalIgnoreCase))
+        {
+            title = captionTitle;
+        }
+        else if (string.IsNullOrWhiteSpace(artist)
+                 && string.Equals(title.Trim(), captionTitle, StringComparison.OrdinalIgnoreCase))
+        {
+            artist = captionArtist;
+        }
+    }
+
     private async Task<bool> SetVolumeOnWinRtThreadAsync(float volumePercent)
     {
         await gate.WaitAsync();
@@ -744,6 +1218,16 @@ internal sealed class MediaSessionController : IDisposable
 
     private async Task<bool> PlayPlaylistItemOnWinRtThreadAsync(string songId)
     {
+        // Session-history navigation needs the thread-bound GSMTC object. The
+        // NetEase path below uses its protocol bridge and can be handled ahead
+        // of a slow refresh, so a refresh never makes a click wait for seconds.
+        var observed = Volatile.Read(ref current);
+        if (!songId.StartsWith("hist:", StringComparison.Ordinal)
+            && IsNetEaseSource(observed.SourceAppUserModelId))
+        {
+            return await PlayNetEasePlaylistItemFastAsync(songId, observed);
+        }
+
         List<string>? netEaseRebuildOrder = null;
         await gate.WaitAsync();
         try
@@ -799,6 +1283,12 @@ internal sealed class MediaSessionController : IDisposable
                 return anyAccepted;
             }
 
+            if (IsQqMusicSource(session.SourceAppUserModelId)
+                || IsKugouSource(session.SourceAppUserModelId))
+            {
+                return false;
+            }
+
             if (!IsNetEaseSource(session.SourceAppUserModelId))
             {
                 return false;
@@ -840,6 +1330,7 @@ internal sealed class MediaSessionController : IDisposable
                 localLastUtc = DateTime.UtcNow;
                 localWasPlaying = true;
                 seekHoldUntilTicks = nowTicks + 1500;
+                lastOverlaySeekUptimeMs = nowTicks;
                 Volatile.Write(ref current, Volatile.Read(ref current) with
                 {
                     Position = TimeSpan.Zero,
@@ -927,6 +1418,428 @@ internal sealed class MediaSessionController : IDisposable
         return true;
     }
 
+    private async Task<bool> PlayQqQueueItemOffGateAsync(string songId)
+    {
+        Volatile.Write(ref lastActionError, string.Empty);
+        if (string.IsNullOrWhiteSpace(songId)
+            || songId.Length > 19
+            || !songId.All(char.IsAsciiDigit))
+        {
+            return false;
+        }
+
+        var stepCts = BeginNativeStep();
+        await nativeStepGate.WaitAsync(disposeCts.Token).ConfigureAwait(false);
+        try
+        {
+            var token = stepCts.Token;
+            token.ThrowIfCancellationRequested();
+
+            long? liveSongId = qqMusicNative.TryRead(out var sample) ? sample.SongId : null;
+            if (long.TryParse(songId, out var requestedSongId)
+                && requestedSongId > 0
+                && liveSongId == requestedSongId)
+            {
+                return RestartCurrentQqTrack();
+            }
+
+            var snapshotNow = Current;
+            var queue = qqQueueReader.TryRead(liveSongId, snapshotNow.Title, snapshotNow.Artist);
+            var queueIds = queue is { Items.Count: > 0 }
+                ? queue.Items.Select(item => item.Id).ToArray()
+                : Array.Empty<string>();
+            var rotated = BuildRotatedQqSongIds(songId, queueIds);
+            return await Task.Run(() => qqMusicNative.TryPlaySongsQueue(rotated), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            nativeStepGate.Release();
+        }
+    }
+
+    private async Task<bool> PlayKugouUserPlaylistTrackAsync(string songId)
+    {
+        Volatile.Write(ref lastActionError, string.Empty);
+        if (!songId.StartsWith("kgup:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var remainder = songId.AsSpan(5);
+        var separator = remainder.IndexOf(':');
+        if (separator <= 0
+            || !uint.TryParse(
+                remainder[..separator],
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var mixSongId)
+            || mixSongId == 0)
+        {
+            return false;
+        }
+
+        var stepCts = BeginNativeStep();
+        await nativeStepGate.WaitAsync(disposeCts.Token).ConfigureAwait(false);
+        try
+        {
+            var token = stepCts.Token;
+            token.ThrowIfCancellationRequested();
+            if (!kugouNative.TryRead(out var sample))
+            {
+                return false;
+            }
+
+            var snapshotNow = Current;
+            var queue = kugouQueueReader.TryRead(sample.MixSongId, snapshotNow.Title, snapshotNow.Artist);
+            if (queue is null)
+            {
+                return false;
+            }
+
+            // A saved playlist's song can be selected when it is also present in
+            // the active queue. KuGou exposes no non-UI command for replacing the
+            // queue, so a song outside the active queue fails closed.
+            var prefix = "kg:" + mixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":";
+            for (var i = 0; i < queue.Items.Count; i++)
+            {
+                if (queue.Items[i].Id.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return await StepKugouQueueLockedAsync(queue.Items[i].Id, token).ConfigureAwait(false);
+                }
+            }
+
+            SetNativePlaylistError("酷狗音乐仅支持点播当前播放队列中已有的歌曲。");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            nativeStepGate.Release();
+        }
+    }
+
+    private async Task<bool> PlayKugouQueueItemOffGateAsync(string songId)
+    {
+        Volatile.Write(ref lastActionError, string.Empty);
+        var stepCts = BeginNativeStep();
+        await nativeStepGate.WaitAsync(disposeCts.Token).ConfigureAwait(false);
+        try
+        {
+            return await StepKugouQueueLockedAsync(songId, stepCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            nativeStepGate.Release();
+        }
+    }
+
+    private async Task<bool> StepKugouQueueLockedAsync(string songId, CancellationToken token)
+    {
+        if (!songId.StartsWith("kg:", StringComparison.Ordinal)
+            || !kugouNative.TryRead(out var sample))
+        {
+            return false;
+        }
+
+        var snapshotNow = Current;
+        var queue = kugouQueueReader.TryRead(sample.MixSongId, snapshotNow.Title, snapshotNow.Artist);
+        if (queue is null || queue.CurrentIndex < 0)
+        {
+            return false;
+        }
+
+        var targetIndex = -1;
+        for (var i = 0; i < queue.Items.Count; i++)
+        {
+            if (string.Equals(queue.Items[i].Id, songId, StringComparison.Ordinal))
+            {
+                targetIndex = i;
+                break;
+            }
+        }
+
+        if (targetIndex < 0)
+        {
+            return false;
+        }
+
+        if (targetIndex == queue.CurrentIndex)
+        {
+            if (!kugouNative.TrySeek(TimeSpan.Zero, sample.Duration))
+            {
+                return false;
+            }
+
+            if (!snapshotNow.IsPlaying && kugouNative.TryGetValidatedProcessId(out var playPid))
+            {
+                KugouNativeWindow.TryControl(playPid, MediaControlKind.Play);
+            }
+
+            var nowTicks = Environment.TickCount64;
+            localPosition = TimeSpan.Zero;
+            localLastUtc = DateTime.UtcNow;
+            localWasPlaying = true;
+            seekHoldUntilTicks = nowTicks + 1500;
+            Volatile.Write(ref current, Volatile.Read(ref current) with
+            {
+                Position = TimeSpan.Zero,
+                IsPlaying = true,
+                PositionSampledAtTick = nowTicks,
+                Error = string.Empty,
+            });
+            return true;
+        }
+
+        // Next/previous follow the visible queue in cycle/order/single modes.
+        // Shuffle's next item is deliberately random, so fail closed instead
+        // of playing an unrelated track.
+        var mode = kugouNative.PlaybackMode;
+        if (mode == "random")
+        {
+            SetNativePlaylistError("酷狗音乐随机播放模式下无法按队列顺序点播。");
+            return false;
+        }
+
+        var delta = ComputeShortestStepDelta(
+            queue.CurrentIndex, targetIndex, queue.Items.Count, allowWrap: mode == "cycle");
+        var steps = Math.Abs(delta);
+        if (steps > 30)
+        {
+            SetNativePlaylistError("目标歌曲距离当前曲目超过 30 首，暂不支持跨距步进点播。");
+            return false;
+        }
+
+        if (!kugouNative.TryGetValidatedProcessId(out var pid))
+        {
+            return false;
+        }
+
+        uint targetMixSongId = 0;
+        var sep = songId.IndexOf(':', 3);
+        if (sep > 3)
+        {
+            uint.TryParse(
+                songId.AsSpan(3, sep - 3),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out targetMixSongId);
+        }
+
+        var command = delta > 0 ? MediaControlKind.Next : MediaControlKind.Previous;
+        for (var i = 0; i < steps; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!KugouNativeWindow.TryControl(pid, command))
+            {
+                return false;
+            }
+
+            await Task.Delay(350, token).ConfigureAwait(false);
+            if (targetMixSongId != 0
+                && kugouNative.TryRead(out var live)
+                && live.MixSongId == targetMixSongId)
+            {
+                break;
+            }
+        }
+
+        await Task.Delay(250, token).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> PlayNetEasePlaylistItemFastAsync(string songId, MediaSnapshot observed)
+    {
+        var snapshot = GetCachedNetEaseQueue(observed.Title, observed.Artist);
+        snapshot ??= queueReader.TryRead(observed.Title, observed.Artist);
+        if (snapshot is null || snapshot.Items.Count == 0)
+        {
+            return false;
+        }
+
+        var selectedIndex = snapshot.Items.FindIndex(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+        if (selectedIndex < 0)
+        {
+            return false;
+        }
+
+        var selectedItem = snapshot.Items[selectedIndex];
+        if (selectedItem.IsPlayable == false)
+        {
+            Volatile.Write(ref lastActionError, $"无法播放《{selectedItem.Title}》：{selectedItem.AvailabilityReason}。");
+            return false;
+        }
+
+        Volatile.Write(ref lastActionError, string.Empty);
+
+        // A refresh may own the gate while waiting for WinRT metadata. Do not
+        // queue the click behind that work. Current is an immutable snapshot and
+        // the NetEase orpheus bridge is independent of the GSMTC object.
+        var gateTaken = await gate.WaitAsync(0).ConfigureAwait(true);
+        try
+        {
+            var latest = Volatile.Read(ref current);
+            if (!latest.HasSession || !IsNetEaseSource(latest.SourceAppUserModelId))
+            {
+                return false;
+            }
+
+            if (selectedIndex == snapshot.CurrentIndex)
+            {
+                if (!NetEaseSeekBridge.TrySeek(TimeSpan.Zero))
+                {
+                    return false;
+                }
+
+                NetEaseSeekBridge.TryResume();
+                var nowTicks = Environment.TickCount64;
+                localPosition = TimeSpan.Zero;
+                localLastUtc = DateTime.UtcNow;
+                localWasPlaying = true;
+                seekHoldUntilTicks = nowTicks + 1500;
+                lastOverlaySeekUptimeMs = nowTicks;
+                Volatile.Write(ref current, latest with
+                {
+                    Position = TimeSpan.Zero,
+                    IsPlaying = true,
+                    PositionSampledAtTick = nowTicks,
+                    Error = string.Empty,
+                });
+                return true;
+            }
+
+            CancelPlaylistRebuild();
+            var orderedIds = new List<string>(snapshot.Items.Count) { songId };
+            for (var offset = 1; offset < snapshot.Items.Count; offset++)
+            {
+                orderedIds.Add(snapshot.Items[(selectedIndex + offset) % snapshot.Items.Count].Id);
+            }
+
+            if (!NetEaseSeekBridge.TryPlaySong(songId))
+            {
+                return false;
+            }
+
+            ScheduleNetEaseQueueRebuild(orderedIds);
+            return true;
+        }
+        finally
+        {
+            if (gateTaken)
+            {
+                gate.Release();
+            }
+        }
+    }
+
+    private PlaylistSnapshot? GetCachedNetEaseQueue(string? currentTitle, string? currentArtist)
+    {
+        lock (netEaseQueueCacheGate)
+        {
+            if (cachedNetEaseQueue is null
+                || Environment.TickCount64 - cachedNetEaseQueueAtTicks > 30_000)
+            {
+                return null;
+            }
+
+            return new PlaylistSnapshot
+            {
+                PlaylistName = cachedNetEaseQueue.PlaylistName,
+                Items = cachedNetEaseQueue.Items.ToList(),
+                CurrentIndex = FindPlaylistCurrentIndex(cachedNetEaseQueue.Items, currentTitle, currentArtist),
+            };
+        }
+    }
+
+    private static int FindPlaylistCurrentIndex(List<PlaylistItem> items, string? title, string? artist)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return -1;
+        }
+
+        var titleOnly = -1;
+        for (var index = 0; index < items.Count; index++)
+        {
+            if (!string.Equals(items[index].Title, title.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            titleOnly = titleOnly < 0 ? index : titleOnly;
+            if (string.IsNullOrWhiteSpace(artist)
+                || items[index].Artist.Contains(artist.Trim(), StringComparison.OrdinalIgnoreCase)
+                || artist.Trim().Contains(items[index].Artist, StringComparison.OrdinalIgnoreCase))
+            {
+                return index;
+            }
+        }
+
+        return titleOnly;
+    }
+
+    private void ScheduleNetEaseQueueRebuild(List<string> orderedIds)
+    {
+        if (orderedIds.Count <= 1)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref playlistRebuildCts, cts);
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        var token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(700, token).ConfigureAwait(false);
+                const int chunkSize = 300;
+                for (var start = 1; start < orderedIds.Count; start += chunkSize)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var count = Math.Min(chunkSize, orderedIds.Count - start);
+                    if (!NetEaseSeekBridge.TryPlaylistAddToNext(orderedIds.GetRange(start, count)))
+                    {
+                        break;
+                    }
+
+                    if (start + chunkSize < orderedIds.Count)
+                    {
+                        await Task.Delay(220, token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+        }, token);
+    }
+
     private async Task<bool> SeekOnWinRtThreadUnlockedAsync(TimeSpan relativePosition)
     {
         if (session is null || timelineEndTicks <= timelineStartTicks)
@@ -934,7 +1847,12 @@ internal sealed class MediaSessionController : IDisposable
             return false;
         }
 
-        var targetTicks = Math.Clamp(relativePosition.Ticks, 0, timelineEndTicks - timelineStartTicks);
+        if (!TryGetTimelineDurationTicks(out var durationTicks))
+        {
+            return false;
+        }
+
+        var targetTicks = Math.Clamp(relativePosition.Ticks, 0, durationTicks);
         var target = TimeSpan.FromTicks(targetTicks);
 
         if (!MediaTimeline.TryResolveSeekPosition(
@@ -968,6 +1886,19 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         return accepted;
+    }
+
+    private bool TryGetTimelineDurationTicks(out long durationTicks)
+    {
+        var delta = (Int128)timelineEndTicks - timelineStartTicks;
+        if (delta <= 0)
+        {
+            durationTicks = 0;
+            return false;
+        }
+
+        durationTicks = delta > long.MaxValue ? long.MaxValue : (long)delta;
+        return true;
     }
 
     private async Task RefreshCoreAsync(MediaRefreshOptions options, CancellationToken token)
@@ -1049,11 +1980,32 @@ internal sealed class MediaSessionController : IDisposable
         session = selected;
         AttachSessionEvents(session);
         var sourceId = session.SourceAppUserModelId ?? string.Empty;
+        var isQqMusic = IsQqMusicSource(sourceId);
+        var isKugou = IsKugouSource(sourceId);
+        QqMusicNativeSnapshot? qqNativeSnapshot = null;
+        KugouNativeSnapshot? kugouSnapshot = null;
+        if (isQqMusic && qqMusicNative.TryRead(out var qqRead))
+        {
+            qqNativeSnapshot = qqRead;
+        }
+
+        if (isKugou && kugouNative.TryRead(out var kugouRead))
+        {
+            kugouSnapshot = kugouRead;
+        }
+
         var properties = await session.TryGetMediaPropertiesAsync();
         var playback = session.GetPlaybackInfo();
         var controls = playback.Controls;
         var timeline = session.GetTimelineProperties();
         var isPlaying = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        if (isKugou
+            && playback.PlaybackStatus is not (GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                or GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+            && kugouSnapshot is { InferredIsPlaying: { } inferredPlaying })
+        {
+            isPlaying = inferredPlaying;
+        }
         var rawTimelinePos = timeline.Position;
         if (!IsNetEaseSource(sourceId)
             && isPlaying
@@ -1070,6 +2022,11 @@ internal sealed class MediaSessionController : IDisposable
         var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, rawTimelinePos);
         var title = properties.Title ?? string.Empty;
         var artist = properties.Artist ?? properties.AlbumArtist ?? string.Empty;
+        if (kugouSnapshot is { Caption.Length: > 0 } kugouMetadata)
+        {
+            FillMetadataFromKugouCaption(kugouMetadata.Caption, ref title, ref artist);
+        }
+
         var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
 
         var lyricsTrackChanged = !string.Equals(externalTrackKey, lyricTrackKey, StringComparison.Ordinal);
@@ -1111,6 +2068,26 @@ internal sealed class MediaSessionController : IDisposable
             isPlaying,
             timelineProjection,
             externalEvents);
+        if (kugouSnapshot is { DurationMilliseconds: > 0 } kugouTimeline)
+        {
+            // KuGou's SMTC timeline is all zeros; its native song object is the
+            // authoritative clock (100 ns position, millisecond duration).
+            var kugouPos = kugouTimeline.Position;
+            if (Environment.TickCount64 < seekHoldUntilTicks
+                && Math.Abs((kugouPos - localPosition).TotalSeconds) > 2.0)
+            {
+                kugouPos = TimeSpan.FromTicks(Math.Clamp(localPosition.Ticks, 0L, kugouTimeline.Duration.Ticks));
+            }
+
+            effectiveTimeline = new TimelineProjection(
+                kugouPos,
+                kugouTimeline.Duration,
+                kugouTimeline.Duration > TimeSpan.Zero);
+            localPosition = effectiveTimeline.Position;
+            localLastUtc = DateTime.UtcNow;
+            localWasPlaying = isPlaying;
+        }
+
         timelineStartTicks = timelineProjection.HasSeekableDuration ? timeline.StartTime.Ticks : 0;
         var effectiveDurationTicks = Math.Max(0, effectiveTimeline.Duration.Ticks);
         timelineEndTicks = effectiveDurationTicks > 0
@@ -1137,6 +2114,14 @@ internal sealed class MediaSessionController : IDisposable
             // Default to "cycle" when no mode-change line has been logged yet
             // so the NetEase playback-mode button is never erroneously disabled.
             playbackMode = playbackLog.CurrentMode.Length > 0 ? playbackLog.CurrentMode : "cycle";
+        }
+        else if (isQqMusic && qqNativeSnapshot.HasValue)
+        {
+            playbackMode = qqMusicNative.PlaybackMode;
+        }
+        else if (isKugou && kugouSnapshot.HasValue)
+        {
+            playbackMode = kugouNative.PlaybackMode;
         }
         else if (controls.IsRepeatEnabled
                  || controls.IsShuffleEnabled
@@ -1230,11 +2215,16 @@ internal sealed class MediaSessionController : IDisposable
             CanPlayPause = controls.IsPlayPauseToggleEnabled
                 || (playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
                     ? controls.IsPauseEnabled
-                    : controls.IsPlayEnabled),
-            CanNext = controls.IsNextEnabled,
-            CanPrevious = controls.IsPreviousEnabled,
+                    : controls.IsPlayEnabled)
+                || qqNativeSnapshot.HasValue
+                || kugouSnapshot.HasValue,
+            CanNext = controls.IsNextEnabled || qqNativeSnapshot.HasValue || kugouSnapshot.HasValue,
+            CanPrevious = controls.IsPreviousEnabled || qqNativeSnapshot.HasValue || kugouSnapshot.HasValue,
             CanSeek = effectiveTimeline.Duration > TimeSpan.Zero
-                && (IsNetEaseSource(sourceId) || controls.IsPlaybackPositionEnabled),
+                && (IsNetEaseSource(sourceId)
+                    || (isQqMusic && qqMusicNative.IsAttached)
+                    || (isKugou && kugouNative.CanSeek)
+                    || controls.IsPlaybackPositionEnabled),
             Position = effectiveTimeline.Position,
             Duration = effectiveTimeline.Duration,
             PositionSampledAtTick = Environment.TickCount64,
@@ -1299,7 +2289,8 @@ internal sealed class MediaSessionController : IDisposable
         if (!string.Equals(key, timelineTrackKey, StringComparison.Ordinal))
         {
             timelineTrackKey = key;
-            if (isNetEase && externalEvents.Start is { } startOnNewTrack)
+            if (isNetEase && externalEvents.Start is { } startOnNewTrack
+                && (string.IsNullOrEmpty(songId) || string.Equals(startOnNewTrack.SongId, songId, StringComparison.Ordinal)))
             {
                 localPosition = AdvanceFromAnchor(TimeSpan.Zero, startOnNewTrack.EventUtc);
                 seekHoldUntilTicks = Environment.TickCount64 + 1500;
@@ -1315,9 +2306,10 @@ internal sealed class MediaSessionController : IDisposable
                 seekHoldUntilTicks = 0;
             }
             else if (isNetEase
-                     && playbackLog.TryEstimateCurrentPosition(
+                     && playbackLog.TryGetTrackedPosition(
                          songId,
                          isPlaying,
+                         minEventUptimeMs: 0,
                          out var seededPos,
                          out var seededDur,
                          allowUnknownSongId: isFirstObservedTrack))
@@ -1339,7 +2331,8 @@ internal sealed class MediaSessionController : IDisposable
             localLastUtc = now;
             localWasPlaying = isPlaying;
         }
-        else if (isNetEase && externalEvents.Start is { } restartSameTrack)
+        else if (isNetEase && externalEvents.Start is { } restartSameTrack
+                 && (string.IsNullOrEmpty(songId) || string.Equals(restartSameTrack.SongId, songId, StringComparison.Ordinal)))
         {
             // Single-track loop (or replaying the current track) logs a reload from 0:00.
             localPosition = AdvanceFromAnchor(TimeSpan.Zero, restartSameTrack.EventUtc);
@@ -1386,6 +2379,37 @@ internal sealed class MediaSessionController : IDisposable
         {
             // A real timeline position is always authoritative.
             localPosition = smtc.Position;
+        }
+        else if (isNetEase)
+        {
+            // Continuously anchor to NetEase's exact audio_player.cpp timeline
+            // (which accounts for the ~600ms pause fade-out and exact ms resume
+            // timestamps), while respecting any just-issued overlay seek until
+            // NetEase echoes setPlayingPosition in its log.
+            var minTrackerEventUptimeMs = seekHoldActive && lastOverlaySeekUptimeMs > 0
+                ? lastOverlaySeekUptimeMs - 200
+                : 0;
+            if (playbackLog.TryGetTrackedPosition(
+                    songId,
+                    isPlaying,
+                    minTrackerEventUptimeMs,
+                    out var trackedPos,
+                    out var trackedDur,
+                    allowUnknownSongId: isFirstObservedTrack))
+            {
+                localPosition = trackedPos;
+                if (duration <= TimeSpan.Zero && trackedDur > TimeSpan.Zero)
+                {
+                    duration = trackedDur;
+                }
+            }
+            else if (isPlaying
+                     && duration > TimeSpan.Zero
+                     && localPosition > TimeSpan.Zero
+                     && localPosition >= duration - TimeSpan.FromSeconds(1))
+            {
+                localPosition = TimeSpan.Zero;
+            }
         }
         else if (isPlaying
                  && duration > TimeSpan.Zero
@@ -1438,6 +2462,37 @@ internal sealed class MediaSessionController : IDisposable
         var playback = session.GetPlaybackInfo();
         var controls = playback.Controls;
         var isPlaying = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+
+        // QQ Music and KuGou expose a native foreground/background transport
+        // window even where SMTC callbacks report enabled capabilities but
+        // return false. Address the command to the player's own window rather
+        // than sending synthetic keyboard input.
+        if ((command == MediaControlKind.Play && isPlaying)
+            || (command == MediaControlKind.Pause && !isPlaying))
+        {
+            if (IsQqMusicSource(session.SourceAppUserModelId)
+                || IsKugouSource(session.SourceAppUserModelId))
+            {
+                return true;
+            }
+        }
+
+        if (IsQqMusicSource(session.SourceAppUserModelId))
+        {
+            if (qqMusicNative.TryGetValidatedProcessId(out var qqPid)
+                && QqMusicWindow.TryControl(qqPid, command))
+            {
+                return true;
+            }
+        }
+        else if (IsKugouSource(session.SourceAppUserModelId))
+        {
+            if (kugouNative.TryGetValidatedProcessId(out var kugouPid)
+                && KugouNativeWindow.TryControl(kugouPid, command))
+            {
+                return true;
+            }
+        }
 
         switch (command)
         {

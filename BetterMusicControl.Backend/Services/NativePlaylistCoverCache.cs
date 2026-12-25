@@ -1,0 +1,173 @@
+using System.Collections.Concurrent;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using BetterMusicControl.Core;
+
+namespace BetterMusicControl.Services;
+
+/// <summary>
+/// Small asynchronous cover cache for QQ Music / KuGou user playlists. The
+/// callers publish a deterministic local path immediately; the UI checks for
+/// the file again on later frames, so downloaded covers appear without
+/// blocking the playlist sidebar on network I/O.
+/// </summary>
+internal static class NativePlaylistCoverCache
+{
+    private const int MaximumCoverBytes = 2 * 1024 * 1024;
+    private const long FailureCooldownMs = 5 * 60 * 1000;
+    private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly SemaphoreSlim DownloadSlots = new(6, 6);
+    private static readonly ConcurrentDictionary<string, byte> Inflight = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, long> FailedUntil = new(StringComparer.OrdinalIgnoreCase);
+
+    public static UserPlaylistEntry Resolve(UserPlaylistEntry entry, string cacheDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(entry.CoverUrl)
+            || !Uri.TryCreate(entry.CoverUrl.Trim(), UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return entry;
+        }
+
+        string directory;
+        string path;
+        try
+        {
+            directory = Path.Combine(cacheDirectory, "playlist-covers");
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri.AbsoluteUri)))[..20];
+            path = Path.Combine(directory, "native_" + hash + ".img");
+        }
+        catch
+        {
+            return entry;
+        }
+
+        if (!File.Exists(path))
+        {
+            var now = Environment.TickCount64;
+            if (FailedUntil.TryGetValue(path, out var retryAt) && now < retryAt)
+            {
+                return entry;
+            }
+
+            if (Inflight.TryAdd(path, 0))
+            {
+                _ = Task.Run(() => DownloadAsync(uri, directory, path));
+            }
+        }
+
+        return entry with { LocalCoverPath = path };
+    }
+
+    private static async Task DownloadAsync(Uri uri, string directory, string destination)
+    {
+        var succeeded = false;
+        var slotTaken = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await DownloadSlots.WaitAsync(timeout.Token).ConfigureAwait(false);
+            slotTaken = true;
+
+            using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                .ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode
+                || response.Content.Headers.ContentLength is > MaximumCoverBytes)
+            {
+                return;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[16 * 1024];
+            var total = 0;
+            while (true)
+            {
+                var read = await stream.ReadAsync(chunk, timeout.Token).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total > MaximumCoverBytes)
+                {
+                    return;
+                }
+
+                await buffer.WriteAsync(chunk.AsMemory(0, read), timeout.Token).ConfigureAwait(false);
+            }
+
+            var bytes = buffer.ToArray();
+            if (bytes.Length < 64 || !LooksLikeImage(bytes))
+            {
+                return;
+            }
+
+            Directory.CreateDirectory(directory);
+            var temporary = destination + ".tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(temporary, bytes, timeout.Token).ConfigureAwait(false);
+                File.Move(temporary, destination, overwrite: true);
+                succeeded = true;
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(temporary))
+                    {
+                        File.Delete(temporary);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (slotTaken)
+            {
+                DownloadSlots.Release();
+            }
+
+            if (succeeded)
+            {
+                FailedUntil.TryRemove(destination, out _);
+            }
+            else
+            {
+                if (FailedUntil.Count > 512)
+                {
+                    FailedUntil.Clear();
+                }
+
+                FailedUntil[destination] = Environment.TickCount64 + FailureCooldownMs;
+            }
+
+            Inflight.TryRemove(destination, out _);
+        }
+    }
+
+    private static bool LooksLikeImage(ReadOnlySpan<byte> bytes) =>
+        (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || (bytes.Length >= 8 && bytes[..8].SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }))
+        || (bytes.Length >= 12 && bytes[..4].SequenceEqual("RIFF"u8) && bytes.Slice(8, 4).SequenceEqual("WEBP"u8))
+        || (bytes.Length >= 6 && (bytes[..6].SequenceEqual("GIF89a"u8) || bytes[..6].SequenceEqual("GIF87a"u8)));
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(8),
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        return client;
+    }
+}

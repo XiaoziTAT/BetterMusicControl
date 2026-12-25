@@ -14,6 +14,7 @@ namespace BetterMusicControl.Services;
 internal sealed class LyricsProvider : IDisposable
 {
     private static readonly TimeSpan HttpSpacing = TimeSpan.FromMilliseconds(300);
+    private const int MaxHttpResponseBytes = 2 * 1024 * 1024;
 
     private readonly HttpClient http = CreateHttpClient();
     private readonly SemaphoreSlim httpGate = new(1, 1);
@@ -537,7 +538,41 @@ internal sealed class LyricsProvider : IDisposable
                 await Task.Delay(wait, token).ConfigureAwait(false);
             }
 
-            var text = await http.GetStringAsync(url, token).ConfigureAwait(false);
+            using var response = await http.GetAsync(
+                url,
+                HttpCompletionOption.ResponseHeadersRead,
+                token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is > MaxHttpResponseBytes)
+            {
+                throw new InvalidDataException("Lyrics response exceeded the size limit.");
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[16 * 1024];
+            var total = 0;
+            while (true)
+            {
+                var read = await stream.ReadAsync(chunk, token).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total > MaxHttpResponseBytes)
+                {
+                    throw new InvalidDataException("Lyrics response exceeded the size limit.");
+                }
+
+                await buffer.WriteAsync(chunk.AsMemory(0, read), token).ConfigureAwait(false);
+            }
+
+            var text = DecodeResponseText(
+                buffer.GetBuffer(),
+                checked((int)buffer.Length),
+                response.Content.Headers.ContentType?.CharSet);
             lastHttpAtUtc = DateTime.UtcNow;
             return text;
         }
@@ -545,6 +580,33 @@ internal sealed class LyricsProvider : IDisposable
         {
             httpGate.Release();
         }
+    }
+
+    private static string DecodeResponseText(byte[] bytes, int length, string? charset)
+    {
+        if (length <= 0)
+        {
+            return string.Empty;
+        }
+
+        Encoding encoding = Encoding.UTF8;
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(charset.Trim().Trim('"', '\''));
+            }
+            catch
+            {
+                // NetEase normally returns UTF-8. Ignore an unknown charset
+                // instead of allowing one malformed header to drop lyrics.
+            }
+        }
+
+        var text = encoding.GetString(bytes, 0, length);
+        // A UTF-8 BOM before the first LRC timestamp would make that line fail
+        // the '[' check and can look like a missing/garbled lyric line.
+        return text.TrimStart('\uFEFF');
     }
 
     private static List<(long Id, int Score, bool ArtistMatch, int DurationMs)> PickSongs(string json, string title, string artist)
@@ -689,6 +751,7 @@ internal sealed class LyricsProvider : IDisposable
     private static LyricTrack ParseLrc(string lrc)
     {
         var entries = new List<(TimeSpan Time, string Text)>();
+        var offsetMs = 0.0;
         foreach (var rawLine in lrc.Split('\n'))
         {
             var line = rawLine.Trim();
@@ -707,9 +770,21 @@ internal sealed class LyricsProvider : IDisposable
                     break;
                 }
 
-                if (TryParseTimestamp(line.AsSpan(position + 1, close - position - 1), out var timestamp))
+                var tag = line.AsSpan(position + 1, close - position - 1).Trim();
+                if (TryParseTimestamp(tag, out var timestamp))
                 {
                     timestamps.Add(timestamp);
+                }
+                else if (tag.StartsWith("offset:", StringComparison.OrdinalIgnoreCase)
+                         && double.TryParse(
+                             tag[7..].Trim(),
+                             NumberStyles.Float,
+                             CultureInfo.InvariantCulture,
+                             out var parsedOffsetMs)
+                         && double.IsFinite(parsedOffsetMs)
+                         && Math.Abs(parsedOffsetMs) <= 60_000)
+                {
+                    offsetMs = parsedOffsetMs;
                 }
 
                 position = close + 1;
@@ -747,6 +822,23 @@ internal sealed class LyricsProvider : IDisposable
             }
         }
 
+        if (Math.Abs(offsetMs) > 0.5 && entries.Count > 0)
+        {
+            // Standard LRC [offset:±ms]: positive shifts timestamps earlier,
+            // negative shifts timestamps later.
+            var shift = TimeSpan.FromMilliseconds(offsetMs);
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var adjusted = entries[i].Time - shift;
+                if (adjusted < TimeSpan.Zero)
+                {
+                    adjusted = TimeSpan.Zero;
+                }
+
+                entries[i] = (adjusted, entries[i].Text);
+            }
+        }
+
         entries.Sort(static (left, right) => left.Time.CompareTo(right.Time));
         return entries.Count == 0 ? LyricTrack.Empty : new LyricTrack(entries);
     }
@@ -763,9 +855,10 @@ internal sealed class LyricsProvider : IDisposable
             return false;
         }
 
-        // 3-part tags in LRC files come in two forms:
-        // - [hh:mm:ss.xx] when parts[2] contains '.' (standard hours format)
-        // - [mm:ss:ff] when ':' was used instead of '.' before centiseconds/milliseconds
+        // Three-part tags are the standard hours form, including tags without
+        // fractional seconds such as [01:02:03]. Older versions treated the
+        // latter as a non-standard mm:ss:ff form and displayed it 61 minutes
+        // early. The normal LRC format already uses two parts for mm:ss.xx.
         if (parts.Length == 3 && parts[2].Contains('.', StringComparison.Ordinal))
         {
             if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins)
@@ -789,7 +882,32 @@ internal sealed class LyricsProvider : IDisposable
             }
         }
 
-        var secondsText = parts.Length == 3 ? parts[1] + "." + parts[2] : parts[1];
+        if (parts.Length == 3)
+        {
+            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes)
+                || minutes is < 0 or >= 60
+                || !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var hourSeconds)
+                || !double.IsFinite(hourSeconds)
+                || hourSeconds < 0
+                || hourSeconds > 60)
+            {
+                return false;
+            }
+
+            try
+            {
+                timestamp = TimeSpan.FromHours(firstPart)
+                    + TimeSpan.FromMinutes(minutes)
+                    + TimeSpan.FromSeconds(hourSeconds);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        var secondsText = parts[1];
         if (!double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
             || !double.IsFinite(seconds)
             || seconds < 0

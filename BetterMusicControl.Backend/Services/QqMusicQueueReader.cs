@@ -1,0 +1,946 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using BetterMusicControl.Core;
+
+namespace BetterMusicControl.Services;
+
+/// <summary>
+/// QQ Music stores its ordered current queue in the local qmlist64.db "Cat"
+/// table (Cat_nCatID 985, "播放队列"). The database is paged XXTEA-encrypted
+/// with a product-wide key; this reader decodes a private temporary snapshot
+/// and queries it with Windows' built-in SQLite, leaving the live file
+/// untouched. Item titles and web ids come from the linked SongInfo table.
+///
+/// Decryption logic is adapted from TaskbarLyrics' QqMusicPlaylistDatabase
+/// (MIT, Copyright (c) 2026 anync).
+/// </summary>
+internal sealed class QqMusicQueueReader
+{
+    private const int MaximumDatabaseBytes = 128 * 1024 * 1024;
+    private static ReadOnlySpan<uint> FormatKey => [0xD7C8C022u, 0x5063E79Cu, 0xF1862B12u, 0x7BD16B3Bu];
+    private readonly string cacheDirectory;
+    private readonly object gate = new();
+    private CachedQueue? cached;
+    private CachedUserPlaylists? cachedUserPlaylists;
+    private CachedSingleUser? cachedSingleUser;
+
+    public QqMusicQueueReader(string cacheDirectory)
+    {
+        this.cacheDirectory = cacheDirectory;
+        CleanupStaleTempFiles();
+    }
+
+    public PlaylistSnapshot? TryRead(long? currentSongId, string? currentTitle, string? currentArtist)
+    {
+        lock (gate)
+        {
+            try
+            {
+                var path = LocateDatabase();
+                if (path is null)
+                {
+                    cached = null;
+                    return null;
+                }
+
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                {
+                    return null;
+                }
+
+                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
+                if (cached is not { } hit || hit.Stamp != stamp || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    var items = ReadQueueFile(path, info.Length);
+                    if (items is null || items.Count == 0)
+                    {
+                        cached = null;
+                        return null;
+                    }
+
+                    cached = new CachedQueue(stamp, path, items);
+                }
+
+                var queue = cached.Items;
+                var index = FindIndex(
+                    queue,
+                    currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
+                    currentTitle,
+                    currentArtist);
+
+                return new PlaylistSnapshot
+                {
+                    PlaylistName = "QQ 音乐播放队列",
+                    Items = queue.Select(item => new PlaylistItem(item.Id, item.Title, item.Artist)).ToList(),
+                    CurrentIndex = index,
+                };
+            }
+            catch
+            {
+                cached = null;
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the account's own ("创建的歌单") and subscribed ("收藏的歌单")
+    /// QQ Music categories. System categories have Cat_nUser 0 and are skipped.
+    /// </summary>
+    public UserPlaylistsSnapshot? TryReadUserPlaylists()
+    {
+        lock (gate)
+        {
+            try
+            {
+                var path = LocateDatabase();
+                if (path is null)
+                {
+                    cachedUserPlaylists = null;
+                    return null;
+                }
+
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                {
+                    return null;
+                }
+
+                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
+                var accountId = ResolveAccountId(path, stamp);
+                if (accountId is null)
+                {
+                    cachedUserPlaylists = null;
+                    // Return an explicit empty snapshot when the user is logged
+                    // out or multi-account disambiguation failed, so the UI
+                    // clears stale playlists from a previous account instead of
+                    // treating it as a transient I/O error.
+                    return new UserPlaylistsSnapshot();
+                }
+
+                if (cachedUserPlaylists is not { } hit
+                    || hit.Stamp != stamp
+                    || hit.AccountId != accountId.Value
+                    || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    var lists = ReadUserPlaylistsFile(path, info.Length, accountId.Value);
+                    if (lists is null)
+                    {
+                        cachedUserPlaylists = null;
+                        return null;
+                    }
+
+                    cachedUserPlaylists = new CachedUserPlaylists(stamp, path, accountId.Value, lists);
+                }
+
+                return new UserPlaylistsSnapshot
+                {
+                    Created = cachedUserPlaylists.Snapshot.Created.ToList(),
+                    Subscribed = cachedUserPlaylists.Snapshot.Subscribed.ToList(),
+                };
+            }
+            catch
+            {
+                cachedUserPlaylists = null;
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the ordered tracks of one QQ Music user playlist.
+    /// playlistId has the form "qqpl:{Cat_nID}".
+    /// </summary>
+    public PlaylistSnapshot? TryReadUserPlaylistTracks(
+        string playlistId,
+        string? fallbackName,
+        long? currentSongId,
+        string? currentTitle,
+        string? currentArtist)
+    {
+        if (!playlistId.StartsWith("qqpl:", StringComparison.Ordinal)
+            || !long.TryParse(
+                playlistId.AsSpan(5), NumberStyles.None, CultureInfo.InvariantCulture, out var catRowId)
+            || catRowId <= 0)
+        {
+            return null;
+        }
+
+        lock (gate)
+        {
+            try
+            {
+                var path = LocateDatabase();
+                if (path is null)
+                {
+                    return null;
+                }
+
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                {
+                    return null;
+                }
+
+                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
+                var accountId = ResolveAccountId(path, stamp);
+                if (accountId is null)
+                {
+                    return null;
+                }
+
+                return WithDecodedDatabase(path, info.Length, "qq-playlist-", temp =>
+                {
+                    var catRows = WindowsSqlite.ReadRows(
+                        temp,
+                        "SELECT COALESCE(Cat_textSongs, '') FROM Cat " +
+                        $"WHERE Cat_nCatID = {catRowId.ToString(CultureInfo.InvariantCulture)} " +
+                        $"AND Cat_nUser = {accountId.Value.ToString(CultureInfo.InvariantCulture)} LIMIT 1");
+                    if (catRows.Count == 0 || catRows[0].Length == 0)
+                    {
+                        return null;
+                    }
+
+                    var localIds = ParseCommaSeparatedIds(catRows[0][0]);
+                    var items = ResolveOrderedSongs(temp, localIds);
+                    if (items.Count == 0)
+                    {
+                        return new PlaylistSnapshot
+                        {
+                            PlaylistName = string.IsNullOrWhiteSpace(fallbackName) ? "QQ 音乐歌单" : fallbackName,
+                            Items = [],
+                            CurrentIndex = -1,
+                        };
+                    }
+
+                    return new PlaylistSnapshot
+                    {
+                        PlaylistName = string.IsNullOrWhiteSpace(fallbackName) ? "QQ 音乐歌单" : fallbackName,
+                        Items = items.Select(item => new PlaylistItem(item.Id, item.Title, item.Artist)).ToList(),
+                        CurrentIndex = FindIndex(
+                            items,
+                            currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
+                            currentTitle,
+                            currentArtist),
+                    };
+                });
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Finds the QQ user playlist whose ordered web song ids exactly match an
+    /// array supplied by the UI. Used to issue /catplay for the right list
+    /// before stepping to a clicked track.
+    /// </summary>
+    public long? TryFindUserPlaylistIdByTracks(IReadOnlyList<string> orderedSongIds)
+    {
+        if (orderedSongIds.Count < 2 || orderedSongIds.Any(id => id.Length == 0 || !id.All(char.IsAsciiDigit)))
+        {
+            return null;
+        }
+
+        lock (gate)
+        {
+            try
+            {
+                var path = LocateDatabase();
+                if (path is null)
+                {
+                    return null;
+                }
+
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                {
+                    return null;
+                }
+
+                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
+                var accountId = ResolveAccountId(path, stamp);
+                if (accountId is null)
+                {
+                    return null;
+                }
+
+                var found = WithDecodedDatabase(path, info.Length, "qq-match-", temp =>
+                {
+                    var catRows = WindowsSqlite.ReadRows(
+                        temp,
+                        "SELECT CAST(Cat_nCatID AS TEXT), COALESCE(Cat_textSongs, '') " +
+                        "FROM Cat " +
+                        $"WHERE Cat_nUser = {accountId.Value.ToString(CultureInfo.InvariantCulture)} " +
+                        "AND Cat_nType IN (0, 1) ORDER BY Cat_nCatID");
+                    var candidates = new List<(long CategoryId, List<long> LocalIds)>();
+                    var uniqueLocalIds = new HashSet<long>();
+                    foreach (var row in catRows)
+                    {
+                        if (row.Length < 2
+                            || !long.TryParse(row[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var categoryId)
+                            || categoryId <= 0)
+                        {
+                            continue;
+                        }
+
+                        var localIds = ParseCommaSeparatedIds(row[1]);
+                        if (localIds.Count < orderedSongIds.Count)
+                        {
+                            continue;
+                        }
+
+                        candidates.Add((categoryId, localIds));
+                        foreach (var lid in localIds)
+                        {
+                            uniqueLocalIds.Add(lid);
+                        }
+                    }
+
+                    if (candidates.Count == 0)
+                    {
+                        return null;
+                    }
+
+                    var localToWeb = LoadWebIdMap(temp, uniqueLocalIds);
+                    long? match = null;
+                    foreach (var (categoryId, localIds) in candidates)
+                    {
+                        var sequence = new List<string>(localIds.Count);
+                        foreach (var lid in localIds)
+                        {
+                            if (localToWeb.TryGetValue(lid, out var webId))
+                            {
+                                sequence.Add(webId);
+                            }
+                        }
+
+                        if (sequence.Count != orderedSongIds.Count)
+                        {
+                            continue;
+                        }
+
+                        var equal = true;
+                        for (var i = 0; i < sequence.Count; i++)
+                        {
+                            if (!string.Equals(sequence[i], orderedSongIds[i], StringComparison.Ordinal))
+                            {
+                                equal = false;
+                                break;
+                            }
+                        }
+
+                        if (!equal)
+                        {
+                            continue;
+                        }
+
+                        if (match is not null)
+                        {
+                            return null;
+                        }
+
+                        match = categoryId;
+                    }
+
+                    return match is null ? null : new PlaylistMatch(match.Value);
+                });
+                return found?.CategoryId;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// QQ Music v21 writes the live account UIN to QQMusicServiceConfig.ini
+    /// next to qmlist64.db. If that file is absent, accept the database's only
+    /// user id (cached per file stamp so we do not re-decrypt every 2.5 s); if
+    /// the config file exists with Uin=0 (logged out) or several accounts
+    /// coexist, fail closed rather than mixing playlists from another account.
+    /// </summary>
+    private long? ResolveAccountId(string databasePath, FileStamp stamp)
+    {
+        var iniResult = TryReadCurrentAccountId(databasePath);
+        if (iniResult.FileExists)
+        {
+            return iniResult.AccountId;
+        }
+
+        if (cachedSingleUser is { } hit
+            && hit.Stamp == stamp
+            && string.Equals(hit.Path, databasePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return hit.AccountId;
+        }
+
+        var single = TryReadSingleCatUser(databasePath, stamp.Length);
+        cachedSingleUser = new CachedSingleUser(stamp, databasePath, single);
+        return single;
+    }
+
+    private static (bool FileExists, long? AccountId) TryReadCurrentAccountId(string databasePath)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(databasePath);
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                return (false, null);
+            }
+
+            var configPath = Path.Combine(directory, "QQMusicServiceConfig.ini");
+            if (!File.Exists(configPath))
+            {
+                return (false, null);
+            }
+
+            byte[] bytes;
+            using (var stream = new FileStream(
+                       configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (stream.Length is <= 0 or > 64 * 1024)
+                {
+                    return (true, null);
+                }
+
+                bytes = new byte[(int)stream.Length];
+                stream.ReadExactly(bytes);
+            }
+
+            foreach (var encoding in new[] { Encoding.UTF8, Encoding.Unicode })
+            {
+                var value = ParseAccountIni(bytes, encoding);
+                if (value is not null)
+                {
+                    return (true, value);
+                }
+            }
+
+            return (true, null);
+        }
+        catch
+        {
+            return (false, null);
+        }
+    }
+
+    private static long? ParseAccountIni(byte[] bytes, Encoding encoding)
+    {
+        try
+        {
+            using var reader = new StreamReader(
+                new MemoryStream(bytes, writable: false), encoding, detectEncodingFromByteOrderMarks: true);
+            var inAccount = false;
+            while (reader.ReadLine() is { } raw)
+            {
+                var line = raw.Trim();
+                if (line.StartsWith('['))
+                {
+                    inAccount = line.Equals("[Account]", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+
+                if (!inAccount)
+                {
+                    continue;
+                }
+
+                var separator = line.IndexOf('=');
+                if (separator < 0
+                    || !line[..separator].Trim().Equals("Uin", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (long.TryParse(
+                        line[(separator + 1)..].Trim(),
+                        NumberStyles.None,
+                        CultureInfo.InvariantCulture,
+                        out var uin)
+                    && uin > 0)
+                {
+                    return uin;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private long? TryReadSingleCatUser(string path, long length)
+    {
+        var found = WithDecodedDatabase(path, length, "qq-account-", temp =>
+        {
+            var rows = WindowsSqlite.ReadRows(
+                temp,
+                "SELECT DISTINCT CAST(Cat_nUser AS TEXT) FROM Cat " +
+                "WHERE Cat_nUser <> 0 AND Cat_nType IN (0, 1) LIMIT 2");
+            return rows.Count == 1
+                   && long.TryParse(rows[0][0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+                   && id > 0
+                ? new AccountMatch(id)
+                : null;
+        });
+        return found?.AccountId;
+    }
+
+    private static string? LocateDatabase()
+    {
+        var overrideDirectory = Environment.GetEnvironmentVariable("MEDIA_CONTROL_QQMUSIC_DIR");
+        if (!string.IsNullOrWhiteSpace(overrideDirectory))
+        {
+            var overridePath = Path.Combine(overrideDirectory, "qmlist64.db");
+            if (File.Exists(overridePath))
+            {
+                return overridePath;
+            }
+        }
+
+        var path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Tencent",
+            "QQMusic",
+            "qmlist64.db");
+        return File.Exists(path) ? path : null;
+    }
+
+    private List<QueueItem>? ReadQueueFile(string path, long length)
+    {
+        return WithDecodedDatabase(path, length, "qq-queue-", temp =>
+        {
+            // Prefer the system queue row (Cat_nUser = 0, Cat_nCatID = 985) so a
+            // user-created playlist literally named "播放队列" cannot pollute it.
+            var catRows = WindowsSqlite.ReadRows(temp, QueueCatSongsSqlBySystemId);
+            if (catRows.Count == 0)
+            {
+                catRows = WindowsSqlite.ReadRows(temp, QueueCatSongsSqlBySystemName);
+            }
+
+            if (catRows.Count == 0)
+            {
+                catRows = WindowsSqlite.ReadRows(temp, QueueCatSongsSqlFallback);
+            }
+
+            if (catRows.Count == 0 || catRows[0].Length == 0)
+            {
+                return null;
+            }
+
+            var localIds = ParseCommaSeparatedIds(catRows[0][0]);
+            var items = ResolveOrderedSongs(temp, localIds);
+            return items.Count == 0 ? null : items;
+        });
+    }
+
+    private UserPlaylistsSnapshot? ReadUserPlaylistsFile(string path, long length, long accountId)
+    {
+        return WithDecodedDatabase(path, length, "qq-users-", temp =>
+        {
+            var rows = WindowsSqlite.ReadRows(temp, BuildUserPlaylistsSql(accountId));
+            var created = new List<UserPlaylistEntry>();
+            var subscribed = new List<UserPlaylistEntry>();
+            foreach (var row in rows)
+            {
+                if (row.Length < 5
+                    || !long.TryParse(row[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var catRowId)
+                    || catRowId <= 0)
+                {
+                    continue;
+                }
+
+                var name = row[1].Trim();
+                if (name.Length == 0
+                    || !int.TryParse(row[2].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var catType)
+                    || catType is not (0 or 1))
+                {
+                    continue;
+                }
+
+                var trackCount = CountCommaSeparatedIds(row[4]);
+                var liked = name is "我喜欢" or "我喜歡" or "我喜欢的音乐" or "我喜歡的音樂";
+                var entry = new UserPlaylistEntry(
+                    "qqpl:" + catRowId.ToString(CultureInfo.InvariantCulture),
+                    name,
+                    row[3].Trim(),
+                    string.Empty,
+                    trackCount,
+                    catType == 0,
+                    IsPrivate: false,
+                    liked);
+                (catType == 0 ? created : subscribed).Add(
+                    NativePlaylistCoverCache.Resolve(entry, cacheDirectory));
+            }
+
+            return new UserPlaylistsSnapshot { Created = created, Subscribed = subscribed };
+        });
+    }
+
+    private void CleanupStaleTempFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(cacheDirectory))
+            {
+                return;
+            }
+
+            foreach (var file in Directory.EnumerateFiles(cacheDirectory, "qq-*.sqlite"))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static List<long> ParseCommaSeparatedIds(string raw)
+    {
+        var ids = new List<long>();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return ids;
+        }
+
+        foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (long.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+                && value > 0)
+            {
+                ids.Add(value);
+            }
+        }
+
+        return ids;
+    }
+
+    private static int CountCommaSeparatedIds(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return 0;
+        }
+
+        var count = 0;
+        foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (long.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+                && value > 0)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static List<QueueItem> ResolveOrderedSongs(string databasePath, IReadOnlyList<long> orderedLocalIds)
+    {
+        var items = new List<QueueItem>();
+        if (orderedLocalIds.Count == 0)
+        {
+            return items;
+        }
+
+        var distinct = orderedLocalIds.Distinct().ToList();
+        var map = new Dictionary<long, QueueItem>(distinct.Count);
+        const int batchSize = 500;
+        for (var offset = 0; offset < distinct.Count; offset += batchSize)
+        {
+            var count = Math.Min(batchSize, distinct.Count - offset);
+            var inList = string.Join(
+                ",",
+                distinct.Skip(offset).Take(count).Select(id => id.ToString(CultureInfo.InvariantCulture)));
+            var rows = WindowsSqlite.ReadRows(
+                databasePath,
+                $"SELECT CAST(dwSigID AS TEXT), CAST(nWebID AS TEXT), COALESCE(wcsTitle, ''), COALESCE(wcsAuthor, '') " +
+                $"FROM SongInfo WHERE dwSigID IN ({inList}) AND nWebID > 0");
+            foreach (var row in rows)
+            {
+                if (row.Length < 4
+                    || !long.TryParse(row[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sigId))
+                {
+                    continue;
+                }
+
+                var webId = row[1].Trim();
+                var title = row[2].Trim();
+                if (webId.Length == 0 || webId.Any(character => !char.IsDigit(character)) || title.Length == 0)
+                {
+                    continue;
+                }
+
+                map[sigId] = new QueueItem(webId, title, row[3].Trim());
+            }
+        }
+
+        foreach (var localId in orderedLocalIds)
+        {
+            if (map.TryGetValue(localId, out var item))
+            {
+                items.Add(item);
+            }
+        }
+
+        return items;
+    }
+
+    private static Dictionary<long, string> LoadWebIdMap(string databasePath, IReadOnlyCollection<long> distinctLocalIds)
+    {
+        var map = new Dictionary<long, string>(distinctLocalIds.Count);
+        if (distinctLocalIds.Count == 0)
+        {
+            return map;
+        }
+
+        var list = distinctLocalIds.ToList();
+        const int batchSize = 500;
+        for (var offset = 0; offset < list.Count; offset += batchSize)
+        {
+            var count = Math.Min(batchSize, list.Count - offset);
+            var inList = string.Join(
+                ",",
+                list.Skip(offset).Take(count).Select(id => id.ToString(CultureInfo.InvariantCulture)));
+            var rows = WindowsSqlite.ReadRows(
+                databasePath,
+                $"SELECT CAST(dwSigID AS TEXT), CAST(nWebID AS TEXT) FROM SongInfo WHERE dwSigID IN ({inList}) AND nWebID > 0");
+            foreach (var row in rows)
+            {
+                if (row.Length < 2
+                    || !long.TryParse(row[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sigId))
+                {
+                    continue;
+                }
+
+                var webId = row[1].Trim();
+                if (webId.Length > 0 && webId.All(char.IsDigit))
+                {
+                    map[sigId] = webId;
+                }
+            }
+        }
+
+        return map;
+    }
+
+    private T? WithDecodedDatabase<T>(string path, long length, string prefix, Func<string, T?> query)
+        where T : class
+    {
+        byte[] bytes;
+        try
+        {
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length != length || length > MaximumDatabaseBytes)
+            {
+                return null;
+            }
+
+            bytes = new byte[length];
+            stream.ReadExactly(bytes);
+        }
+        catch
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!TryDecode(bytes))
+            {
+                return null;
+            }
+
+            Directory.CreateDirectory(cacheDirectory);
+            var temp = Path.Combine(cacheDirectory, prefix + Guid.NewGuid().ToString("N") + ".sqlite");
+            try
+            {
+                File.WriteAllBytes(temp, bytes);
+                return query(temp);
+            }
+            finally
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
+    private static int FindIndex(
+        IReadOnlyList<QueueItem> items,
+        string? currentId,
+        string? currentTitle,
+        string? currentArtist)
+    {
+        if (!string.IsNullOrWhiteSpace(currentId))
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(items[i].Id, currentId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(currentTitle))
+        {
+            var normalizedTitle = currentTitle.Trim();
+            var normalizedArtist = currentArtist?.Trim() ?? string.Empty;
+            var titleOnly = -1;
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (!string.Equals(items[i].Title.Trim(), normalizedTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (titleOnly < 0)
+                {
+                    titleOnly = i;
+                }
+
+                if (normalizedArtist.Length > 0
+                    && !string.IsNullOrWhiteSpace(items[i].Artist)
+                    && (items[i].Artist.Contains(normalizedArtist, StringComparison.OrdinalIgnoreCase)
+                        || normalizedArtist.Contains(items[i].Artist.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    return i;
+                }
+            }
+
+            if (titleOnly >= 0)
+            {
+                return titleOnly;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool TryDecode(byte[] snapshot)
+    {
+        if (snapshot.AsSpan().StartsWith("SQLite format 3\0"u8))
+        {
+            return true;
+        }
+
+        for (var pageSize = 512; pageSize <= 65_536 && pageSize <= snapshot.Length; pageSize *= 2)
+        {
+            if (snapshot.Length % pageSize != 0)
+            {
+                continue;
+            }
+
+            var firstPage = snapshot.AsSpan(0, pageSize).ToArray();
+            try
+            {
+                DecodePage(firstPage);
+                if (!firstPage.AsSpan().StartsWith("SQLite format 3\0"u8))
+                {
+                    continue;
+                }
+
+                var headerPageSize = BinaryPrimitives.ReadUInt16BigEndian(firstPage.AsSpan(16));
+                if ((headerPageSize == 1 ? 65_536 : headerPageSize) != pageSize)
+                {
+                    continue;
+                }
+
+                firstPage.CopyTo(snapshot, 0);
+                for (var offset = pageSize; offset < snapshot.Length; offset += pageSize)
+                {
+                    DecodePage(snapshot.AsSpan(offset, pageSize));
+                }
+
+                return true;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(firstPage);
+            }
+        }
+
+        return false;
+    }
+
+    private static void DecodePage(Span<byte> page)
+    {
+        var words = MemoryMarshal.Cast<byte, uint>(page);
+        var key = FormatKey;
+        const uint roundDelta = 0x9E3779B9;
+        var sum = unchecked((uint)(6 + 52 / words.Length) * roundDelta);
+        var next = words[0];
+        while (sum != 0)
+        {
+            var selector = (int)((sum >> 2) & 3);
+            for (var index = words.Length - 1; index >= 0; index--)
+            {
+                var previous = words[index == 0 ? words.Length - 1 : index - 1];
+                var mix = unchecked(((previous >> 5 ^ next << 2) + (next >> 3 ^ previous << 4)) ^
+                    ((sum ^ next) + (key[(index & 3) ^ selector] ^ previous)));
+                next = words[index] = unchecked(words[index] - mix);
+            }
+
+            sum = unchecked(sum - roundDelta);
+        }
+    }
+
+    private const string QueueCatSongsSqlBySystemId =
+        "SELECT COALESCE(Cat_textSongs, '') FROM Cat WHERE Cat_nCatID = 985 AND Cat_nUser = 0 LIMIT 1";
+
+    private const string QueueCatSongsSqlBySystemName =
+        "SELECT COALESCE(Cat_textSongs, '') FROM Cat WHERE Cat_strCatName = '播放队列' AND Cat_nUser = 0 LIMIT 1";
+
+    private const string QueueCatSongsSqlFallback =
+        "SELECT COALESCE(Cat_textSongs, '') FROM Cat WHERE Cat_nCatID = 985 OR Cat_strCatName = '播放队列' ORDER BY Cat_nUser ASC LIMIT 1";
+
+    private static string BuildUserPlaylistsSql(long accountId) => $"""
+        SELECT CAST(Cat_nCatID AS TEXT), Cat_strCatName, CAST(COALESCE(Cat_nType, 0) AS TEXT),
+               COALESCE(Cat_strAlbumPicUrl, ''), COALESCE(Cat_textSongs, '')
+        FROM Cat
+        WHERE Cat_nUser = {accountId.ToString(CultureInfo.InvariantCulture)} AND Cat_nType IN (0, 1)
+        ORDER BY Cat_nIndex, Cat_nID
+        """;
+
+    private sealed record QueueItem(string Id, string Title, string Artist);
+
+    private sealed record CachedQueue(FileStamp Stamp, string Path, List<QueueItem> Items);
+
+    private sealed record CachedUserPlaylists(FileStamp Stamp, string Path, long AccountId, UserPlaylistsSnapshot Snapshot);
+
+    private sealed record CachedSingleUser(FileStamp Stamp, string Path, long? AccountId);
+
+    private sealed record PlaylistMatch(long CategoryId);
+
+    private sealed record AccountMatch(long AccountId);
+
+    private readonly record struct FileStamp(DateTime ModifiedUtc, long Length);
+}

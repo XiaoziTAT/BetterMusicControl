@@ -253,7 +253,12 @@ internal sealed class NetEaseQueueReader
                     }
 
                     var artists = ReadArtists(track.Value);
-                    items.Add(new PlaylistItem(id, name, string.Join(" / ", artists)));
+                    var availability = PlaylistItemAvailability.FromNetEaseTrack(track.Value);
+                    items.Add(new PlaylistItem(id, name, string.Join(" / ", artists))
+                    {
+                        IsPlayable = availability.IsPlayable,
+                        AvailabilityReason = availability.Reason,
+                    });
                 }
 
                 if (items.Count == 0)

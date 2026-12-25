@@ -44,14 +44,22 @@ internal sealed class NetEasePlaybackLogReader
     private long offset;
     private byte[] carry = [];
     private bool initialized;
-    private SeededPlayback? seededPlayback;
 
-    private readonly record struct SeededPlayback(
-        string SongId,
-        TimeSpan PositionAtAnchor,
-        long AnchorUptimeMs,
-        bool WasPlaying,
-        TimeSpan Duration);
+    // Continuous millisecond-accurate playback timeline reconstructed from
+    // NetEase's native audio_player.cpp + setPlayingPosition + load-complete
+    // log entries. Unlike SMTC (which flips to Paused ~600ms BEFORE DirectSound
+    // finishes its pause fade-out) or the soft "pause" JS log line, using the
+    // real audio_player.cpp Pause/Play timestamps eliminates cumulative drift
+    // across repeated pause/resume cycles and plugin reloads.
+    private string trackedSongId = string.Empty;
+    private TimeSpan trackedDuration = TimeSpan.Zero;
+    private TimeSpan trackedAccumulatedPos = TimeSpan.Zero;
+    private long trackedAnchorUptimeMs = -1;
+    private bool trackedIsPlaying;
+    private long trackedLastEventUptimeMs = -1;
+    private bool hasSeenAudioPlayerEvents;
+    private long pendingSoftPauseUptimeMs = -1;
+    private long smtcMismatchSinceUptimeMs = -1;
 
     public readonly record struct SeekEvent(TimeSpan Position, DateTime EventUtc);
     public readonly record struct PlaybackStartEvent(DateTime EventUtc, string SongId);
@@ -59,16 +67,24 @@ internal sealed class NetEasePlaybackLogReader
 
     public string CurrentMode { get; private set; } = string.Empty;
 
-    public bool TryEstimateCurrentPosition(
+    /// <summary>
+    /// Returns the continuously tracked playback position for NetEase based on
+    /// native audio_player.cpp Pause/Play, setPlayingPosition, and load-complete
+    /// hardware-uptime timestamps. Returns false if the song does not match, if
+    /// an overlay-initiated seek is newer than the latest log event, or if the
+    /// log state disagrees with SMTC for more than 2.5 seconds (self-healing).
+    /// </summary>
+    public bool TryGetTrackedPosition(
         string? expectedSongId,
-        bool isCurrentlyPlaying,
+        bool smtcIsPlaying,
+        long minEventUptimeMs,
         out TimeSpan position,
         out TimeSpan duration,
         bool allowUnknownSongId = false)
     {
         position = TimeSpan.Zero;
         duration = TimeSpan.Zero;
-        if (seededPlayback is not { } seed)
+        if (trackedSongId.Length == 0 || trackedAnchorUptimeMs <= 0)
         {
             return false;
         }
@@ -80,21 +96,70 @@ internal sealed class NetEasePlaybackLogReader
                 return false;
             }
         }
-        else if (!string.Equals(expectedSongId, seed.SongId, StringComparison.Ordinal))
+        else if (!string.Equals(expectedSongId, trackedSongId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (minEventUptimeMs > 0 && trackedLastEventUptimeMs < minEventUptimeMs)
         {
             return false;
         }
 
         var nowUptime = Environment.TickCount64;
-        if (seed.AnchorUptimeMs <= 0 || seed.AnchorUptimeMs > nowUptime + 5_000)
+        if (trackedAnchorUptimeMs > nowUptime + 5_000)
         {
             return false;
         }
 
-        var pos = seed.PositionAtAnchor;
-        if (seed.WasPlaying && isCurrentlyPlaying)
+        // Legacy fallback: if an older NetEase build logs JS "pause" without
+        // ever emitting audio_player.cpp Pause/Play lines, apply the soft pause
+        // once the normal ~600ms fade-out window has clearly passed.
+        if (!hasSeenAudioPlayerEvents
+            && trackedIsPlaying
+            && pendingSoftPauseUptimeMs > 0
+            && nowUptime - pendingSoftPauseUptimeMs > 1_500)
         {
-            var elapsedMs = nowUptime - seed.AnchorUptimeMs;
+            if (pendingSoftPauseUptimeMs > trackedAnchorUptimeMs)
+            {
+                var deltaMs = pendingSoftPauseUptimeMs - trackedAnchorUptimeMs;
+                if (deltaMs < 6L * 3600 * 1000)
+                {
+                    trackedAccumulatedPos += TimeSpan.FromMilliseconds(deltaMs);
+                }
+            }
+
+            trackedIsPlaying = false;
+            trackedAnchorUptimeMs = pendingSoftPauseUptimeMs;
+            trackedLastEventUptimeMs = Math.Max(trackedLastEventUptimeMs, pendingSoftPauseUptimeMs);
+            pendingSoftPauseUptimeMs = -1;
+        }
+
+        // Self-healing guard: during NetEase's normal ~600ms pause fade-out,
+        // SMTC reports Paused while audio_player.cpp is still fading out. That
+        // brief disagreement (< 2.5s) is expected and preserves exact audio time.
+        // If SMTC and log state ever disagree for > 2.5s (e.g. a future client
+        // log format change), yield back to the SMTC fallback clock cleanly.
+        if (trackedIsPlaying != smtcIsPlaying)
+        {
+            if (smtcMismatchSinceUptimeMs < 0)
+            {
+                smtcMismatchSinceUptimeMs = nowUptime;
+            }
+            else if (nowUptime - smtcMismatchSinceUptimeMs > 2_500)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            smtcMismatchSinceUptimeMs = -1;
+        }
+
+        var pos = trackedAccumulatedPos;
+        if (trackedIsPlaying)
+        {
+            var elapsedMs = nowUptime - trackedAnchorUptimeMs;
             if (elapsedMs > 0 && elapsedMs < 6L * 3600 * 1000)
             {
                 pos += TimeSpan.FromMilliseconds(elapsedMs);
@@ -106,17 +171,26 @@ internal sealed class NetEasePlaybackLogReader
             pos = TimeSpan.Zero;
         }
 
-        if (seed.Duration > TimeSpan.Zero && pos > seed.Duration)
+        if (trackedDuration > TimeSpan.Zero && pos > trackedDuration)
         {
-            pos = seed.Duration;
+            pos = trackedDuration;
         }
 
-        // One-shot cold-start seed: consume once so later track switches or
-        // replaying the initial track never reuse stale startup timing.
-        seededPlayback = null;
         position = pos;
-        duration = seed.Duration;
+        duration = trackedDuration;
         return true;
+    }
+
+    private void ResetTrackedPlayback()
+    {
+        trackedSongId = string.Empty;
+        trackedDuration = TimeSpan.Zero;
+        trackedAccumulatedPos = TimeSpan.Zero;
+        trackedAnchorUptimeMs = -1;
+        trackedIsPlaying = false;
+        trackedLastEventUptimeMs = -1;
+        pendingSoftPauseUptimeMs = -1;
+        smtcMismatchSinceUptimeMs = -1;
     }
 
     public void Initialize()
@@ -133,7 +207,7 @@ internal sealed class NetEasePlaybackLogReader
             offset = new FileInfo(path).Length;
             carry = [];
             CurrentMode = string.Empty;
-            seededPlayback = null;
+            ResetTrackedPlayback();
             SeedFromLogTail(path);
             initialized = true;
         }
@@ -176,7 +250,7 @@ internal sealed class NetEasePlaybackLogReader
                     // still compact, read from offset 0 so initial start/seek/mode
                     // lines written right after rotation are not dropped.
                     carry = [];
-                    seededPlayback = null;
+                    ResetTrackedPlayback();
                     if (length <= 4 * 1024 * 1024)
                     {
                         offset = 0;
@@ -247,6 +321,7 @@ internal sealed class NetEasePlaybackLogReader
 
             SeekEvent? latestSeek = null;
             PlaybackStartEvent? latestStart = null;
+            var nowUptime = Environment.TickCount64;
             foreach (var line in text.Split('\n'))
             {
                 if (line.Length == 0)
@@ -258,6 +333,8 @@ internal sealed class NetEasePlaybackLogReader
                 {
                     CurrentMode = mode;
                 }
+
+                ApplyTimelineLine(line, nowUptime);
 
                 var match = SeekRegex.Match(line);
                 if (match.Success
@@ -272,7 +349,6 @@ internal sealed class NetEasePlaybackLogReader
                 {
                     latestSeek = new SeekEvent(TimeSpan.FromSeconds(seconds), EventTimeOf(line));
                     latestStart = null;
-                    seededPlayback = null;
                     continue;
                 }
 
@@ -283,7 +359,6 @@ internal sealed class NetEasePlaybackLogReader
                     // duration that the client logs just before onPlayEnd.
                     latestStart = new PlaybackStartEvent(EventTimeOf(line), songId);
                     latestSeek = null;
-                    seededPlayback = null;
                 }
             }
 
@@ -334,15 +409,19 @@ internal sealed class NetEasePlaybackLogReader
             }
 
             // Scan backwards in 2 MB chunks (up to 10 MB total).
-            // The newest chunk (last 2 MB) also reconstructs the active track's
-            // real playback position (start + seeks + pauses + resumes) so initial
-            // plugin startup mid-song syncs the progress bar and lyrics immediately.
+            // Collect up to 3 chunks (6 MB) until we locate the latest track start
+            // so even a long paused session reconstructs exact playback position
+            // when replayed chronologically through ApplyTimelineLine.
             const int chunkSize = 2 * 1024 * 1024;
             const long maxScanBytes = 10L * 1024 * 1024;
+            const int maxTimelineChunks = 3;
             var remaining = Math.Min(stream.Length, maxScanBytes);
             var endPos = stream.Length;
             var buffer = new byte[chunkSize];
-            var isNewestChunk = true;
+            string[]? singleChunkLines = null;
+            var timelineChunkCount = 0;
+            long earliestTimelineStartPos = -1;
+            var foundTimelineStart = false;
 
             while (remaining > 0)
             {
@@ -369,10 +448,19 @@ internal sealed class NetEasePlaybackLogReader
                 var decoded = Decode(buffer.AsSpan(0, read));
                 var lines = decoded.Split('\n');
 
-                if (isNewestChunk)
+                if (!foundTimelineStart && timelineChunkCount < maxTimelineChunks)
                 {
-                    isNewestChunk = false;
-                    seededPlayback = ReconstructLatestPlayback(lines);
+                    timelineChunkCount++;
+                    earliestTimelineStartPos = startPos;
+                    singleChunkLines = timelineChunkCount == 1 ? lines : null;
+                    foreach (var line in lines)
+                    {
+                        if (TryParseStartLine(line, out _))
+                        {
+                            foundTimelineStart = true;
+                            break;
+                        }
+                    }
                 }
 
                 if (CurrentMode.Length == 0)
@@ -392,9 +480,9 @@ internal sealed class NetEasePlaybackLogReader
                     }
                 }
 
-                if (CurrentMode.Length > 0)
+                if (CurrentMode.Length > 0 && (foundTimelineStart || timelineChunkCount >= maxTimelineChunks))
                 {
-                    return;
+                    break;
                 }
 
                 if (startPos <= 0)
@@ -408,6 +496,73 @@ internal sealed class NetEasePlaybackLogReader
                 endPos -= advance;
                 remaining -= advance;
             }
+
+            var nowUptime = Environment.TickCount64;
+            if (singleChunkLines is not null)
+            {
+                foreach (var line in singleChunkLines)
+                {
+                    ApplyTimelineLine(line, nowUptime);
+                }
+            }
+            else if (earliestTimelineStartPos >= 0)
+            {
+                // Multi-chunk cold-start: read forward sequentially without overlap
+                // so no line is ever duplicated or split across chunk boundaries.
+                stream.Seek(earliestTimelineStartPos, SeekOrigin.Begin);
+                var replayCarry = Array.Empty<byte>();
+                while (stream.Position < stream.Length)
+                {
+                    var toRead = (int)Math.Min(stream.Length - stream.Position, chunkSize);
+                    var read = 0;
+                    while (read < toRead)
+                    {
+                        var n = stream.Read(buffer, read, toRead - read);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+
+                        read += n;
+                    }
+
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    var merged = new byte[replayCarry.Length + read];
+                    if (replayCarry.Length > 0)
+                    {
+                        Buffer.BlockCopy(replayCarry, 0, merged, 0, replayCarry.Length);
+                    }
+
+                    Buffer.BlockCopy(buffer, 0, merged, replayCarry.Length, read);
+
+                    var lastNewline = -1;
+                    for (var idx = merged.Length - 1; idx >= 0; idx--)
+                    {
+                        if (merged[idx] == EncodedNewline)
+                        {
+                            lastNewline = idx;
+                            break;
+                        }
+                    }
+
+                    if (lastNewline < 0)
+                    {
+                        replayCarry = merged.Length > 1024 * 1024 ? [] : merged;
+                        continue;
+                    }
+
+                    var replayText = Decode(merged.AsSpan(0, lastNewline));
+                    replayCarry = merged.AsSpan(lastNewline + 1).ToArray();
+                    foreach (var line in replayText.Split('\n'))
+                    {
+                        ApplyTimelineLine(line, nowUptime);
+                    }
+                }
+            }
         }
         catch
         {
@@ -415,120 +570,123 @@ internal sealed class NetEasePlaybackLogReader
         }
     }
 
-    private static SeededPlayback? ReconstructLatestPlayback(string[] lines)
+    private void ApplyTimelineLine(string line, long nowUptime)
     {
-        var nowUptime = Environment.TickCount64;
-        var activeSongId = string.Empty;
-        var activeDuration = TimeSpan.Zero;
-        var accumulatedPos = TimeSpan.Zero;
-        long anchorUptimeMs = -1;
-        var isPlaying = false;
-
-        foreach (var line in lines)
+        if (line.Length < 16)
         {
-            if (line.Length < 16)
+            return;
+        }
+
+        if (!TryParseUptimeMs(line, out var uptimeMs) || uptimeMs > nowUptime + 5_000)
+        {
+            return;
+        }
+
+        if (TryParseStartLine(line, out var startSongId))
+        {
+            trackedSongId = startSongId;
+            trackedAccumulatedPos = TimeSpan.Zero;
+            trackedAnchorUptimeMs = uptimeMs;
+            trackedIsPlaying = true;
+            trackedLastEventUptimeMs = uptimeMs;
+            pendingSoftPauseUptimeMs = -1;
+            smtcMismatchSinceUptimeMs = -1;
+            trackedDuration = TimeSpan.Zero;
+            var durMatch = DurationRegex.Match(line);
+            if (durMatch.Success
+                && long.TryParse(durMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var durMs)
+                && durMs > 0)
             {
-                continue;
+                trackedDuration = TimeSpan.FromMilliseconds(durMs);
             }
 
-            if (!TryParseUptimeMs(line, out var uptimeMs) || uptimeMs > nowUptime + 5_000)
+            return;
+        }
+
+        if (trackedSongId.Length == 0)
+        {
+            return;
+        }
+
+        if (line.Contains("setPlayingPosition", StringComparison.Ordinal))
+        {
+            var seekMatch = SeekRegex.Match(line);
+            if (seekMatch.Success
+                && double.TryParse(seekMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+                && double.IsFinite(seconds)
+                && seconds >= 0
+                && seconds <= 86_400)
             {
-                continue;
+                trackedAccumulatedPos = TimeSpan.FromSeconds(seconds);
+                trackedAnchorUptimeMs = uptimeMs;
+                trackedLastEventUptimeMs = uptimeMs;
+                pendingSoftPauseUptimeMs = -1;
             }
 
-            if (TryParseStartLine(line, out var startSongId))
+            return;
+        }
+
+        if (line.Contains("audio_player.cpp", StringComparison.Ordinal))
+        {
+            var pauseMatch = AudioPauseRegex.Match(line);
+            if (pauseMatch.Success)
             {
-                activeSongId = startSongId;
-                accumulatedPos = TimeSpan.Zero;
-                anchorUptimeMs = uptimeMs;
-                isPlaying = true;
-                activeDuration = TimeSpan.Zero;
-                var durMatch = DurationRegex.Match(line);
-                if (durMatch.Success && long.TryParse(durMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var durMs) && durMs > 0)
+                hasSeenAudioPlayerEvents = true;
+                pendingSoftPauseUptimeMs = -1;
+                if (string.Equals(pauseMatch.Groups[1].Value, trackedSongId, StringComparison.Ordinal))
                 {
-                    activeDuration = TimeSpan.FromMilliseconds(durMs);
-                }
-
-                continue;
-            }
-
-            if (activeSongId.Length == 0)
-            {
-                continue;
-            }
-
-            if (line.Contains("setPlayingPosition", StringComparison.Ordinal))
-            {
-                var seekMatch = SeekRegex.Match(line);
-                if (seekMatch.Success
-                    && double.TryParse(seekMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
-                    && double.IsFinite(seconds)
-                    && seconds >= 0)
-                {
-                    accumulatedPos = TimeSpan.FromSeconds(seconds);
-                    anchorUptimeMs = uptimeMs;
-                }
-
-                continue;
-            }
-
-            if (line.Contains("audio_player.cpp", StringComparison.Ordinal))
-            {
-                var pauseMatch = AudioPauseRegex.Match(line);
-                if (pauseMatch.Success && string.Equals(pauseMatch.Groups[1].Value, activeSongId, StringComparison.Ordinal))
-                {
-                    if (isPlaying && anchorUptimeMs > 0 && uptimeMs > anchorUptimeMs)
+                    if (trackedIsPlaying && trackedAnchorUptimeMs > 0 && uptimeMs > trackedAnchorUptimeMs)
                     {
-                        var deltaMs = uptimeMs - anchorUptimeMs;
+                        var deltaMs = uptimeMs - trackedAnchorUptimeMs;
                         if (deltaMs < 6L * 3600 * 1000)
                         {
-                            accumulatedPos += TimeSpan.FromMilliseconds(deltaMs);
+                            trackedAccumulatedPos += TimeSpan.FromMilliseconds(deltaMs);
                         }
                     }
 
-                    isPlaying = false;
-                    anchorUptimeMs = uptimeMs;
-                    continue;
+                    trackedIsPlaying = false;
+                    trackedAnchorUptimeMs = uptimeMs;
+                    trackedLastEventUptimeMs = uptimeMs;
+                    smtcMismatchSinceUptimeMs = -1;
                 }
 
-                var playMatch = AudioPlayRegex.Match(line);
-                if (playMatch.Success && string.Equals(playMatch.Groups[1].Value, activeSongId, StringComparison.Ordinal))
-                {
-                    if (!isPlaying)
-                    {
-                        isPlaying = true;
-                        anchorUptimeMs = uptimeMs;
-                    }
-
-                    continue;
-                }
+                return;
             }
-            else if (line.Contains("\"pause\"", StringComparison.Ordinal))
+
+            var playMatch = AudioPlayRegex.Match(line);
+            if (playMatch.Success)
             {
-                var pauseMatch = PlayingPauseRegex.Match(line);
-                if (pauseMatch.Success && string.Equals(pauseMatch.Groups[1].Value, activeSongId, StringComparison.Ordinal))
+                hasSeenAudioPlayerEvents = true;
+                pendingSoftPauseUptimeMs = -1;
+                if (string.Equals(playMatch.Groups[1].Value, trackedSongId, StringComparison.Ordinal))
                 {
-                    if (isPlaying && anchorUptimeMs > 0 && uptimeMs > anchorUptimeMs)
+                    if (!trackedIsPlaying)
                     {
-                        var deltaMs = uptimeMs - anchorUptimeMs;
-                        if (deltaMs < 6L * 3600 * 1000)
-                        {
-                            accumulatedPos += TimeSpan.FromMilliseconds(deltaMs);
-                        }
+                        trackedIsPlaying = true;
+                        trackedAnchorUptimeMs = uptimeMs;
+                        trackedLastEventUptimeMs = uptimeMs;
+                        smtcMismatchSinceUptimeMs = -1;
                     }
-
-                    isPlaying = false;
-                    anchorUptimeMs = uptimeMs;
                 }
+
+                return;
             }
         }
-
-        if (activeSongId.Length == 0 || anchorUptimeMs <= 0)
+        else if (line.Contains("\"pause\"", StringComparison.Ordinal))
         {
-            return null;
+            // NetEase 3.x logs JS "pause" ~600ms BEFORE DirectSound finishes its
+            // fade-out and logs audio_player.cpp Pause. Never freeze early here;
+            // only store a fallback timestamp for legacy builds that omit
+            // audio_player.cpp entries altogether.
+            var pauseMatch = PlayingPauseRegex.Match(line);
+            if (pauseMatch.Success
+                && string.Equals(pauseMatch.Groups[1].Value, trackedSongId, StringComparison.Ordinal)
+                && trackedIsPlaying
+                && pendingSoftPauseUptimeMs < 0)
+            {
+                pendingSoftPauseUptimeMs = uptimeMs;
+            }
         }
-
-        return new SeededPlayback(activeSongId, accumulatedPos, anchorUptimeMs, isPlaying, activeDuration);
     }
 
     private static bool TryParseUptimeMs(string line, out long uptimeMs)

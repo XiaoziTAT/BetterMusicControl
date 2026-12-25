@@ -560,6 +560,11 @@ internal sealed class AudioVolumeController
                 return processName.Contains("qqmusic");
             }
 
+            if (source.Contains("kugou"))
+            {
+                return processName.Contains("kugou");
+            }
+
             if (source.Contains("zunemusic"))
             {
                 return processName.Contains("mediaplayer") || processName.Contains("music.ui") || processName.Contains("zunemusic");

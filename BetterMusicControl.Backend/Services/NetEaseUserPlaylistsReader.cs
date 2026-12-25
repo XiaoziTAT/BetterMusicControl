@@ -21,6 +21,8 @@ namespace BetterMusicControl.Services;
 /// </summary>
 internal sealed class NetEaseUserPlaylistsReader : IDisposable
 {
+    private const int MaxHttpResponseBytes = 4 * 1024 * 1024;
+    private const int MaxPlaylistCoverBytes = 512 * 1024;
     private const int SqliteOpenReadOnly = 0x00000001;
     private const int SqliteOpenUri = 0x00000040;
     private const int SqliteRow = 100;
@@ -183,7 +185,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             using var resp = await httpClient.GetAsync(url, token).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
-                var body = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                var body = await ReadContentLimitedAsync(resp.Content, MaxHttpResponseBytes, token).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(body);
                 var root = doc.RootElement;
                 if (ReadInt(root, "code") == 200
@@ -420,7 +422,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                     continue;
                 }
 
-                var body = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                var body = await ReadContentLimitedAsync(resp.Content, MaxHttpResponseBytes, token).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(body);
                 if (doc.RootElement.TryGetProperty("songs", out var songsArr) && songsArr.ValueKind == JsonValueKind.Array)
                 {
@@ -470,7 +472,12 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             }
         }
 
-        return new PlaylistItem(id, name, string.Join(" / ", artistNames));
+        var availability = PlaylistItemAvailability.FromNetEaseTrack(el);
+        return new PlaylistItem(id, name, string.Join(" / ", artistNames))
+        {
+            IsPlayable = availability.IsPlayable,
+            AvailabilityReason = availability.Reason,
+        };
     }
 
     private static PlaylistSnapshot CloneWithCurrentIndex(
@@ -680,8 +687,9 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
         var thumbUrl = BuildThumbnailUrl(entry.CoverUrl);
         var localPath = GetCoverCachePath(thumbUrl);
-        if (!File.Exists(localPath))
+        if (!IsSupportedImageFile(localPath))
         {
+            TryDelete(localPath);
             QueueCoverDownload(thumbUrl, localPath);
         }
 
@@ -716,8 +724,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                     return;
                 }
 
-                var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
-                if (bytes.Length < 64 || bytes.Length > 512 * 1024)
+                var bytes = await ReadBytesLimitedAsync(response.Content, MaxPlaylistCoverBytes, token).ConfigureAwait(false);
+                if (bytes is null || bytes.Length < 64 || !LooksLikeImage(bytes))
                 {
                     return;
                 }
@@ -770,6 +778,93 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)))[..16];
         return Path.Combine(coverCacheDir, $"pl_{hash}.jpg");
+    }
+
+    private static async Task<string> ReadContentLimitedAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken token)
+    {
+        var bytes = await ReadBytesLimitedAsync(content, maxBytes, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("NetEase response exceeded the size limit.");
+        return Encoding.UTF8.GetString(bytes);
+    }
+
+    private static async Task<byte[]?> ReadBytesLimitedAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken token)
+    {
+        var contentLength = content.Headers.ContentLength;
+        if (contentLength.HasValue && contentLength.Value > maxBytes)
+        {
+            return null;
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[16 * 1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk, token).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return buffer.ToArray();
+            }
+
+            if (buffer.Length + read > maxBytes)
+            {
+                return null;
+            }
+
+            await buffer.WriteAsync(chunk.AsMemory(0, read), token).ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsSupportedImageFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            using var stream = File.OpenRead(path);
+            Span<byte> prefix = stackalloc byte[12];
+            var read = stream.Read(prefix);
+            return read >= 3 && LooksLikeImage(prefix[..read]);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool LooksLikeImage(ReadOnlySpan<byte> bytes) =>
+        (bytes.Length >= 8
+            && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71
+            && bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10)
+        || (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || (bytes.Length >= 12
+            && bytes[..4].SequenceEqual("RIFF"u8)
+            && bytes.Slice(8, 4).SequenceEqual("WEBP"u8))
+        || (bytes.Length >= 2 && bytes[0] == (byte)'B' && bytes[1] == (byte)'M')
+        || (bytes.Length >= 6
+            && (bytes[..6].SequenceEqual("GIF87a"u8) || bytes[..6].SequenceEqual("GIF89a"u8)));
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static string BuildThumbnailUrl(string coverUrl)
@@ -953,7 +1048,9 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     private static List<string> QueryColumnTexts(string dbPath, string sql)
     {
         var results = new List<string>();
-        var uri = "file:" + dbPath.Replace('\\', '/') + "?immutable=1";
+        // Build a real file URI so usernames or installation paths containing
+        // '#', '?' or spaces cannot change the SQLite URI semantics.
+        var uri = new Uri(dbPath, UriKind.Absolute).AbsoluteUri + "?immutable=1";
         var rc = sqlite3_open_v2(ToUtf8Z(uri), out var db, SqliteOpenReadOnly | SqliteOpenUri, IntPtr.Zero);
         if (rc != 0 || db == IntPtr.Zero)
         {
