@@ -9,7 +9,10 @@ if (Test-Path -LiteralPath $dist) {
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
 Write-Host 'Building BetterMusicControl (Release)...'
-& dotnet build $project -c Release
+# The release job is often run inside a game-plugin environment without
+# outbound NuGet access. Package restore still runs when needed, while the
+# vulnerability audit is disabled so a cached/offline build is deterministic.
+& dotnet build $project -c Release -p:NuGetAudit=false
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed (exit $LASTEXITCODE)."
 }
@@ -32,6 +35,23 @@ if (Test-Path -LiteralPath $iconPath) {
         $existing = $archive.GetEntry('images/icon.png')
         if ($existing) { $existing.Delete() }
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $iconPath, 'images/icon.png', [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+# Keep the upstream MIT notices and this project's license alongside the
+# adapted native QQ / KuGou reader code in the distributed package.
+foreach ($extraName in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    $extraPath = Join-Path $root $extraName
+    if (-not (Test-Path -LiteralPath $extraPath)) { continue }
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::Open($outZip, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $existing = $archive.GetEntry($extraName)
+        if ($existing) { $existing.Delete() }
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $extraPath, $extraName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
     } finally {
         $archive.Dispose()
     }
