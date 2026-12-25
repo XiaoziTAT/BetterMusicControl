@@ -12,7 +12,7 @@ using Dalamud.Plugin.Services;
 
 namespace BetterMusicControl;
 
-public sealed class Plugin : IDalamudPlugin
+public sealed class Plugin : IAsyncDalamudPlugin
 {
     private const string PrimaryCommand = "/music";
     private const string AliasCommand = "/bmc";
@@ -25,26 +25,30 @@ public sealed class Plugin : IDalamudPlugin
     public IFramework Framework { get; }
     public IPluginLog Log { get; }
 
-    public Configuration Config { get; }
+    public Configuration Config { get; private set; } = null!;
     public WindowSystem WindowSystem { get; } = new("BetterMusicControl");
     public float LayoutScale => Config.UiScale;
 
-    internal OverlayFontManager FontManager { get; }
-    internal OverlayVectorTextCache VectorTextCache { get; }
-    internal OverlayIconAtlas IconAtlas { get; }
-    internal GeminiSkinAssets SkinAssets { get; }
-    internal DeepSeekSkinAssets DeepSeekAssets { get; }
-    internal ClaudeSkinAssets ClaudeAssets { get; }
-    internal MusicOverlayWindow OverlayWindow { get; }
-    internal MusicPlaylistWindow PlaylistWindow { get; }
-    internal MusicConfigWindow ConfigWindow { get; }
+    internal OverlayFontManager FontManager { get; private set; } = null!;
+    internal OverlayVectorTextCache VectorTextCache { get; private set; } = null!;
+    internal OverlayIconAtlas IconAtlas { get; private set; } = null!;
+    internal GeminiSkinAssets SkinAssets { get; private set; } = null!;
+    internal DeepSeekSkinAssets DeepSeekAssets { get; private set; } = null!;
+    internal ClaudeSkinAssets ClaudeAssets { get; private set; } = null!;
+    internal MusicOverlayWindow OverlayWindow { get; private set; } = null!;
+    internal MusicPlaylistWindow PlaylistWindow { get; private set; } = null!;
+    internal MusicConfigWindow ConfigWindow { get; private set; } = null!;
 
-    private readonly BackendClient backend = null!;
-    private readonly RefreshPump refreshPump = null!;
-    private readonly string cacheDirectory;
-    private readonly int mainThreadId;
+    private BackendClient backend = null!;
+    private RefreshPump refreshPump = null!;
+    private string cacheDirectory = string.Empty;
+    private string? pluginDirectoryPath;
+    private int mainThreadId;
     private readonly ConcurrentQueue<Action> mainThreadActions = new();
+    private int disposedFlag;
     private volatile bool isDisposed;
+    private bool uiHooksRegistered;
+    private bool commandsRegistered;
 
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
@@ -80,8 +84,29 @@ public sealed class Plugin : IDalamudPlugin
     private float optimisticVolumePercent = -1f;
     private long optimisticVolumeUntilTick;
     private int volumeFeedbackVersion;
+    private readonly CancellationTokenSource quickLaunchCts = new();
+    private readonly TaskCompletionSource firstRefreshCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int quickLaunchInProgress;
+    private string quickLaunchStatus = string.Empty;
+    private long quickLaunchStatusUntilTick;
+    private int startupAutoLaunchScheduled;
+    private EmbeddedDependencies.DependencyRuntimeReport? dependencyReport;
+    private IReadOnlyList<EmbeddedDependencies.DependencySourceProbeResult>? sourceProbeResults;
+    private int dependencyCheckInProgress;
+    private int sourceProbeInProgress;
+    private string sourceProbeTimestamp = string.Empty;
 
     public MediaSnapshot Current => Volatile.Read(ref currentSnapshot);
+    public bool QuickLaunchInProgress => Volatile.Read(ref quickLaunchInProgress) != 0;
+    public string QuickLaunchStatus =>
+        Environment.TickCount64 < Volatile.Read(ref quickLaunchStatusUntilTick)
+            ? Volatile.Read(ref quickLaunchStatus)
+            : string.Empty;
+    internal EmbeddedDependencies.DependencyRuntimeReport? DependencyReport => Volatile.Read(ref dependencyReport);
+    internal IReadOnlyList<EmbeddedDependencies.DependencySourceProbeResult>? SourceProbeResults => Volatile.Read(ref sourceProbeResults);
+    internal bool DependencyCheckInProgress => Volatile.Read(ref dependencyCheckInProgress) != 0 || EmbeddedDependencies.IsOperationInProgress;
+    internal bool SourceProbeInProgress => Volatile.Read(ref sourceProbeInProgress) != 0;
+    internal string SourceProbeTimestamp => Volatile.Read(ref sourceProbeTimestamp);
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -99,75 +124,203 @@ public sealed class Plugin : IDalamudPlugin
         Condition = condition;
         Framework = framework;
         Log = log;
-        mainThreadId = Environment.CurrentManagedThreadId;
+    }
 
-        Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        Config.Normalize();
-        SaveConfig();
-
-        cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
-        Directory.CreateDirectory(cacheDirectory);
+    public async Task LoadAsync(CancellationToken cancellationToken)
+    {
+        string? pluginDirectory = null;
+        string? assetDirectory = null;
+        var notifiedDownload = 0;
+        BackendClient? preparedBackend = null;
+        byte[][]? preparedIconMasks = null;
 
         try
         {
-            var pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
-            EmbeddedDependencies.SetPluginDirectory(pluginDirectory);
-            backend = new BackendClient(cacheDirectory, pluginDirectory);
+            await Framework.Run(
+                () =>
+                {
+                    mainThreadId = Environment.CurrentManagedThreadId;
 
-            FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
-            FontManager.EnsureBuilt(Config);
-            VectorTextCache = new OverlayVectorTextCache(TextureProvider, PluginInterface.DalamudAssetDirectory.FullName);
-            IconAtlas = new OverlayIconAtlas(TextureProvider);
-            SkinAssets = new GeminiSkinAssets(TextureProvider);
-            DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
-            ClaudeAssets = new ClaudeSkinAssets(TextureProvider);
+                    var loadedConfig = PluginInterface.GetPluginConfig() as Configuration;
+                    var isNewOrMigrated = loadedConfig is null || loadedConfig.Version < 10;
+                    Config = loadedConfig ?? new Configuration();
+                    Config.Normalize();
+                    if (isNewOrMigrated)
+                    {
+                        SaveConfig();
+                    }
 
-            OverlayWindow = new MusicOverlayWindow(this);
-            PlaylistWindow = new MusicPlaylistWindow(this);
-            ConfigWindow = new MusicConfigWindow(this);
-            WindowSystem.AddWindow(OverlayWindow);
-            WindowSystem.AddWindow(PlaylistWindow);
-            WindowSystem.AddWindow(ConfigWindow);
+                    cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
+                    Directory.CreateDirectory(cacheDirectory);
 
-            ApplyUiVisibilityHooks();
-            OverlayWindow.ApplyOptions();
-            OverlayWindow.IsOpen = Config.OverlayEnabled;
+                    pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
+                    pluginDirectoryPath = pluginDirectory;
+                    assetDirectory = PluginInterface.DalamudAssetDirectory.FullName;
+                    var dependencyDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "dependencies");
+                    EmbeddedDependencies.SetDirectories(pluginDirectory, dependencyDirectory);
+                },
+                cancellationToken).ConfigureAwait(false);
 
-            Framework.Update += OnFrameworkUpdate;
-            PluginInterface.UiBuilder.Draw += DrawUi;
-            PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
-            PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
+            // Start non-blocking player discovery in the background immediately so
+            // rendering never touches Windows Registry or process enumeration.
+            PlayerLauncher.RequestBackgroundRefresh();
 
-            var cmdInfo = new CommandInfo(OnCommand)
+            // Keep network downloads, SHA-256 verification, 25 MB WinRT ALC loading,
+            // BackendClient/NetEase log/SQLite initialization, and icon mask rasterization
+            // completely off the FFXIV Framework thread so enabling the plugin causes zero freeze.
+            await EmbeddedDependencies.EnsureDependenciesAsync(
+                pluginDirectory,
+                onDownloadStarted: () =>
+                {
+                    if (Interlocked.Exchange(ref notifiedDownload, 1) == 0)
+                    {
+                        TryRunOnTick(() =>
+                            ChatGui.Print("BetterMusicControl: 首次启动正在下载并校验 WinRT 运行库，请稍候…"));
+                    }
+                },
+                logInfo: message => Log.Information(message),
+                logWarn: message => Log.Warning(message),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Preload WinRT assemblies + construct BackendClient & icon alpha masks off the game thread.
+            var maskTask = Task.Run(OverlayIconAtlas.PrepareMasterMasks, cancellationToken);
+            var backendTask = Task.Run(() =>
             {
-                HelpMessage = "音乐播放器控制命令\n"
-                    + "  - /music - 显示或隐藏悬浮窗\n"
-                    + "  - /music playpause | play | pause - 播放 / 暂停\n"
-                    + "  - /music next | prev - 下一曲 / 上一曲\n"
-                    + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
-                    + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
-                    + "  - /music config - 打开插件设置窗口",
-            };
-            CommandManager.AddHandler(PrimaryCommand, cmdInfo);
-            CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
-            {
-                HelpMessage = "同 /music：" + CommandParser.Usage,
-                ShowInHelp = false,
-            });
+                EmbeddedDependencies.PreloadSharedAssemblies(pluginDirectory);
+                var client = new BackendClient(cacheDirectory, pluginDirectory);
+                Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(pluginDirectory));
+                return client;
+            }, cancellationToken);
 
-            refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
-            refreshPump.Start();
+            await Task.WhenAll(maskTask, backendTask).ConfigureAwait(false);
+            preparedIconMasks = await maskTask.ConfigureAwait(false);
+            preparedBackend = await backendTask.ConfigureAwait(false);
+
+            if (Volatile.Read(ref notifiedDownload) != 0)
+            {
+                TryRunOnTick(() =>
+                    ChatGui.Print("BetterMusicControl: WinRT 运行库校验完成，正在加载界面。"));
+            }
+
+            await Framework.Run(
+                () =>
+                {
+                    if (isDisposed)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        backend = preparedBackend;
+                        preparedBackend = null;
+
+                        FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
+                        FontManager.EnsureBuilt(Config);
+                        VectorTextCache = new OverlayVectorTextCache(TextureProvider, assetDirectory ?? PluginInterface.DalamudAssetDirectory.FullName);
+                        IconAtlas = new OverlayIconAtlas(TextureProvider, preparedIconMasks);
+                        SkinAssets = new GeminiSkinAssets(TextureProvider);
+                        DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
+                        ClaudeAssets = new ClaudeSkinAssets(TextureProvider);
+
+                        OverlayWindow = new MusicOverlayWindow(this);
+                        PlaylistWindow = new MusicPlaylistWindow(this);
+                        ConfigWindow = new MusicConfigWindow(this);
+                        WindowSystem.AddWindow(OverlayWindow);
+                        WindowSystem.AddWindow(PlaylistWindow);
+                        WindowSystem.AddWindow(ConfigWindow);
+
+                        ApplyUiVisibilityHooks();
+                        OverlayWindow.ApplyOptions();
+                        OverlayWindow.IsOpen = Config.OverlayEnabled;
+
+                        Framework.Update += OnFrameworkUpdate;
+                        PluginInterface.UiBuilder.Draw += DrawUi;
+                        PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
+                        PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
+                        uiHooksRegistered = true;
+
+                        var cmdInfo = new CommandInfo(OnCommand)
+                        {
+                            HelpMessage = "音乐播放器控制命令\n"
+                                + "  - /music - 显示或隐藏悬浮窗\n"
+                                + "  - /music playpause | play | pause - 播放 / 暂停\n"
+                                + "  - /music next | prev - 下一曲 / 上一曲\n"
+                                + "  - /music seek <秒> - 跳转到指定进度（例：/music seek 60）\n"
+                                + "  - /music lock | hide - 锁定或隐藏悬浮窗\n"
+                                + "  - /music config - 打开插件设置窗口",
+                        };
+                        CommandManager.AddHandler(PrimaryCommand, cmdInfo);
+                        CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
+                        {
+                            HelpMessage = "同 /music：" + CommandParser.Usage,
+                            ShowInHelp = false,
+                        });
+                        commandsRegistered = true;
+
+                        refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
+                        refreshPump.Start();
+
+                        if (Config.QuickLaunchEnabled
+                            && Config.AutoLaunchPlayerOnStartup
+                            && Interlocked.Exchange(ref startupAutoLaunchScheduled, 1) == 0)
+                        {
+                            _ = RunStartupAutoLaunchCheckAsync(GetSafeQuickLaunchToken());
+                        }
+                    }
+                    catch
+                    {
+                        CleanupUiAndServicesOnCallerThread();
+                        throw;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            Dispose();
+            preparedBackend?.Dispose();
+            await DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            preparedBackend?.Dispose();
+            if (Volatile.Read(ref notifiedDownload) != 0)
+            {
+                var detail = ex.Message;
+                TryRunOnTick(() =>
+                    ChatGui.PrintError($"BetterMusicControl: 运行库准备失败 — {detail}"));
+            }
+
+            await DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
-        if (isDisposed)
+        CleanupUiAndServicesOnCallerThread();
+        var pump = Interlocked.Exchange(ref refreshPump!, null);
+        if (pump is not null)
+        {
+            pump.Cancel();
+            try
+            {
+                await pump.StopAsync().WaitAsync(TimeSpan.FromMilliseconds(600)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        Interlocked.Exchange(ref backend!, null)?.Dispose();
+    }
+
+    private void CleanupUiAndServicesOnCallerThread()
+    {
+        if (Interlocked.Exchange(ref disposedFlag, 1) != 0)
         {
             return;
         }
@@ -175,31 +328,49 @@ public sealed class Plugin : IDalamudPlugin
         isDisposed = true;
         Interlocked.Increment(ref generation);
         Interlocked.Increment(ref playlistLoadVersion);
+        Interlocked.Increment(ref userPlaylistsLoadVersion);
         CancelPlaybackVerification();
+        firstRefreshCompleted.TrySetResult();
+        try
+        {
+            quickLaunchCts.Cancel();
+            quickLaunchCts.Dispose();
+        }
+        catch
+        {
+        }
 
-        Framework.Update -= OnFrameworkUpdate;
-        PluginInterface.UiBuilder.Draw -= DrawUi;
-        PluginInterface.UiBuilder.OpenConfigUi -= OpenConfigUi;
-        PluginInterface.UiBuilder.OpenMainUi -= ToggleOverlayUi;
+        if (uiHooksRegistered)
+        {
+            uiHooksRegistered = false;
+            Framework.Update -= OnFrameworkUpdate;
+            PluginInterface.UiBuilder.Draw -= DrawUi;
+            PluginInterface.UiBuilder.OpenConfigUi -= OpenConfigUi;
+            PluginInterface.UiBuilder.OpenMainUi -= ToggleOverlayUi;
+        }
 
         while (mainThreadActions.TryDequeue(out _))
         {
         }
 
-        try
+        if (commandsRegistered)
         {
-            CommandManager.RemoveHandler(PrimaryCommand);
-        }
-        catch
-        {
-        }
+            commandsRegistered = false;
+            try
+            {
+                CommandManager.RemoveHandler(PrimaryCommand);
+            }
+            catch
+            {
+            }
 
-        try
-        {
-            CommandManager.RemoveHandler(AliasCommand);
-        }
-        catch
-        {
+            try
+            {
+                CommandManager.RemoveHandler(AliasCommand);
+            }
+            catch
+            {
+            }
         }
 
         WindowSystem.RemoveAllWindows();
@@ -208,19 +379,18 @@ public sealed class Plugin : IDalamudPlugin
         VectorTextCache?.Dispose();
         FontManager?.Dispose();
 
-        if (refreshPump is not null)
-        {
-            refreshPump.Cancel();
-            try
-            {
-                refreshPump.StopAsync().Wait(600);
-            }
-            catch
-            {
-            }
-        }
+        refreshPump?.Cancel();
+    }
 
-        backend?.Dispose();
+    private void TryRunOnTick(Action action)
+    {
+        try
+        {
+            _ = Framework.RunOnTick(action);
+        }
+        catch
+        {
+        }
     }
 
     private void OnFrameworkUpdate(IFramework _) => DrainMainThreadActions();
@@ -363,6 +533,273 @@ public sealed class Plugin : IDalamudPlugin
 
     public void ToggleConfigUi() => ConfigWindow.IsOpen = !ConfigWindow.IsOpen;
 
+    private CancellationToken GetSafeQuickLaunchToken()
+    {
+        if (isDisposed)
+        {
+            return new CancellationToken(canceled: true);
+        }
+
+        try
+        {
+            return quickLaunchCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return new CancellationToken(canceled: true);
+        }
+    }
+
+    internal ResolvedLaunchTarget ResolveQuickLaunchTarget(string? overrideKey = null) =>
+        PlayerLauncher.ResolveTarget(Config, overrideKey);
+
+    internal IReadOnlyList<ResolvedLaunchTarget> ResolveAllQuickLaunchTargets() =>
+        PlayerLauncher.ResolveAllTargets(Config);
+
+    public void InvalidateQuickLaunchCache() => PlayerLauncher.InvalidateCache();
+
+    public void PreviewConnectionAnimation()
+    {
+        if (!OverlayWindow.IsOpen)
+        {
+            SetOverlayVisible(true);
+        }
+
+        OverlayWindow.TriggerConnectionAnimationPreview();
+    }
+
+    internal void RefreshDependencyReportAsync(bool forceDiskRehash = true)
+    {
+        if (isDisposed || Interlocked.CompareExchange(ref dependencyCheckInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var fallbackDir = pluginDirectoryPath;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(fallbackDir, forceDiskRehash));
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Volatile.Write(ref dependencyCheckInProgress, 0);
+            }
+        });
+    }
+
+    internal void ProbeDownloadSourcesAsync()
+    {
+        if (isDisposed || Interlocked.CompareExchange(ref sourceProbeInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var token = GetSafeQuickLaunchToken();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var results = await EmbeddedDependencies.ProbeDownloadSourcesAsync(token).ConfigureAwait(false);
+                Volatile.Write(ref sourceProbeResults, results);
+                Volatile.Write(ref sourceProbeTimestamp, DateTime.Now.ToString("HH:mm:ss"));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "Download source probe failed");
+            }
+            finally
+            {
+                Volatile.Write(ref sourceProbeInProgress, 0);
+            }
+        });
+    }
+
+    internal void RepairDependenciesAsync()
+    {
+        if (isDisposed || Interlocked.CompareExchange(ref dependencyCheckInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var fallbackDir = pluginDirectoryPath;
+        var token = GetSafeQuickLaunchToken();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await EmbeddedDependencies.EnsureDependenciesAsync(
+                    fallbackDir,
+                    onDownloadStarted: () => Chat("BetterMusicControl: 正在下载并校验缺失的 WinRT 运行库…"),
+                    logInfo: msg => Log.Information(msg),
+                    logWarn: msg => Log.Warning(msg),
+                    cancellationToken: token,
+                    ensureDiskCache: true).ConfigureAwait(false);
+                Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(fallbackDir, forceDiskRehash: true));
+                Chat("BetterMusicControl: WinRT 运行库检查与校验完成。");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(fallbackDir, forceDiskRehash: true));
+                ChatError("BetterMusicControl: " + ex.Message);
+            }
+            finally
+            {
+                Volatile.Write(ref dependencyCheckInProgress, 0);
+            }
+        });
+    }
+
+    internal void OpenDependencyCacheFolder()
+    {
+        try
+        {
+            var dir = DependencyReport?.CacheDirectory;
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                dir = Path.Combine(PluginInterface.ConfigDirectory.FullName, "dependencies");
+            }
+
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = dir,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            ChatError("BetterMusicControl: 无法打开运行库目录 — " + ex.Message);
+        }
+    }
+
+    public async Task<bool> LaunchQuickPlayerAsync(string? overrideTargetKey = null, bool isStartupAutoLaunch = false)
+    {
+        if (isDisposed || !Config.QuickLaunchEnabled)
+        {
+            return false;
+        }
+
+        if (Interlocked.CompareExchange(ref quickLaunchInProgress, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        var token = GetSafeQuickLaunchToken();
+        try
+        {
+            var resolved = PlayerLauncher.ResolveTarget(Config, overrideTargetKey);
+            Volatile.Write(ref quickLaunchStatus, $"正在后台启动 {resolved.DisplayName}…");
+            Volatile.Write(ref quickLaunchStatusUntilTick, Environment.TickCount64 + 10_000);
+
+            var result = await PlayerLauncher.LaunchInBackgroundAsync(
+                Config,
+                overrideTargetKey,
+                logInfo: msg => Log.Information(msg),
+                logWarn: msg => Log.Warning(msg),
+                onRefreshHint: RequestRefresh,
+                cancellationToken: token).ConfigureAwait(false);
+
+            if (!result.Success)
+            {
+                Volatile.Write(ref quickLaunchStatusUntilTick, 0L);
+                ChatError("BetterMusicControl: " + result.Message);
+                return false;
+            }
+
+            if (isStartupAutoLaunch)
+            {
+                Chat($"BetterMusicControl: 未检测到运行中的音乐播放器，已在后台自动启动 {result.TargetDisplayName ?? resolved.DisplayName}。");
+            }
+            else
+            {
+                Chat("BetterMusicControl: " + result.Message);
+            }
+
+            // Wait briefly for the launched player to publish its SMTC session while pulsing refreshes.
+            var waitUntil = Environment.TickCount64 + 6_500;
+            while (!isDisposed && !token.IsCancellationRequested && Environment.TickCount64 < waitUntil)
+            {
+                if (Current.HasSession)
+                {
+                    break;
+                }
+
+                await Task.Delay(500, token).ConfigureAwait(false);
+                RequestRefresh();
+            }
+
+            Volatile.Write(ref quickLaunchStatusUntilTick, 0L);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref quickLaunchStatusUntilTick, 0L);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref quickLaunchStatusUntilTick, 0L);
+            Log.Warning(ex, "Quick launch player failed");
+            ChatError("BetterMusicControl: 启动播放器失败 — " + ex.Message);
+            return false;
+        }
+        finally
+        {
+            Volatile.Write(ref quickLaunchInProgress, 0);
+        }
+    }
+
+    private async Task RunStartupAutoLaunchCheckAsync(CancellationToken token)
+    {
+        try
+        {
+            // Wait for the initial SMTC poll so we never launch a duplicate player
+            // when a Windows media session is already active at plugin startup.
+            await Task.WhenAny(firstRefreshCompleted.Task, Task.Delay(2_200, token)).ConfigureAwait(false);
+            await Task.Delay(250, token).ConfigureAwait(false);
+
+            if (isDisposed
+                || token.IsCancellationRequested
+                || !Config.QuickLaunchEnabled
+                || !Config.AutoLaunchPlayerOnStartup)
+            {
+                return;
+            }
+
+            if (Current.HasSession)
+            {
+                Log.Information("[QuickLaunch] Startup auto-launch skipped: active media session already detected.");
+                return;
+            }
+
+            if (PlayerLauncher.IsAnyKnownPlayerRunning(Config))
+            {
+                Log.Information("[QuickLaunch] Startup auto-launch skipped: music player process already running.");
+                return;
+            }
+
+            await LaunchQuickPlayerAsync(overrideTargetKey: null, isStartupAutoLaunch: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "[QuickLaunch] Startup auto-launch check failed");
+        }
+    }
+
     public void ToggleOverlayUi()
     {
         if (OverlayWindow.IsOpen && Config.OverlayLocked)
@@ -387,7 +824,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.SavePluginConfig(Config);
     }
 
-    public void RequestRefresh() => refreshPump.Pulse();
+    public void RequestRefresh() => refreshPump?.Pulse();
 
     public void SetOverlayVisible(bool visible)
     {
@@ -483,13 +920,17 @@ public sealed class Plugin : IDalamudPlugin
             {
                 Volatile.Write(ref currentSnapshot, snapshot);
             }
+
+            firstRefreshCompleted.TrySetResult();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            firstRefreshCompleted.TrySetResult();
             throw;
         }
         catch (Exception exception)
         {
+            firstRefreshCompleted.TrySetResult();
             Log.Warning(exception, "Media refresh failed");
             if (expectedGeneration != Volatile.Read(ref generation))
             {

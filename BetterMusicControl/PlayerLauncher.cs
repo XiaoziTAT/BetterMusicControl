@@ -1,0 +1,1225 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using BetterMusicControl.Core;
+using Microsoft.Win32;
+
+namespace BetterMusicControl;
+
+internal sealed record QuickLaunchPreset(
+    string Key,
+    string DisplayName,
+    string ExeName,
+    string ProcessName,
+    string[] UriSchemes,
+    string[] UninstallKeywords,
+    string[] FallbackRelativePaths,
+    string ExtraSilentArgs = "");
+
+internal sealed record ResolvedLaunchTarget(
+    string Key,
+    string DisplayName,
+    string? ExecutablePath,
+    string? ProtocolUri,
+    string Arguments,
+    string? ProcessName,
+    bool IsCustomPath)
+{
+    public bool IsAvailable => !string.IsNullOrWhiteSpace(ExecutablePath) || !string.IsNullOrWhiteSpace(ProtocolUri);
+}
+
+internal readonly record struct LaunchPlayerResult(
+    bool Success,
+    string Message,
+    int? LaunchedProcessId = null,
+    string? TargetDisplayName = null);
+
+/// <summary>
+/// Discovers installed desktop music players (NetEase Cloud Music, QQ Music,
+/// KuGou, Spotify, Apple Music, or user-configured custom executables), checks
+/// whether any music player is already running, and launches a target player
+/// quietly in the background without stealing focus from FFXIV.
+/// </summary>
+internal static class PlayerLauncher
+{
+    public const string AutoKey = "auto";
+    public const string CustomKey = "custom";
+
+    public static readonly QuickLaunchPreset[] BuiltInPresets =
+    [
+        new(
+            Key: "netease",
+            DisplayName: "网易云音乐",
+            ExeName: "cloudmusic.exe",
+            ProcessName: "cloudmusic",
+            UriSchemes: ["orpheus"],
+            UninstallKeywords: ["网易云音乐", "CloudMusic", "NetEase Cloud Music"],
+            FallbackRelativePaths:
+            [
+                @"NetEase\CloudMusic\cloudmusic.exe",
+                @"CloudMusic\cloudmusic.exe",
+            ]),
+        new(
+            Key: "qqmusic",
+            DisplayName: "QQ 音乐",
+            ExeName: "QQMusic.exe",
+            ProcessName: "QQMusic",
+            UriSchemes: ["qqmusic", "Tencent.QQMusic"],
+            UninstallKeywords: ["QQ音乐", "QQ 音乐", "QQMusic"],
+            FallbackRelativePaths:
+            [
+                @"Tencent\QQMusic\QQMusic.exe",
+                @"QQMusic\QQMusic.exe",
+            ]),
+        new(
+            Key: "kugou",
+            DisplayName: "酷狗音乐",
+            ExeName: "KuGou.exe",
+            ProcessName: "KuGou",
+            UriSchemes: ["kugou"],
+            UninstallKeywords: ["酷狗音乐", "酷狗", "KuGou"],
+            FallbackRelativePaths:
+            [
+                @"KuGou\KGMusic\KuGou.exe",
+                @"KGMusic\KuGou.exe",
+            ]),
+        new(
+            Key: "spotify",
+            DisplayName: "Spotify",
+            ExeName: "Spotify.exe",
+            ProcessName: "Spotify",
+            UriSchemes: ["spotify"],
+            UninstallKeywords: ["Spotify"],
+            FallbackRelativePaths:
+            [
+                @"Spotify\Spotify.exe",
+            ],
+            ExtraSilentArgs: "--minimized"),
+        new(
+            Key: "applemusic",
+            DisplayName: "Apple Music",
+            ExeName: "AppleMusic.exe",
+            ProcessName: "AppleMusic",
+            UriSchemes: ["music", "itmss"],
+            UninstallKeywords: ["Apple Music"],
+            FallbackRelativePaths: []),
+    ];
+
+    // Known desktop music player process names checked before startup auto-launch
+    // so we never spawn a second player when one is already running (even paused).
+    private static readonly string[] KnownPlayerProcessNames =
+    [
+        "cloudmusic",
+        "QQMusic",
+        "KuGou",
+        "Spotify",
+        "AppleMusic",
+        "foobar2000",
+        "MusicBee",
+        "lx-music-desktop",
+        "YesPlayMusic",
+        "SaltPlayer",
+        "AIMP",
+        "kwmusic",
+    ];
+
+    private static readonly object CacheGate = new();
+    private static long cacheUpdatedTick;
+    private static int discoveryInFlight;
+    private static readonly Dictionary<string, (string? ExePath, string? ProtocolUri)> DiscoveryCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Populates the discovery cache for all built-in players on a background thread
+    /// so UI rendering (DrawOverlay / MusicConfigWindow) never touches Windows
+    /// Registry Uninstall keys or Process enumeration on the game render thread.
+    /// </summary>
+    public static void WarmupCacheSynchronously()
+    {
+        var results = new Dictionary<string, (string? ExePath, string? ProtocolUri)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var preset in BuiltInPresets)
+        {
+            results[preset.Key] = DiscoverBuiltInUncached(preset);
+        }
+
+        lock (CacheGate)
+        {
+            foreach (var pair in results)
+            {
+                DiscoveryCache[pair.Key] = pair.Value;
+            }
+
+            cacheUpdatedTick = Environment.TickCount64;
+        }
+    }
+
+    public static void RequestBackgroundRefresh()
+    {
+        if (Interlocked.CompareExchange(ref discoveryInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                WarmupCacheSynchronously();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Volatile.Write(ref discoveryInFlight, 0);
+            }
+        });
+    }
+
+    public static string NormalizeTargetKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return AutoKey;
+        }
+
+        var trimmed = key.Trim().ToLowerInvariant();
+        if (trimmed is AutoKey or CustomKey)
+        {
+            return trimmed;
+        }
+
+        return BuiltInPresets.Any(p => string.Equals(p.Key, trimmed, StringComparison.OrdinalIgnoreCase))
+            ? trimmed
+            : AutoKey;
+    }
+
+    public static string GetOptionLabel(string? key)
+    {
+        var normalized = NormalizeTargetKey(key);
+        if (normalized == AutoKey)
+        {
+            return "自动选择（跟随优先播放器 / 本机已安装）";
+        }
+
+        if (normalized == CustomKey)
+        {
+            return "自定义播放器（手动指定程序路径）";
+        }
+
+        return BuiltInPresets.First(p => p.Key == normalized).DisplayName;
+    }
+
+    public static string GetShortDisplayName(string? key, Configuration config)
+    {
+        var resolved = ResolveTarget(config, key);
+        return resolved.DisplayName;
+    }
+
+    public static void InvalidateCache()
+    {
+        lock (CacheGate)
+        {
+            cacheUpdatedTick = 0;
+            DiscoveryCache.Clear();
+        }
+
+        RequestBackgroundRefresh();
+    }
+
+    public static ResolvedLaunchTarget ResolveTarget(Configuration config, string? overrideKey = null, bool allowSyncScan = false)
+    {
+        var key = NormalizeTargetKey(overrideKey ?? config.QuickLaunchPlayer);
+
+        if (key == AutoKey)
+        {
+            // 1. Follow explicit PreferredPlayer if the user picked one.
+            var pref = PlayerOptions.Normalize(config.PreferredPlayer);
+            if (pref is not (PlayerOptions.Auto or PlayerOptions.Current))
+            {
+                var preferredResolved = ResolveBuiltInTarget(pref, config, allowSyncScan);
+                if (preferredResolved is not null)
+                {
+                    return preferredResolved;
+                }
+            }
+
+            // 2. Otherwise pick the first installed built-in player on this PC.
+            foreach (var preset in BuiltInPresets)
+            {
+                var candidate = ResolveBuiltInTarget(preset.Key, config, allowSyncScan);
+                if (candidate is { IsAvailable: true })
+                {
+                    return candidate;
+                }
+            }
+
+            // 3. Fall back to custom path if configured.
+            if (!string.IsNullOrWhiteSpace(config.QuickLaunchCustomPath))
+            {
+                return ResolveCustomTarget(config);
+            }
+
+            // 4. Last resort: report NetEase (unavailable) so the UI shows a clear label.
+            return ResolveBuiltInTarget("netease", config, allowSyncScan)!;
+        }
+
+        if (key == CustomKey)
+        {
+            return ResolveCustomTarget(config);
+        }
+
+        return ResolveBuiltInTarget(key, config, allowSyncScan) ?? ResolveCustomTarget(config);
+    }
+
+    public static IReadOnlyList<ResolvedLaunchTarget> ResolveAllTargets(Configuration config, bool allowSyncScan = false)
+    {
+        var list = new List<ResolvedLaunchTarget>(BuiltInPresets.Length + 1);
+        foreach (var preset in BuiltInPresets)
+        {
+            var resolved = ResolveBuiltInTarget(preset.Key, config, allowSyncScan);
+            if (resolved is not null)
+            {
+                list.Add(resolved);
+            }
+        }
+
+        var custom = ResolveCustomTarget(config);
+        if (custom.IsAvailable || string.Equals(config.QuickLaunchPlayer, CustomKey, StringComparison.OrdinalIgnoreCase))
+        {
+            list.Add(custom);
+        }
+
+        return list;
+    }
+
+    public static bool IsAnyKnownPlayerRunning(Configuration config)
+    {
+        var extraNames = new HashSet<string>(KnownPlayerProcessNames, StringComparer.OrdinalIgnoreCase);
+        TryAddProcessNameFromPath(extraNames, config.QuickLaunchCustomPath);
+        if (config.QuickLaunchPlayerPaths is not null)
+        {
+            foreach (var path in config.QuickLaunchPlayerPaths.Values)
+            {
+                TryAddProcessNameFromPath(extraNames, path);
+            }
+        }
+
+        return IsAnyProcessNameRunning(extraNames);
+    }
+
+    public static bool IsTargetPlayerRunning(ResolvedLaunchTarget target)
+    {
+        if (string.IsNullOrWhiteSpace(target.ProcessName))
+        {
+            return false;
+        }
+
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { target.ProcessName };
+        return IsAnyProcessNameRunning(set);
+    }
+
+    public static async Task<LaunchPlayerResult> LaunchInBackgroundAsync(
+        Configuration config,
+        string? overrideTargetKey = null,
+        Action<string>? logInfo = null,
+        Action<string>? logWarn = null,
+        Action? onRefreshHint = null,
+        CancellationToken cancellationToken = default)
+    {
+        var target = ResolveTarget(config, overrideTargetKey, allowSyncScan: true);
+        if (!target.IsAvailable)
+        {
+            return new LaunchPlayerResult(
+                false,
+                $"未找到「{target.DisplayName}」的安装路径，请在「设置 → 播放器与状态」中手动指定 .exe 程序路径。",
+                TargetDisplayName: target.DisplayName);
+        }
+
+        if (IsTargetPlayerRunning(target))
+        {
+            onRefreshHint?.Invoke();
+            return new LaunchPlayerResult(
+                true,
+                $"{target.DisplayName} 已在后台运行，正在刷新连接（若仍未连接，请在播放器中播放歌曲并确认已开启系统媒体控制 SMTC）。",
+                TargetDisplayName: target.DisplayName);
+        }
+
+        var prevForeground = GetForegroundWindow();
+        var gameProcessId = Environment.ProcessId;
+        var existingWindows = SnapshotVisibleTopLevelWindows(target.ProcessName);
+
+        int? launchedPid = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(target.ExecutablePath) && File.Exists(target.ExecutablePath))
+            {
+                logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} in background: {target.ExecutablePath}");
+                launchedPid = StartProcessMinimizedNoActivate(
+                    target.ExecutablePath,
+                    target.Arguments,
+                    logWarn);
+            }
+            else if (!string.IsNullOrWhiteSpace(target.ProtocolUri))
+            {
+                logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} via URI: {target.ProtocolUri}");
+                using var proc = Process.Start(new ProcessStartInfo
+                {
+                    FileName = target.ProtocolUri,
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Minimized,
+                });
+                launchedPid = proc?.Id;
+            }
+            else
+            {
+                return new LaunchPlayerResult(
+                    false,
+                    $"无法启动「{target.DisplayName}」：程序文件不存在。",
+                    TargetDisplayName: target.DisplayName);
+            }
+        }
+        catch (Exception ex)
+        {
+            logWarn?.Invoke($"[QuickLaunch] Failed to launch {target.DisplayName}: {ex.Message}");
+            return new LaunchPlayerResult(
+                false,
+                $"启动「{target.DisplayName}」失败：{ex.Message}",
+                TargetDisplayName: target.DisplayName);
+        }
+
+        // Start a strictly time-bounded background window monitor so Electron/CEF/custom-skin
+        // music players that ignore STARTUPINFO.SW_SHOWMINNOACTIVE are minimized cleanly on
+        // their first appearance without stealing focus from FFXIV.
+        _ = TameNewlyLaunchedWindowAsync(
+            launchedPid,
+            target.ProcessName,
+            existingWindows,
+            prevForeground,
+            gameProcessId,
+            onRefreshHint,
+            cancellationToken);
+
+        await Task.Yield();
+        return new LaunchPlayerResult(
+            true,
+            $"已在后台启动 {target.DisplayName}，正在等待媒体会话连接…",
+            launchedPid,
+            target.DisplayName);
+    }
+
+    private static ResolvedLaunchTarget? ResolveBuiltInTarget(string key, Configuration config, bool allowSyncScan)
+    {
+        var preset = BuiltInPresets.FirstOrDefault(p => string.Equals(p.Key, key, StringComparison.OrdinalIgnoreCase));
+        if (preset is null)
+        {
+            return null;
+        }
+
+        // Respect per-preset manual path override if configured and valid.
+        if (config.QuickLaunchPlayerPaths is not null
+            && config.QuickLaunchPlayerPaths.TryGetValue(preset.Key, out var manualPath)
+            && !string.IsNullOrWhiteSpace(manualPath))
+        {
+            var cleaned = NormalizeExecutablePath(manualPath);
+            if (!string.IsNullOrWhiteSpace(cleaned) && File.Exists(cleaned))
+            {
+                var procName = Path.GetFileNameWithoutExtension(cleaned);
+                return new ResolvedLaunchTarget(
+                    preset.Key,
+                    preset.DisplayName,
+                    cleaned,
+                    ProtocolUri: null,
+                    Arguments: preset.ExtraSilentArgs,
+                    ProcessName: string.IsNullOrWhiteSpace(procName) ? preset.ProcessName : procName,
+                    IsCustomPath: true);
+            }
+        }
+
+        var (exePath, protocolUri) = GetOrDiscoverBuiltIn(preset, allowSyncScan);
+        return new ResolvedLaunchTarget(
+            preset.Key,
+            preset.DisplayName,
+            exePath,
+            protocolUri,
+            Arguments: preset.ExtraSilentArgs,
+            ProcessName: preset.ProcessName,
+            IsCustomPath: false);
+    }
+
+    private static ResolvedLaunchTarget ResolveCustomTarget(Configuration config)
+    {
+        var cleaned = NormalizeExecutablePath(config.QuickLaunchCustomPath);
+        var valid = !string.IsNullOrWhiteSpace(cleaned)
+            && cleaned.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(cleaned);
+        var name = valid ? Path.GetFileNameWithoutExtension(cleaned) : string.Empty;
+        var displayName = string.IsNullOrWhiteSpace(name) ? "自定义播放器" : name;
+        return new ResolvedLaunchTarget(
+            CustomKey,
+            displayName,
+            valid ? cleaned : null,
+            ProtocolUri: null,
+            Arguments: config.QuickLaunchCustomArgs ?? string.Empty,
+            ProcessName: string.IsNullOrWhiteSpace(name) ? null : name,
+            IsCustomPath: true);
+    }
+
+    private static (string? ExePath, string? ProtocolUri) GetOrDiscoverBuiltIn(QuickLaunchPreset preset, bool allowSyncScan)
+    {
+        var now = Environment.TickCount64;
+        (string? ExePath, string? ProtocolUri) cached = default;
+        var hasCached = false;
+        var isFresh = false;
+        lock (CacheGate)
+        {
+            hasCached = DiscoveryCache.TryGetValue(preset.Key, out cached);
+            isFresh = hasCached && cacheUpdatedTick != 0 && now - cacheUpdatedTick < 30_000;
+        }
+
+        if (isFresh)
+        {
+            return cached;
+        }
+
+        if (!allowSyncScan)
+        {
+            RequestBackgroundRefresh();
+            return hasCached ? cached : (null, null);
+        }
+
+        var discovered = DiscoverBuiltInUncached(preset);
+        lock (CacheGate)
+        {
+            DiscoveryCache[preset.Key] = discovered;
+            cacheUpdatedTick = now;
+        }
+
+        return discovered;
+    }
+
+    private static (string? ExePath, string? ProtocolUri) DiscoverBuiltInUncached(QuickLaunchPreset preset)
+    {
+        // 1. Running process (fast, 100% accurate if already open).
+        var fromRunning = TryFindFromRunningProcess(preset.ProcessName);
+        if (fromRunning is not null)
+        {
+            return (fromRunning, null);
+        }
+
+        // 2. Windows App Paths registry.
+        var fromAppPaths = TryFindFromAppPaths(preset.ExeName);
+        if (fromAppPaths is not null)
+        {
+            return (fromAppPaths, null);
+        }
+
+        // 3. Registered URI scheme shell\open\command (e.g. orpheus://, kugou://, qqmusic://, spotify:).
+        string? registeredScheme = null;
+        foreach (var scheme in preset.UriSchemes)
+        {
+            var command = TryReadProtocolCommand(scheme);
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                continue;
+            }
+
+            registeredScheme ??= scheme + ":";
+            var parsedExe = ExtractExecutablePathFromCommand(command);
+            if (!string.IsNullOrWhiteSpace(parsedExe) && File.Exists(parsedExe))
+            {
+                return (parsedExe, null);
+            }
+        }
+
+        // 4. Uninstall registry entries (DisplayIcon / InstallLocation / UninstallString).
+        var fromUninstall = TryFindFromUninstallRegistry(preset);
+        if (fromUninstall is not null)
+        {
+            return (fromUninstall, null);
+        }
+
+        // 5. Well-known local install directories.
+        var fromCommon = TryFindFromCommonDirectories(preset.FallbackRelativePaths);
+        if (fromCommon is not null)
+        {
+            return (fromCommon, null);
+        }
+
+        // 6. Store / URI protocol fallback (e.g., Microsoft Store Spotify / Apple Music).
+        if (registeredScheme is not null)
+        {
+            return (null, registeredScheme);
+        }
+
+        return (null, null);
+    }
+
+    private static string? TryFindFromRunningProcess(string processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+        {
+            return null;
+        }
+
+        Process[] processes;
+        try
+        {
+            processes = Process.GetProcessesByName(processName);
+        }
+        catch
+        {
+            return null;
+        }
+
+        try
+        {
+            foreach (var p in processes)
+            {
+                try
+                {
+                    var path = p.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                    {
+                        return path;
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            foreach (var p in processes)
+            {
+                try { p.Dispose(); } catch { }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryFindFromAppPaths(string exeName)
+    {
+        if (string.IsNullOrWhiteSpace(exeName))
+        {
+            return null;
+        }
+
+        var subKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName;
+        foreach (var (hive, view) in new[]
+        {
+            (RegistryHive.CurrentUser, RegistryView.Default),
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+        })
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var key = baseKey.OpenSubKey(subKey);
+                var raw = key?.GetValue(null) as string;
+                var parsed = ExtractExecutablePathFromCommand(raw);
+                if (!string.IsNullOrWhiteSpace(parsed) && File.Exists(parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryReadProtocolCommand(string scheme)
+    {
+        var subKey = $@"SOFTWARE\Classes\{scheme}\shell\open\command";
+        foreach (var (hive, view) in new[]
+        {
+            (RegistryHive.CurrentUser, RegistryView.Default),
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+        })
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var key = baseKey.OpenSubKey(subKey);
+                var raw = key?.GetValue(null) as string;
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    return raw;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryFindFromUninstallRegistry(QuickLaunchPreset preset)
+    {
+        const string uninstallPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        foreach (var (hive, view) in new[]
+        {
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+            (RegistryHive.CurrentUser, RegistryView.Default),
+        })
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var uninstallRoot = baseKey.OpenSubKey(uninstallPath);
+                if (uninstallRoot is null)
+                {
+                    continue;
+                }
+
+                foreach (var subName in uninstallRoot.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var entry = uninstallRoot.OpenSubKey(subName);
+                        if (entry is null)
+                        {
+                            continue;
+                        }
+
+                        var displayName = entry.GetValue("DisplayName") as string ?? string.Empty;
+                        var matches = preset.UninstallKeywords.Any(kw =>
+                            displayName.Contains(kw, StringComparison.OrdinalIgnoreCase)
+                            || subName.Contains(kw, StringComparison.OrdinalIgnoreCase));
+                        if (!matches)
+                        {
+                            continue;
+                        }
+
+                        var displayIcon = ExtractExecutablePathFromCommand(entry.GetValue("DisplayIcon") as string);
+                        if (!string.IsNullOrWhiteSpace(displayIcon)
+                            && string.Equals(Path.GetFileName(displayIcon), preset.ExeName, StringComparison.OrdinalIgnoreCase)
+                            && File.Exists(displayIcon))
+                        {
+                            return displayIcon;
+                        }
+
+                        var installLoc = NormalizeExecutablePath(entry.GetValue("InstallLocation") as string);
+                        if (!string.IsNullOrWhiteSpace(installLoc))
+                        {
+                            var candidate = Path.Combine(installLoc, preset.ExeName);
+                            if (File.Exists(candidate))
+                            {
+                                return candidate;
+                            }
+                        }
+
+                        var uninstallCmd = ExtractExecutablePathFromCommand(entry.GetValue("UninstallString") as string);
+                        if (!string.IsNullOrWhiteSpace(uninstallCmd))
+                        {
+                            var uninstallDir = Path.GetDirectoryName(uninstallCmd);
+                            if (!string.IsNullOrWhiteSpace(uninstallDir))
+                            {
+                                var candidate = Path.Combine(uninstallDir, preset.ExeName);
+                                if (File.Exists(candidate))
+                                {
+                                    return candidate;
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryFindFromCommonDirectories(string[] relativePaths)
+    {
+        if (relativePaths.Length == 0)
+        {
+            return null;
+        }
+
+        var roots = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        };
+
+        foreach (var root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            foreach (var rel in relativePaths)
+            {
+                var candidate = Path.Combine(root, rel);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Extracts a clean .exe path from Windows registry command lines, including
+    /// quoted commands without trailing spaces (e.g. "D:\App\CloudMusic\cloudmusic.exe"--webcmd="%1")
+    /// and DisplayIcon strings with icon indices (e.g. "D:\App\QQMusic\QQMusic.exe",0).
+    /// </summary>
+    internal static string? ExtractExecutablePathFromCommand(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+
+        // Quoted executable path at start: "C:\Path With Spaces\app.exe"...
+        if (trimmed.StartsWith('"'))
+        {
+            var endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote > 1)
+            {
+                var inner = trimmed.Substring(1, endQuote - 1).Trim();
+                return StripIconIndex(inner);
+            }
+        }
+
+        // Unquoted path containing ".exe"
+        var exeIdx = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        if (exeIdx >= 0)
+        {
+            var candidate = trimmed.Substring(0, exeIdx + 4).Trim().Trim('"', '\'');
+            return StripIconIndex(candidate);
+        }
+
+        return StripIconIndex(trimmed.Trim('"', '\''));
+    }
+
+    private static string? StripIconIndex(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        var comma = path.LastIndexOf(',');
+        if (comma > 0 && comma < path.Length - 1)
+        {
+            var suffix = path[(comma + 1)..].Trim();
+            if (int.TryParse(suffix, out _))
+            {
+                path = path[..comma].Trim();
+            }
+        }
+
+        return Environment.ExpandEnvironmentVariables(path).Trim().Trim('"', '\'');
+    }
+
+    internal static string NormalizeExecutablePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        return Environment.ExpandEnvironmentVariables(path).Trim().Trim('"', '\'').Trim();
+    }
+
+    private static void TryAddProcessNameFromPath(HashSet<string> target, string? path)
+    {
+        var cleaned = NormalizeExecutablePath(path);
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(cleaned);
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            target.Add(name);
+        }
+    }
+
+    private static bool IsAnyProcessNameRunning(HashSet<string> processNames)
+    {
+        if (processNames.Count == 0)
+        {
+            return false;
+        }
+
+        Process[] all;
+        try
+        {
+            all = Process.GetProcesses();
+        }
+        catch
+        {
+            return false;
+        }
+
+        var found = false;
+        try
+        {
+            foreach (var proc in all)
+            {
+                if (found)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (processNames.Contains(proc.ProcessName))
+                    {
+                        found = true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        finally
+        {
+            foreach (var proc in all)
+            {
+                try { proc.Dispose(); } catch { }
+            }
+        }
+
+        return found;
+    }
+
+    private static int? StartProcessMinimizedNoActivate(string exePath, string arguments, Action<string>? logWarn)
+    {
+        var workingDir = Path.GetDirectoryName(exePath);
+        var commandLine = string.IsNullOrWhiteSpace(arguments)
+            ? $"\"{exePath}\""
+            : $"\"{exePath}\" {arguments}";
+
+        var startup = new STARTUPINFO
+        {
+            cb = Marshal.SizeOf<STARTUPINFO>(),
+            dwFlags = STARTF_USESHOWWINDOW,
+            wShowWindow = SW_SHOWMINNOACTIVE,
+        };
+
+        var cmdBuilder = new StringBuilder(commandLine);
+        if (CreateProcessW(
+            exePath,
+            cmdBuilder,
+            nint.Zero,
+            nint.Zero,
+            bInheritHandles: false,
+            dwCreationFlags: 0,
+            nint.Zero,
+            workingDir,
+            ref startup,
+            out var procInfo))
+        {
+            var pid = (int)procInfo.dwProcessId;
+            if (procInfo.hThread != nint.Zero) CloseHandle(procInfo.hThread);
+            if (procInfo.hProcess != nint.Zero) CloseHandle(procInfo.hProcess);
+            return pid;
+        }
+
+        var lastError = Marshal.GetLastWin32Error();
+        logWarn?.Invoke($"[QuickLaunch] CreateProcessW returned Win32 error {lastError}, falling back to ShellExecute.");
+
+        using var fallback = Process.Start(new ProcessStartInfo
+        {
+            FileName = exePath,
+            Arguments = arguments,
+            WorkingDirectory = string.IsNullOrWhiteSpace(workingDir) ? string.Empty : workingDir,
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Minimized,
+        });
+        return fallback?.Id;
+    }
+
+    private static async Task TameNewlyLaunchedWindowAsync(
+        int? launchedPid,
+        string? processName,
+        HashSet<nint> preExistingWindows,
+        nint prevForegroundHwnd,
+        int gameProcessId,
+        Action? onRefreshHint,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var startedAt = Environment.TickCount64;
+            var deadline = startedAt + 7_500;
+            long settleUntil = 0;
+            var minimizedHandles = new HashSet<nint>();
+            var nextRefreshHint = startedAt + 1_500;
+
+            while (!cancellationToken.IsCancellationRequested && Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(110, cancellationToken).ConfigureAwait(false);
+                var now = Environment.TickCount64;
+
+                if (now >= nextRefreshHint)
+                {
+                    onRefreshHint?.Invoke();
+                    nextRefreshHint = now + 1_500;
+                }
+
+                var candidatePids = CollectMatchingPids(launchedPid, processName);
+                if (candidatePids.Count == 0)
+                {
+                    continue;
+                }
+
+                var newlyVisible = FindVisibleMainWindows(candidatePids, preExistingWindows);
+                var minimizedAnyThisTick = false;
+                foreach (var hwnd in newlyVisible)
+                {
+                    if (!minimizedHandles.Add(hwnd))
+                    {
+                        continue;
+                    }
+
+                    ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+                    minimizedAnyThisTick = true;
+                }
+
+                // If the launched player briefly grabbed foreground focus away from FFXIV,
+                // restore focus back to our game window immediately.
+                var currentFg = GetForegroundWindow();
+                if (currentFg != nint.Zero && currentFg != prevForegroundHwnd)
+                {
+                    GetWindowThreadProcessId(currentFg, out var fgPid);
+                    if (candidatePids.Contains((int)fgPid)
+                        && prevForegroundHwnd != nint.Zero
+                        && IsWindow(prevForegroundHwnd))
+                    {
+                        GetWindowThreadProcessId(prevForegroundHwnd, out var prevPid);
+                        if ((int)prevPid == gameProcessId)
+                        {
+                            SetForegroundWindow(prevForegroundHwnd);
+                        }
+                    }
+                }
+
+                if (minimizedAnyThisTick)
+                {
+                    // Allow a brief 1.4s settle window in case a splash screen closes
+                    // and the player's real main window opens immediately after, then stop
+                    // monitoring so later manual Alt-Tab restores are never disturbed.
+                    settleUntil = Math.Max(settleUntil, now + 1_400);
+                }
+
+                if (settleUntil > 0 && now >= settleUntil)
+                {
+                    break;
+                }
+            }
+
+            onRefreshHint?.Invoke();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private static HashSet<nint> SnapshotVisibleTopLevelWindows(string? processName)
+    {
+        var pids = CollectMatchingPids(null, processName);
+        return pids.Count == 0 ? [] : FindVisibleMainWindows(pids, preExisting: null);
+    }
+
+    private static HashSet<int> CollectMatchingPids(int? launchedPid, string? processName)
+    {
+        var result = new HashSet<int>();
+        if (launchedPid is > 0)
+        {
+            result.Add(launchedPid.Value);
+        }
+
+        if (string.IsNullOrWhiteSpace(processName))
+        {
+            return result;
+        }
+
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName(processName);
+        }
+        catch
+        {
+            return result;
+        }
+
+        try
+        {
+            foreach (var p in procs)
+            {
+                try { result.Add(p.Id); } catch { }
+            }
+        }
+        finally
+        {
+            foreach (var p in procs)
+            {
+                try { p.Dispose(); } catch { }
+            }
+        }
+
+        return result;
+    }
+
+    private static HashSet<nint> FindVisibleMainWindows(HashSet<int> pids, HashSet<nint>? preExisting)
+    {
+        var found = new HashSet<nint>();
+        EnumWindows(
+            (hwnd, _) =>
+            {
+                if (preExisting is not null && preExisting.Contains(hwnd))
+                {
+                    return true;
+                }
+
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+                {
+                    return true;
+                }
+
+                GetWindowThreadProcessId(hwnd, out var pid);
+                if (!pids.Contains((int)pid))
+                {
+                    return true;
+                }
+
+                // Skip tiny tray/tooltip/message helper windows.
+                if (GetWindowRect(hwnd, out var rect))
+                {
+                    var w = rect.Right - rect.Left;
+                    var h = rect.Bottom - rect.Top;
+                    if (w < 160 || h < 100)
+                    {
+                        return true;
+                    }
+                }
+
+                found.Add(hwnd);
+                return true;
+            },
+            nint.Zero);
+        return found;
+    }
+
+    private const int STARTF_USESHOWWINDOW = 0x00000001;
+    private const short SW_SHOWMINNOACTIVE = 7;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string? lpReserved;
+        public string? lpDesktop;
+        public string? lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public nint lpReserved2;
+        public nint hStdInput;
+        public nint hStdOutput;
+        public nint hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public nint hProcess;
+        public nint hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private delegate bool EnumWindowsProc(nint hWnd, nint lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string? lpApplicationName,
+        StringBuilder? lpCommandLine,
+        nint lpProcessAttributes,
+        nint lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        nint lpEnvironment,
+        string? lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(nint hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
+}

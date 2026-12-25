@@ -25,9 +25,15 @@ public enum OverlayLyricMode
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 9;
+    public int Version { get; set; } = 10;
 
     public string PreferredPlayer { get; set; } = PlayerOptions.Auto;
+    public bool QuickLaunchEnabled { get; set; } = true;
+    public string QuickLaunchPlayer { get; set; } = PlayerLauncher.AutoKey;
+    public bool AutoLaunchPlayerOnStartup { get; set; }
+    public string QuickLaunchCustomPath { get; set; } = string.Empty;
+    public string QuickLaunchCustomArgs { get; set; } = string.Empty;
+    public Dictionary<string, string> QuickLaunchPlayerPaths { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool OverlayEnabled { get; set; } = true;
     public bool OverlayLocked { get; set; }
     public OverlayThemeStyle ThemeStyle { get; set; } = OverlayThemeStyle.Light;
@@ -164,7 +170,35 @@ public sealed class Configuration : IPluginConfiguration
             PlaylistSidebarOpen = true;
         }
 
+        if (Version < 10)
+        {
+            Version = 10;
+            QuickLaunchEnabled = true;
+            QuickLaunchPlayer = PlayerLauncher.AutoKey;
+            AutoLaunchPlayerOnStartup = false;
+        }
+
         PreferredPlayer = PlayerOptions.Normalize(PreferredPlayer);
+        QuickLaunchPlayer = PlayerLauncher.NormalizeTargetKey(QuickLaunchPlayer);
+        QuickLaunchCustomPath = PlayerLauncher.NormalizeExecutablePath(QuickLaunchCustomPath);
+        QuickLaunchCustomArgs = QuickLaunchCustomArgs?.Trim() ?? string.Empty;
+        if (QuickLaunchPlayerPaths is null)
+        {
+            QuickLaunchPlayerPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+        else if (QuickLaunchPlayerPaths.Comparer != StringComparer.OrdinalIgnoreCase)
+        {
+            var normalizedPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in QuickLaunchPlayerPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
+                {
+                    normalizedPaths[pair.Key.Trim()] = PlayerLauncher.NormalizeExecutablePath(pair.Value);
+                }
+            }
+
+            QuickLaunchPlayerPaths = normalizedPaths;
+        }
         if (!Enum.IsDefined(ThemeStyle))
         {
             ThemeStyle = OverlayThemeStyle.Light;
