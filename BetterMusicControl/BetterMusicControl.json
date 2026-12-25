@@ -2,8 +2,8 @@
   "Author": "xiaozi",
   "Name": "BetterMusicControl",
   "InternalName": "BetterMusicControl",
-  "AssemblyVersion": "1.2.0.0",
-  "Description": "在游戏内显示一个高颜值迷你音乐播放器，通过 Windows 系统媒体会话(SMTC)控制网易云音乐、QQ音乐、Spotify 等播放器，支持播放/暂停、切歌、音量、进度跳转、播放模式切换与实时桌面歌词。\n内置高精度 3×/4× 超采样矢量字体与 1:1 高清矢量图标、8 套个性皮肤（含「星梦哈基米」「深海鲸语」「小克小克」二次元主题及完全自定义配色）、迷你旋转黑胶模式、分离式播放列表与网易云可折叠歌单侧边栏、歌词智能动态滚速，以及过场动画 / GPose / 战斗自动隐藏。",
+  "AssemblyVersion": "1.3.0.0",
+  "Description": "在游戏内显示一个高颜值迷你音乐播放器，通过 Windows SMTC 与原生适配层控制网易云音乐、QQ 音乐、酷狗音乐及 Spotify 等播放器。本版新增 QQ 音乐 / 酷狗音乐内存读取、进度跳转、播放模式切换、真实播放队列、账号歌单侧栏、当前账号过滤与侧栏自动刷新，并保留实时歌词、8 套个性皮肤、高精度矢量字体、迷你黑胶与自动隐藏。不会读取 FFXIV 游戏内存。",
   "Punchline": "游戏内迷你音乐播放器与实时桌面歌词",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
@@ -14,6 +14,7 @@
     "lyrics",
     "netease",
     "qqmusic",
+    "kugou",
     "spotify",
     "ui"
   ],

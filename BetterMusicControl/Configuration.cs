@@ -16,10 +16,16 @@ public enum OverlayThemeStyle
     ClaudeOjousama = 7,
 }
 
+public enum OverlayLyricMode
+{
+    Scrolling = 0,
+    DoubleLine = 1,
+}
+
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 6;
+    public int Version { get; set; } = 9;
 
     public string PreferredPlayer { get; set; } = PlayerOptions.Auto;
     public bool OverlayEnabled { get; set; } = true;
@@ -45,6 +51,7 @@ public sealed class Configuration : IPluginConfiguration
     public float PrimaryFontSize { get; set; } = 21f;
     public float SecondaryFontSize { get; set; } = 14f;
     public float PlaylistFontSize { get; set; } = 15f;
+    public float FontWeight { get; set; } = 0.66f;
     public float UiScale { get; set; } = 1.0f;
     public bool AutoLayoutSizing { get; set; }
     public bool TextShadow { get; set; }
@@ -63,6 +70,7 @@ public sealed class Configuration : IPluginConfiguration
 
     // Idle mode & Mini vinyl mode
     public OverlayIdleMode IdleMode { get; set; } = OverlayIdleMode.Lyrics;
+    public OverlayLyricMode LyricMode { get; set; } = OverlayLyricMode.Scrolling;
     public MiniExpandDirection MiniExpandDirection { get; set; } = MiniExpandDirection.Auto;
     public int MiniHoverDelayMs { get; set; } = 120;
     public int MiniVinylSize { get; set; } = 70;
@@ -70,7 +78,7 @@ public sealed class Configuration : IPluginConfiguration
     // Detached playlist window
     public bool PlaylistAttachToOverlay { get; set; } = true;
     public bool PlaylistCloseOnOutsideClick { get; set; }
-    public bool PlaylistSidebarOpen { get; set; }
+    public bool PlaylistSidebarOpen { get; set; } = true;
     public int PlaylistSidebarWidth { get; set; } = 192;
     public int PlaylistWindowWidth { get; set; } = 360;
     public int PlaylistWindowHeight { get; set; } = 360;
@@ -134,6 +142,28 @@ public sealed class Configuration : IPluginConfiguration
             AutoAdaptiveLyricSpeed = true;
         }
 
+        if (Version < 7)
+        {
+            Version = 7;
+            // Source Han/Noto Medium is visually lighter in the isolated atlas than
+            // common Windows UI fonts, so migrate old profiles to a restrained weight.
+            FontWeight = 0.66f;
+        }
+
+        if (Version < 8)
+        {
+            Version = 8;
+            LyricMode = OverlayLyricMode.Scrolling;
+        }
+
+        if (Version < 9)
+        {
+            Version = 9;
+            // QQ Music / KuGou user playlists are now available alongside the
+            // NetEase sidebar; surface it once for existing profiles.
+            PlaylistSidebarOpen = true;
+        }
+
         PreferredPlayer = PlayerOptions.Normalize(PreferredPlayer);
         if (!Enum.IsDefined(ThemeStyle))
         {
@@ -148,6 +178,11 @@ public sealed class Configuration : IPluginConfiguration
         if (!Enum.IsDefined(IdleMode))
         {
             IdleMode = OverlayIdleMode.Lyrics;
+        }
+
+        if (!Enum.IsDefined(LyricMode))
+        {
+            LyricMode = OverlayLyricMode.Scrolling;
         }
 
         if (!Enum.IsDefined(MiniExpandDirection))
@@ -183,8 +218,8 @@ public sealed class Configuration : IPluginConfiguration
         PrimaryFontSize = ClampFinite(PrimaryFontSize, 13f, 36f, 21f);
         SecondaryFontSize = ClampFinite(SecondaryFontSize, 10f, 24f, 14f);
         PlaylistFontSize = ClampFinite(PlaylistFontSize, 11f, 26f, 15f);
+        FontWeight = ClampFinite(FontWeight, 0f, 1f, 0.66f);
         UiScale = ClampFinite(UiScale, 0.75f, 1.60f, 1.0f);
-        UseVectorIconRenderer = UseVectorTextRenderer;
         TextShadowOpacity = ClampFinite(TextShadowOpacity, 0.1f, 1.0f, 0.55f);
         VectorTextSharpness = ClampFinite(VectorTextSharpness, 0.85f, 1.50f, 1.15f);
         TextOutlineThickness = ClampFinite(TextOutlineThickness, 0.0f, 3.0f, 0.0f);

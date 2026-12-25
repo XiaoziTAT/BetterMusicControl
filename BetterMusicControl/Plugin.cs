@@ -54,6 +54,8 @@ public sealed class Plugin : IDalamudPlugin
     private float lastAutoVpH = -1f;
     private float lastAutoGlobalScale = -1f;
     private OverlayThemeStyle lastAutoTheme = (OverlayThemeStyle)(-1);
+    private OverlayFontSource lastAutoFontSource = (OverlayFontSource)(-1);
+    private string lastAutoFontName = string.Empty;
 
     public string LastAdaptiveLayoutSummary { get; private set; } = string.Empty;
 
@@ -69,6 +71,15 @@ public sealed class Plugin : IDalamudPlugin
     public bool PlaylistBusy { get; private set; }
     private int playlistLoadVersion;
     private int userPlaylistsLoadVersion;
+    private long nextUserPlaylistsRefreshTick;
+    private int userPlaylistsRefreshInFlight;
+    private int consecutiveEmptyUserPlaylistsRefresh;
+    private string lastUserPlaylistsSource = string.Empty;
+    private string lastPlaylistSyncTrackKey = string.Empty;
+    private CancellationTokenSource? playbackVerificationCts;
+    private float optimisticVolumePercent = -1f;
+    private long optimisticVolumeUntilTick;
+    private int volumeFeedbackVersion;
 
     public MediaSnapshot Current => Volatile.Read(ref currentSnapshot);
 
@@ -164,6 +175,7 @@ public sealed class Plugin : IDalamudPlugin
         isDisposed = true;
         Interlocked.Increment(ref generation);
         Interlocked.Increment(ref playlistLoadVersion);
+        CancelPlaybackVerification();
 
         Framework.Update -= OnFrameworkUpdate;
         PluginInterface.UiBuilder.Draw -= DrawUi;
@@ -247,6 +259,7 @@ public sealed class Plugin : IDalamudPlugin
     private void DrawUi()
     {
         DrainMainThreadActions();
+        MaybeRefreshUserPlaylists();
         ApplyAdaptiveLayoutIfNeeded();
         FontManager.Tick(Config, ImGui.GetTime());
         VectorTextCache.Tick();
@@ -271,11 +284,19 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var globalScale = ImGuiHelpers.GlobalScale;
+        var selectedFontName = Config.FontSource switch
+        {
+            OverlayFontSource.SystemFont => Config.SystemFontFile,
+            OverlayFontSource.CustomFile => Config.CustomFontPath,
+            _ => Config.FontSource.ToString(),
+        };
         if (!force
             && MathF.Abs(vpSize.X - lastAutoVpW) < 16f
             && MathF.Abs(vpSize.Y - lastAutoVpH) < 16f
             && MathF.Abs(globalScale - lastAutoGlobalScale) < 0.02f
-            && Config.ThemeStyle == lastAutoTheme)
+            && Config.ThemeStyle == lastAutoTheme
+            && Config.FontSource == lastAutoFontSource
+            && string.Equals(selectedFontName, lastAutoFontName, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -284,14 +305,22 @@ public sealed class Plugin : IDalamudPlugin
         lastAutoVpH = vpSize.Y;
         lastAutoGlobalScale = globalScale;
         lastAutoTheme = Config.ThemeStyle;
+        lastAutoFontSource = Config.FontSource;
+        lastAutoFontName = selectedFontName;
 
-        var proposal = AdaptiveLayoutEngine.Compute(vpSize, globalScale, Config.ThemeStyle);
+        var proposal = AdaptiveLayoutEngine.Compute(
+            vpSize,
+            globalScale,
+            Config.ThemeStyle,
+            Config.FontSource,
+            selectedFontName);
         LastAdaptiveLayoutSummary = proposal.Summary;
 
         var changed = MathF.Abs(Config.UiScale - proposal.UiScale) > 0.005f
             || MathF.Abs(Config.PrimaryFontSize - proposal.PrimaryFontSize) > 0.4f
             || MathF.Abs(Config.SecondaryFontSize - proposal.SecondaryFontSize) > 0.4f
-            || MathF.Abs(Config.PlaylistFontSize - proposal.PlaylistFontSize) > 0.4f;
+            || MathF.Abs(Config.PlaylistFontSize - proposal.PlaylistFontSize) > 0.4f
+            || MathF.Abs(Config.FontWeight - proposal.FontWeight) > 0.005f;
         if (!changed)
         {
             return;
@@ -301,6 +330,7 @@ public sealed class Plugin : IDalamudPlugin
         Config.PrimaryFontSize = proposal.PrimaryFontSize;
         Config.SecondaryFontSize = proposal.SecondaryFontSize;
         Config.PlaylistFontSize = proposal.PlaylistFontSize;
+        Config.FontWeight = proposal.FontWeight;
         SaveConfig();
         OverlayWindow.RequestSizeApply();
         PlaylistWindow.RequestSizeApply();
@@ -393,6 +423,18 @@ public sealed class Plugin : IDalamudPlugin
         && (sourceAppUserModelId.Contains("qqmusic", StringComparison.OrdinalIgnoreCase)
             || sourceAppUserModelId.Contains("tencent.qqmusic", StringComparison.OrdinalIgnoreCase));
 
+    public static bool IsKugouSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && sourceAppUserModelId.Contains("kugou", StringComparison.OrdinalIgnoreCase);
+
+    public static bool SupportsUserPlaylists(string? sourceAppUserModelId) =>
+        IsNetEaseSource(sourceAppUserModelId)
+        || IsQQMusicSource(sourceAppUserModelId)
+        || IsKugouSource(sourceAppUserModelId);
+
+    public static bool CanPlaySelectedUserPlaylist(string? sourceAppUserModelId) =>
+        IsNetEaseSource(sourceAppUserModelId) || IsQQMusicSource(sourceAppUserModelId);
+
     private static string NextPlaybackMode(string mode) => mode switch
     {
         "cycle" => "single",
@@ -421,6 +463,22 @@ public sealed class Plugin : IDalamudPlugin
                 snapshot = snapshot with { IsPlaying = Volatile.Read(ref playPauseFeedbackValue) };
             }
 
+            var optimisticVolume = Volatile.Read(ref optimisticVolumePercent);
+            if (optimisticVolume >= 0f && Environment.TickCount64 < Volatile.Read(ref optimisticVolumeUntilTick) && snapshot.HasVolume)
+            {
+                if (MathF.Abs(snapshot.VolumePercent - optimisticVolume) <= 1.0f)
+                {
+                    Volatile.Write(ref optimisticVolumePercent, -1f);
+                }
+                else
+                {
+                    snapshot = snapshot with { VolumePercent = optimisticVolume, HasVolume = true };
+                }
+            }
+            else if (optimisticVolume >= 0f)
+            {
+                Volatile.Write(ref optimisticVolumePercent, -1f);
+            }
             if (!token.IsCancellationRequested && expectedGeneration == Volatile.Read(ref generation))
             {
                 Volatile.Write(ref currentSnapshot, snapshot);
@@ -611,14 +669,18 @@ public sealed class Plugin : IDalamudPlugin
         PlaylistError = string.Empty;
         PlaylistLoading = true;
         PlaylistBusy = false;
-        UserPlaylistsLoading = IsNetEaseSource(Current.SourceAppUserModelId);
+        UserPlaylistsLoading = SupportsUserPlaylists(Current.SourceAppUserModelId);
+        lastUserPlaylistsSource = Current.SourceAppUserModelId;
+        lastPlaylistSyncTrackKey = BuildTrackSyncKey(Current);
+        consecutiveEmptyUserPlaylistsRefresh = 0;
+        nextUserPlaylistsRefreshTick = Environment.TickCount64 + 2500;
         var (pos, size) = OverlayWindow.LastWindowRect;
         PlaylistWindow.OnOpened(pos, size);
         PlaylistWindow.IsOpen = true;
         var version = Interlocked.Increment(ref playlistLoadVersion);
         var sidebarVersion = Interlocked.Increment(ref userPlaylistsLoadVersion);
         _ = LoadPlaylistAsync(version);
-        if (IsNetEaseSource(Current.SourceAppUserModelId))
+        if (SupportsUserPlaylists(Current.SourceAppUserModelId))
         {
             _ = LoadUserPlaylistsAsync(sidebarVersion);
         }
@@ -626,6 +688,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             UserPlaylists = null;
             UserPlaylistsLoading = false;
+            nextUserPlaylistsRefreshTick = 0;
         }
     }
 
@@ -638,16 +701,113 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         PlaylistOpen = false;
+        nextUserPlaylistsRefreshTick = 0;
+        consecutiveEmptyUserPlaylistsRefresh = 0;
+        lastPlaylistSyncTrackKey = string.Empty;
         PlaylistLoading = false;
         PlaylistBusy = false;
         UserPlaylistsLoading = false;
         PlaylistError = string.Empty;
+        CancelPlaybackVerification();
         Interlocked.Increment(ref playlistLoadVersion);
         Interlocked.Increment(ref userPlaylistsLoadVersion);
     }
 
-    private async Task LoadUserPlaylistsAsync(int sidebarVersion)
+    private static string BuildTrackSyncKey(MediaSnapshot snapshot) =>
+        (snapshot.SourceAppUserModelId ?? string.Empty)
+        + "\u001f" + (snapshot.Title ?? string.Empty)
+        + "\u001f" + (snapshot.Artist ?? string.Empty);
+
+    private void MaybeRefreshUserPlaylists()
     {
+        if (isDisposed || !PlaylistOpen)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var current = Current;
+        var source = current.SourceAppUserModelId;
+        if (!string.Equals(source, lastUserPlaylistsSource, StringComparison.Ordinal))
+        {
+            // Player preference/session changed while the playlist window was
+            // open. Reset stale playlists/queue from the previous player and
+            // load the new player's queue & sidebar immediately.
+            lastUserPlaylistsSource = source;
+            lastPlaylistSyncTrackKey = BuildTrackSyncKey(current);
+            consecutiveEmptyUserPlaylistsRefresh = 0;
+            CancelPlaybackVerification();
+            SelectedUserPlaylistId = string.Empty;
+            SelectedUserPlaylistName = string.Empty;
+            Playlist = null;
+            PlaylistError = string.Empty;
+            PlaylistLoading = true;
+            PlaylistScrollOffset = 0;
+            PlaylistWindow.SyncScrollVisual(0);
+            var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
+            _ = LoadPlaylistAsync(queueVersion);
+
+            var sidebarVersion = Interlocked.Increment(ref userPlaylistsLoadVersion);
+            if (SupportsUserPlaylists(source))
+            {
+                UserPlaylists = null;
+                UserPlaylistsLoading = true;
+                nextUserPlaylistsRefreshTick = now + 2500;
+                _ = LoadUserPlaylistsAsync(sidebarVersion, backgroundRefresh: false);
+            }
+            else
+            {
+                UserPlaylists = null;
+                UserPlaylistsLoading = false;
+                nextUserPlaylistsRefreshTick = 0;
+            }
+
+            return;
+        }
+
+        // Keep the active-track highlight synchronized when tracks advance while
+        // the playlist window remains open.
+        var trackKey = BuildTrackSyncKey(current);
+        if (!string.Equals(trackKey, lastPlaylistSyncTrackKey, StringComparison.Ordinal))
+        {
+            lastPlaylistSyncTrackKey = trackKey;
+            if (!PlaylistLoading && !PlaylistBusy && Playlist is { Items.Count: > 0 } activeList)
+            {
+                var matched = activeList.Items.FindIndex(item => TrackMatches(current, item));
+                if (matched >= 0)
+                {
+                    activeList.CurrentIndex = matched;
+                }
+                else if (string.IsNullOrEmpty(SelectedUserPlaylistId))
+                {
+                    var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
+                    _ = LoadPlaylistAsync(queueVersion, preserveExistingOnRefresh: true);
+                }
+                else
+                {
+                    activeList.CurrentIndex = -1;
+                }
+            }
+        }
+
+        if (now < nextUserPlaylistsRefreshTick || !SupportsUserPlaylists(source))
+        {
+            return;
+        }
+
+        nextUserPlaylistsRefreshTick = now + 2500;
+        _ = LoadUserPlaylistsAsync(
+            Volatile.Read(ref userPlaylistsLoadVersion), backgroundRefresh: true);
+    }
+
+    private async Task LoadUserPlaylistsAsync(int sidebarVersion, bool backgroundRefresh = false)
+    {
+        if (backgroundRefresh
+            && Interlocked.CompareExchange(ref userPlaylistsRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
         try
         {
             var json = await backend.GetUserPlaylistsAsync().ConfigureAwait(false);
@@ -660,6 +820,7 @@ public sealed class Plugin : IDalamudPlugin
             if (!string.IsNullOrWhiteSpace(json))
             {
                 loaded = JsonSerializer.Deserialize<UserPlaylistsSnapshot>(json);
+                NormalizeUserPlaylists(loaded);
             }
 
             RunOnMainThread(() =>
@@ -669,8 +830,39 @@ public sealed class Plugin : IDalamudPlugin
                     return;
                 }
 
-                UserPlaylists = loaded;
+                if (loaded is null)
+                {
+                    if (backgroundRefresh)
+                    {
+                        // Tolerate one transient read failure while the player is
+                        // writing its DB, but clear stale lists if it persists.
+                        consecutiveEmptyUserPlaylistsRefresh++;
+                        if (consecutiveEmptyUserPlaylistsRefresh < 2)
+                        {
+                            return;
+                        }
+                    }
+
+                    UserPlaylists = null;
+                    UserPlaylistsLoading = false;
+                    if (!string.IsNullOrEmpty(SelectedUserPlaylistId))
+                    {
+                        SelectCurrentQueueView();
+                    }
+
+                    return;
+                }
+
+                consecutiveEmptyUserPlaylistsRefresh = 0;
+                var hasAny = loaded.Created.Count + loaded.Subscribed.Count > 0;
+                UserPlaylists = hasAny ? loaded : null;
                 UserPlaylistsLoading = false;
+                if (!string.IsNullOrEmpty(SelectedUserPlaylistId)
+                    && (!hasAny || !ContainsUserPlaylist(loaded, SelectedUserPlaylistId)))
+                {
+                    // The playlist was deleted, or the account/player changed.
+                    SelectCurrentQueueView();
+                }
             });
         }
         catch
@@ -682,10 +874,24 @@ public sealed class Plugin : IDalamudPlugin
                     return;
                 }
 
-                UserPlaylistsLoading = false;
+                if (!backgroundRefresh)
+                {
+                    UserPlaylistsLoading = false;
+                }
             });
         }
+        finally
+        {
+            if (backgroundRefresh)
+            {
+                Volatile.Write(ref userPlaylistsRefreshInFlight, 0);
+            }
+        }
     }
+
+    private static bool ContainsUserPlaylist(UserPlaylistsSnapshot snapshot, string playlistId) =>
+        snapshot.Created.Any(entry => string.Equals(entry.Id, playlistId, StringComparison.Ordinal))
+        || snapshot.Subscribed.Any(entry => string.Equals(entry.Id, playlistId, StringComparison.Ordinal));
 
     public void SelectCurrentQueueView()
     {
@@ -694,6 +900,7 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        CancelPlaybackVerification();
         SelectedUserPlaylistId = string.Empty;
         SelectedUserPlaylistName = string.Empty;
         Playlist = null;
@@ -712,6 +919,7 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        CancelPlaybackVerification();
         SelectedUserPlaylistId = playlistId;
         SelectedUserPlaylistName = playlistName;
         Playlist = null;
@@ -738,6 +946,7 @@ public sealed class Plugin : IDalamudPlugin
             if (!string.IsNullOrWhiteSpace(json))
             {
                 loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
+                NormalizePlaylist(loaded);
             }
 
             RunOnMainThread(() =>
@@ -747,10 +956,10 @@ public sealed class Plugin : IDalamudPlugin
                     return;
                 }
 
-                if (loaded is null || loaded.Items.Count == 0)
+                if (loaded is null)
                 {
                     Playlist = null;
-                    PlaylistError = $"未能读取歌单「{playlistName}」的歌曲列表（隐私歌单请先在网易云客户端内点开一次缓存）";
+                    PlaylistError = $"未能读取歌单「{playlistName}」的歌曲列表";
                     PlaylistLoading = false;
                     return;
                 }
@@ -777,6 +986,31 @@ public sealed class Plugin : IDalamudPlugin
                 PlaylistLoading = false;
             });
         }
+    }
+
+    private static void NormalizePlaylist(PlaylistSnapshot? snapshot)
+    {
+        if (snapshot is null)
+        {
+            return;
+        }
+
+        snapshot.Items ??= [];
+        snapshot.PlaylistName ??= string.Empty;
+        snapshot.CurrentIndex = snapshot.Items.Count == 0
+            ? -1
+            : Math.Clamp(snapshot.CurrentIndex, -1, snapshot.Items.Count - 1);
+    }
+
+    private static void NormalizeUserPlaylists(UserPlaylistsSnapshot? snapshot)
+    {
+        if (snapshot is null)
+        {
+            return;
+        }
+
+        snapshot.Created ??= [];
+        snapshot.Subscribed ??= [];
     }
 
     public async Task PlaySelectedUserPlaylistAsync()
@@ -838,7 +1072,7 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private async Task LoadPlaylistAsync(int version)
+    private async Task LoadPlaylistAsync(int version, bool preserveExistingOnRefresh = false)
     {
         try
         {
@@ -851,9 +1085,18 @@ public sealed class Plugin : IDalamudPlugin
 
             if (string.IsNullOrWhiteSpace(json))
             {
+                if (preserveExistingOnRefresh)
+                {
+                    return;
+                }
+
                 var emptyError = IsNetEaseSource(current.SourceAppUserModelId)
                     ? "未找到网易云播放列表数据（请确认网易云桌面版已登录并播放过歌曲）"
-                    : "当前会话暂无播放记录（切歌后将自动记录）";
+                    : IsQQMusicSource(current.SourceAppUserModelId)
+                        ? "未找到 QQ 音乐播放队列（请确认 QQ 音乐客户端正在播放歌曲）"
+                        : IsKugouSource(current.SourceAppUserModelId)
+                            ? "未找到酷狗音乐播放队列（请确认酷狗音乐客户端正在播放歌曲）"
+                            : "当前会话暂无播放记录（切歌后将自动记录）";
                 RunOnMainThread(() =>
                 {
                     if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
@@ -869,6 +1112,7 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             var loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
+            NormalizePlaylist(loaded);
             RunOnMainThread(() =>
             {
                 if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
@@ -878,6 +1122,11 @@ public sealed class Plugin : IDalamudPlugin
 
                 if (loaded is null || loaded.Items.Count == 0)
                 {
+                    if (preserveExistingOnRefresh)
+                    {
+                        return;
+                    }
+
                     Playlist = null;
                     PlaylistError = "播放列表为空";
                     PlaylistLoading = false;
@@ -886,15 +1135,24 @@ public sealed class Plugin : IDalamudPlugin
 
                 Playlist = loaded;
                 PlaylistError = string.Empty;
-                PlaylistScrollOffset = loaded.CurrentIndex >= 0
-                    ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
-                    : 0;
-                PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
+                if (!preserveExistingOnRefresh)
+                {
+                    PlaylistScrollOffset = loaded.CurrentIndex >= 0
+                        ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
+                        : 0;
+                    PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
+                }
+
                 PlaylistLoading = false;
             });
         }
         catch (Exception exception)
         {
+            if (preserveExistingOnRefresh)
+            {
+                return;
+            }
+
             var message = "读取播放列表失败: " + exception.Message;
             RunOnMainThread(() =>
             {
@@ -918,16 +1176,28 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var version = Volatile.Read(ref playlistLoadVersion);
-        var browsingUserPlaylist = !string.IsNullOrEmpty(SelectedUserPlaylistId);
+        var selectedPlaylistId = SelectedUserPlaylistId;
+        var browsingUserPlaylist = !string.IsNullOrEmpty(selectedPlaylistId);
+        var requestedItem = Playlist?.Items.FirstOrDefault(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+        var previousIndex = Playlist?.CurrentIndex ?? -1;
         var orderedIds = browsingUserPlaylist && Playlist is not null
             ? Playlist.Items.Select(item => item.Id).ToArray()
             : Array.Empty<string>();
         PlaylistBusy = true;
         PlaylistError = string.Empty;
+
+        if (requestedItem?.IsPlayable == false)
+        {
+            PlaylistBusy = false;
+            PlaylistError = BuildUnavailableMessage(requestedItem);
+            ChatError("BetterMusicControl: " + PlaylistError);
+            return;
+        }
+
         try
         {
             var accepted = browsingUserPlaylist && orderedIds.Length > 0
-                ? await backend.PlaySongWithQueueAsync(songId, orderedIds).ConfigureAwait(false)
+                ? await backend.PlaySongWithQueueAsync(songId, orderedIds, selectedPlaylistId).ConfigureAwait(false)
                 : await backend.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
             if (accepted)
             {
@@ -954,10 +1224,23 @@ public sealed class Plugin : IDalamudPlugin
                     }
 
                     RequestRefresh();
+                    // Availability verification via SMTC title matching is only
+                    // for NetEase VIP/no-copyright tracks; QQ/KuGou DB titles
+                    // frequently differ slightly from SMTC titles and must not
+                    // be marked permanently unplayable as "网易云未能开始播放".
+                    if (IsNetEaseSource(Current.SourceAppUserModelId)
+                        && requestedItem is not null
+                        && !TrackMatches(Current, requestedItem))
+                    {
+                        StartPlaybackVerification(requestedItem, version, previousIndex);
+                    }
                 }
                 else
                 {
-                    PlaylistError = "当前播放器未接受播放该歌曲";
+                    var actionError = backend.GetLastActionError();
+                    PlaylistError = !string.IsNullOrWhiteSpace(actionError)
+                        ? actionError
+                        : "当前会话未能播放该歌曲。";
                 }
             });
         }
@@ -976,6 +1259,103 @@ public sealed class Plugin : IDalamudPlugin
             });
         }
     }
+
+    private void StartPlaybackVerification(PlaylistItem requestedItem, int version, int previousIndex)
+    {
+        CancelPlaybackVerification();
+        var cts = new CancellationTokenSource();
+        playbackVerificationCts = cts;
+        _ = VerifyPlaybackAsync(requestedItem, version, previousIndex, cts.Token);
+    }
+
+    private async Task VerifyPlaybackAsync(
+        PlaylistItem requestedItem,
+        int version,
+        int previousIndex,
+        CancellationToken token)
+    {
+        try
+        {
+            // NetEase can need a short moment to update SMTC metadata. Polling
+            // avoids declaring a valid track unavailable during that handoff.
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                await Task.Delay(350, token).ConfigureAwait(false);
+                if (TrackMatches(Current, requestedItem))
+                {
+                    return;
+                }
+            }
+
+            RunOnMainThread(() =>
+            {
+                if (version != Volatile.Read(ref playlistLoadVersion)
+                    || !PlaylistOpen
+                    || Playlist is null)
+                {
+                    return;
+                }
+
+                var index = Playlist.Items.FindIndex(item => string.Equals(item.Id, requestedItem.Id, StringComparison.Ordinal));
+                if (index >= 0)
+                {
+                    Playlist.Items[index] = Playlist.Items[index] with
+                    {
+                        IsPlayable = false,
+                        AvailabilityReason = "网易云未能开始播放",
+                    };
+                }
+
+                if (previousIndex >= -1 && previousIndex < Playlist.Items.Count)
+                {
+                    Playlist.CurrentIndex = previousIndex;
+                }
+
+                PlaylistError = $"无法播放《{requestedItem.Title}》：网易云未返回可播放音源。";
+                ChatError("BetterMusicControl: " + PlaylistError);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void CancelPlaybackVerification()
+    {
+        var cts = Interlocked.Exchange(ref playbackVerificationCts, null);
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool TrackMatches(MediaSnapshot snapshot, PlaylistItem item)
+    {
+        if (string.IsNullOrWhiteSpace(snapshot.Title)
+            || !string.Equals(snapshot.Title.Trim(), item.Title.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.IsNullOrWhiteSpace(item.Artist)
+            || string.IsNullOrWhiteSpace(snapshot.Artist)
+            || snapshot.Artist.Contains(item.Artist, StringComparison.OrdinalIgnoreCase)
+            || item.Artist.Contains(snapshot.Artist, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string BuildUnavailableMessage(PlaylistItem item) =>
+        string.IsNullOrWhiteSpace(item.AvailabilityReason)
+            ? $"无法播放《{item.Title}》。"
+            : $"无法播放《{item.Title}》：{item.AvailabilityReason}。";
 
     public async Task SeekToAsync(TimeSpan position)
     {
@@ -1013,23 +1393,54 @@ public sealed class Plugin : IDalamudPlugin
 
     public async Task SetVolumeAsync(float volumePercent)
     {
+        var target = Math.Clamp(volumePercent, 0f, 100f);
+        var requestVersion = Interlocked.Increment(ref volumeFeedbackVersion);
+        var before = Volatile.Read(ref currentSnapshot);
+        Volatile.Write(ref optimisticVolumePercent, target);
+        Volatile.Write(ref optimisticVolumeUntilTick, Environment.TickCount64 + 1800);
+        if (before.HasSession)
+        {
+            Volatile.Write(ref currentSnapshot, before with { VolumePercent = target, HasVolume = true });
+        }
+
         try
         {
-            if (await backend.SetVolumeAsync(Math.Clamp(volumePercent, 0f, 100f)))
+            if (await backend.SetVolumeAsync(target).ConfigureAwait(false))
             {
                 RequestRefresh();
             }
             else
             {
-                ChatError("更好的音乐控制界面: 未找到可调节音量的播放器音频会话。");
+                if (requestVersion == Volatile.Read(ref volumeFeedbackVersion))
+                {
+                    Volatile.Write(ref optimisticVolumePercent, -1f);
+                    Volatile.Write(ref currentSnapshot, Volatile.Read(ref currentSnapshot) with
+                    {
+                        VolumePercent = before.VolumePercent,
+                        HasVolume = before.HasVolume,
+                    });
+                    ChatError("音量控制失败：未找到可控制的音频会话。");
+                }
+
+                RequestRefresh();
             }
         }
         catch (Exception exception)
         {
-            ChatError("更好的音乐控制界面音量调节失败: " + exception.Message);
+            if (requestVersion == Volatile.Read(ref volumeFeedbackVersion))
+            {
+                Volatile.Write(ref optimisticVolumePercent, -1f);
+                Volatile.Write(ref currentSnapshot, Volatile.Read(ref currentSnapshot) with
+                {
+                    VolumePercent = before.VolumePercent,
+                    HasVolume = before.HasVolume,
+                });
+                ChatError("音量控制失败：" + exception.Message);
+            }
+
+            RequestRefresh();
         }
     }
-
     public async Task SetMutedAsync(bool muted)
     {
         try
