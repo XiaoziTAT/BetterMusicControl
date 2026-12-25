@@ -82,10 +82,12 @@ public sealed class MediaBackend : IDisposable
         return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
     }
 
-    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds) =>
-        controller.PlaySongWithQueueAsync(songId, orderedSongIds);
+    public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds, string playlistId = "") =>
+        controller.PlaySongWithQueueAsync(songId, orderedSongIds, playlistId);
 
     public Task<bool> PlayUserPlaylistAsync(string playlistId) => controller.PlayUserPlaylistAsync(playlistId);
+
+    public string GetLastActionError() => controller.LastActionError;
 
     public void Dispose()
     {
