@@ -45,6 +45,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
     private Target? target;
     private ModuleImage? image;
     private long lastDiscoveryTick;
+    private long lastAudioModuleProbeTick;
     private string playbackMode;
     private long nextModeFileCheckTick;
     private long modeOptimisticUntilTick;
@@ -70,7 +71,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
             {
                 return Volatile.Read(ref disposed) == 0
                     && target is { } current
-                    && ResolveSeekRoot(current.Layout.Version).HasValue;
+                    && current.Layout.SeekRootRva > 0;
             }
         }
     }
@@ -89,6 +90,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
 
             if (target is { } cached && TryReadAt(cached, out snapshot))
             {
+                RefreshAudioModuleIfNeededLocked();
                 RefreshPlaybackModeFromDisk();
                 return true;
             }
@@ -155,16 +157,26 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 return false;
             }
 
-            if (ResolveSeekRoot(validated.Layout.Version) is not { } resolvedRoot)
+            if (validated.AudioBaseAddress == 0 || validated.AudioModuleSize <= 0)
             {
-                // A new client build can still be read without risking an
-                // unverified remote call. Only builds whose seek path was
-                // checked against the installed client are sent a stub.
+                RefreshAudioModuleIfNeededLocked(force: true);
+                if (target is not { AudioBaseAddress: > 0, AudioModuleSize: > 0 } refreshed)
+                {
+                    return false;
+                }
+
+                validated = refreshed;
+            }
+
+            if (validated.Layout.SeekRootRva <= 0)
+            {
+                // SeekRootRva could not be resolved uniquely for this build;
+                // fail closed instead of issuing an unverified remote call.
                 return false;
             }
 
             current = validated;
-            seekRootRva = resolvedRoot;
+            seekRootRva = validated.Layout.SeekRootRva;
         }
 
         var durationTicks = duration > TimeSpan.Zero ? duration.Ticks : 0L;
@@ -271,24 +283,6 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
         return discovered;
     }
 
-    private static int? ResolveSeekRoot(NativeModuleFingerprint version)
-    {
-        // Verified against the installed clients. 20.1.71.28046 was checked
-        // by the TaskbarLyrics / Baka-Sky research; 20.1.75.28047 was verified
-        // live in this workspace. Unknown builds intentionally fail closed.
-        if (version.ImageSize != 39_997_440)
-        {
-            return null;
-        }
-
-        return unchecked(version.TimeStamp) switch
-        {
-            0x6B113F64 => 0x2457BF0, // 20.1.71.28046
-            0x6B113981 => 0x2457BF0, // 20.1.75.28047
-            _ => null,
-        };
-    }
-
     private Target? Discover()
     {
         Process[] processes;
@@ -329,7 +323,8 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                         }
                     }
 
-                    if (playerModule is null || audioModule is null)
+                    if (playerModule is null
+                        || (audioModule is null && !KugouNativeWindow.HasMainWindow(process.Id)))
                     {
                         continue;
                     }
@@ -343,8 +338,8 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                     var discovered = new Target(
                         process.Id,
                         playerModule.BaseAddress.ToInt64(),
-                        audioModule.BaseAddress.ToInt64(),
-                        audioModule.ModuleMemorySize,
+                        audioModule?.BaseAddress.ToInt64() ?? 0,
+                        audioModule?.ModuleMemorySize ?? 0,
                         resolved);
                     if (!TryOpenTarget(discovered, out var handle))
                     {
@@ -373,6 +368,41 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
             {
                 process.Dispose();
             }
+        }
+    }
+
+    private void RefreshAudioModuleIfNeededLocked(bool force = false)
+    {
+        if (target is not { AudioBaseAddress: 0 } current)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (!force && lastAudioModuleProbeTick != 0 && now - lastAudioModuleProbeTick < 1000)
+        {
+            return;
+        }
+
+        lastAudioModuleProbeTick = now;
+        try
+        {
+            using var proc = Process.GetProcessById(current.ProcessId);
+            foreach (ProcessModule module in proc.Modules)
+            {
+                if (module.ModuleName.Equals(AudioModuleName, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = current with
+                    {
+                        AudioBaseAddress = module.BaseAddress.ToInt64(),
+                        AudioModuleSize = module.ModuleMemorySize,
+                    };
+                    return;
+                }
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -669,6 +699,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
 
                 return line[(separator + 1)..].Trim() switch
                 {
+                    "0" => "cycle",
                     "1" => "single",
                     "2" => "cycle",
                     "3" => "random",

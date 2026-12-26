@@ -23,6 +23,7 @@ internal static class NetEaseSeekBridge
     // blinding prevent DWM/UI stutter while still suppressing webcmd flashes.
     private const int GuardDurationMs = 1800;
     private const int SwHide = 0;
+    private const int SwShownoactivate = 4;
     private const int SwMinimize = 6;
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoMove = 0x0002;
@@ -36,20 +37,36 @@ internal static class NetEaseSeekBridge
     private const uint LwaAlpha = 0x00000002;
     private const uint LsfwLock = 1;
     private const uint LsfwUnlock = 2;
+    private const uint SeeMaskNoAsync = 0x00000100;
+    private const uint SeeMaskFlagNoUi = 0x00000400;
     private static readonly IntPtr HwndTopmost = new(-1);
 
     private static readonly object Guard = new();
     private static GuardContext? activeContext;
     private static bool isShutDown;
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellExecuteInfo
+    {
+        public int CbSize;
+        public uint FMask;
+        public IntPtr Hwnd;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? Verb;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? File;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? Parameters;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? Directory;
+        public int Show;
+        public IntPtr HInstApp;
+        public IntPtr IdList;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? ClassName;
+        public IntPtr ClassKey;
+        public uint HotKey;
+        public IntPtr Icon;
+        public IntPtr Process;
+    }
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr ShellExecuteW(
-        IntPtr hwnd,
-        string? lpOperation,
-        string lpFile,
-        string? lpParameters,
-        string? lpDirectory,
-        int nShowCmd);
+    private static extern bool ShellExecuteExW(ref ShellExecuteInfo executeInfo);
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -173,7 +190,7 @@ internal static class NetEaseSeekBridge
 
     public static bool TryPlaySong(string songId)
     {
-        if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsDigit(character)))
+        if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsAsciiDigit(character)))
         {
             return false;
         }
@@ -185,13 +202,22 @@ internal static class NetEaseSeekBridge
 
     public static bool TryPlayPlaylist(string playlistId)
     {
-        if (string.IsNullOrEmpty(playlistId) || playlistId.Any(character => !char.IsDigit(character)))
+        if (string.IsNullOrEmpty(playlistId) || playlistId.Any(character => !char.IsAsciiDigit(character)))
         {
             return false;
         }
 
         return TrySend("{\"cmd\":\"play\",\"type\":\"playlist\",\"id\":\"" + playlistId + "\"}");
     }
+
+    /// <summary>
+    /// Clears NetEase's active playingList via its official onWebMessage
+    /// handler (<c>playingList/clearCurPlayingList</c>) so a subsequent
+    /// <see cref="TryPlaySong"/> starts directly on the clicked track with zero
+    /// leftover songs from the previous playlist and without playing track #1.
+    /// </summary>
+    public static bool TryClearPlayingList() =>
+        TrySend("{\"cmd\":\"playingList\",\"type\":\"clear\"}");
 
     public static bool TryPlaylistAddToNext(IReadOnlyList<string> songIds)
     {
@@ -205,7 +231,7 @@ internal static class NetEaseSeekBridge
         for (var index = 0; index < songIds.Count; index++)
         {
             var songId = songIds[index];
-            if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsDigit(character)))
+            if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsAsciiDigit(character)))
             {
                 return false;
             }
@@ -271,8 +297,11 @@ internal static class NetEaseSeekBridge
                 context.LockedForeground = true;
             }
 
-            var result = ShellExecuteW(IntPtr.Zero, "open", uri, null, null, 0);
-            if (result.ToInt64() <= 32)
+            // Keep the game as the shell owner and request a non-activating
+            // launch. The protocol handler may still briefly notify Explorer,
+            // so the guard immediately restores the original foreground when
+            // the taskbar or a CloudMusic window wins focus.
+            if (!TryShellExecuteNoActivate(context.ForegroundBefore, uri))
             {
                 if (isNew && !context.GuardStarted)
                 {
@@ -294,6 +323,8 @@ internal static class NetEaseSeekBridge
                 guard.Start();
             }
 
+            RestoreFocusIfStolen(context);
+
             return true;
         }
     }
@@ -309,8 +340,30 @@ internal static class NetEaseSeekBridge
         }
 
         var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
-        var result = ShellExecuteW(IntPtr.Zero, "open", uri, null, null, 0);
-        return result.ToInt64() > 32;
+        return TryShellExecuteNoActivate(GetForegroundWindow(), uri);
+    }
+
+    private static bool TryShellExecuteNoActivate(IntPtr owner, string uri)
+    {
+        var executeInfo = new ShellExecuteInfo
+        {
+            CbSize = Marshal.SizeOf<ShellExecuteInfo>(),
+            FMask = SeeMaskNoAsync | SeeMaskFlagNoUi,
+            Hwnd = owner,
+            Verb = "open",
+            File = uri,
+            Show = SwShownoactivate,
+        };
+
+        try
+        {
+            return ShellExecuteExW(ref executeInfo)
+                && executeInfo.HInstApp.ToInt64() > 32;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool HasOriginallyVisibleMainWindow(GuardContext context)
@@ -660,7 +713,8 @@ internal static class NetEaseSeekBridge
         if (context.ForegroundBefore != IntPtr.Zero
             && IsWindow(context.ForegroundBefore)
             && foreground != context.ForegroundBefore
-            && IsCloudmusicWindow(foreground, processIds))
+            && (IsCloudmusicWindow(foreground, processIds)
+                || IsShellTaskbarWindow(foreground)))
         {
             ForceForeground(context.ForegroundBefore);
         }
@@ -685,7 +739,8 @@ internal static class NetEaseSeekBridge
             processIds = context.ProcessIds.ToArray();
         }
 
-        if (IsCloudmusicWindow(foreground, processIds))
+        if (IsCloudmusicWindow(foreground, processIds)
+            || IsShellTaskbarWindow(foreground))
         {
             ForceForeground(context.ForegroundBefore);
         }
@@ -806,11 +861,15 @@ internal static class NetEaseSeekBridge
     private static void CaptureLayerState(WindowState state, IntPtr handle)
     {
         state.WasLayered = (state.OriginalExStyle & WsExLayered) != 0;
+        state.HadLayeredAttributes = false;
+        state.OriginalColorKey = 0;
         state.OriginalAlpha = 255;
         state.OriginalLayerFlags = LwaAlpha;
         if (state.WasLayered
-            && GetLayeredWindowAttributes(handle, out _, out var alpha, out var flags))
+            && GetLayeredWindowAttributes(handle, out var colorKey, out var alpha, out var flags))
         {
+            state.HadLayeredAttributes = true;
+            state.OriginalColorKey = colorKey;
             state.OriginalAlpha = alpha;
             state.OriginalLayerFlags = flags;
         }
@@ -870,10 +929,26 @@ internal static class NetEaseSeekBridge
         {
             if (state.WasLayered)
             {
-                SetLayeredWindowAttributes(handle, 0, state.OriginalAlpha, state.OriginalLayerFlags);
+                if (state.HadLayeredAttributes)
+                {
+                    SetLayeredWindowAttributes(
+                        handle,
+                        state.OriginalColorKey,
+                        state.OriginalAlpha,
+                        state.OriginalLayerFlags);
+                    SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle));
+                }
+                else
+                {
+                    SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle & ~WsExLayered));
+                    SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle));
+                }
+            }
+            else
+            {
+                SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle));
             }
 
-            SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle));
             SetWindowPos(
                 handle,
                 IntPtr.Zero,
@@ -923,6 +998,20 @@ internal static class NetEaseSeekBridge
 
         GetWindowThreadProcessId(handle, out var processId);
         return Array.IndexOf(processIds, processId) >= 0;
+    }
+
+    private static bool IsShellTaskbarWindow(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var className = GetWindowClassName(handle);
+        return className is "Shell_TrayWnd"
+            or "Shell_SecondaryTrayWnd"
+            or "Windows.UI.Core.CoreWindow"
+            or "ApplicationFrameWindow";
     }
 
     private static bool ForceForeground(IntPtr target)
@@ -987,6 +1076,8 @@ internal static class NetEaseSeekBridge
         public bool AddedNoActivate;
         public bool IsShadow;
         public bool WasLayered;
+        public bool HadLayeredAttributes;
+        public uint OriginalColorKey;
         public byte OriginalAlpha;
         public uint OriginalLayerFlags;
         public bool GhostApplied;

@@ -12,7 +12,9 @@ internal static class WindowsSqlite
 {
     private const int OpenReadOnly = 0x00000001;
     private const int OpenUri = 0x00000040;
+    private const int SqliteError = 1;
     private const int Row = 100;
+    private const int Done = 101;
 
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_open_v2(byte[] filename, out nint database, int flags, nint vfs);
@@ -39,10 +41,24 @@ internal static class WindowsSqlite
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_column_count(nint statement);
 
+    internal static string BuildImmutableSqliteUri(string databasePath)
+    {
+        var uri = new Uri(databasePath, UriKind.Absolute);
+        var abs = uri.AbsoluteUri;
+        if (uri.IsUnc
+            && abs.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+            && !abs.StartsWith("file:////", StringComparison.OrdinalIgnoreCase))
+        {
+            abs = "file:////" + abs["file://".Length..];
+        }
+
+        return abs + "?immutable=1";
+    }
+
     public static List<string[]> ReadRows(string databasePath, string sql)
     {
         var rows = new List<string[]>();
-        var uri = new Uri(databasePath, UriKind.Absolute).AbsoluteUri + "?immutable=1";
+        var uri = BuildImmutableSqliteUri(databasePath);
         var result = sqlite3_open_v2(ToUtf8Z(uri), out var database, OpenReadOnly | OpenUri, nint.Zero);
         if (result != 0 || database == nint.Zero)
         {
@@ -51,7 +67,7 @@ internal static class WindowsSqlite
                 sqlite3_close(database);
             }
 
-            return rows;
+            throw new InvalidDataException($"SQLite open failed ({result}).");
         }
 
         try
@@ -61,13 +77,24 @@ internal static class WindowsSqlite
                 database, sqlBytes, sqlBytes.Length - 1, out var statement, out _);
             if (result != 0 || statement == nint.Zero)
             {
-                return rows;
+                if (statement != nint.Zero)
+                {
+                    sqlite3_finalize(statement);
+                }
+
+                if (result == SqliteError)
+                {
+                    return rows;
+                }
+
+                throw new InvalidDataException($"SQLite prepare failed ({result}).");
             }
 
             try
             {
                 var columnCount = sqlite3_column_count(statement);
-                while (sqlite3_step(statement) == Row)
+                int stepResult;
+                while ((stepResult = sqlite3_step(statement)) == Row)
                 {
                     var row = new string[Math.Max(0, columnCount)];
                     for (var column = 0; column < row.Length; column++)
@@ -86,6 +113,11 @@ internal static class WindowsSqlite
                     }
 
                     rows.Add(row);
+                }
+
+                if (stepResult != Done)
+                {
+                    throw new InvalidDataException($"SQLite step aborted ({stepResult}).");
                 }
             }
             finally

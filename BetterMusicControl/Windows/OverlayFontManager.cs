@@ -83,7 +83,9 @@ internal sealed class OverlayFontManager : IDisposable
         && playlistTitleFont?.Available == true
         && playlistSubFont?.Available == true;
 
-    internal bool HasPendingRebuild => pendingRebuild;
+    internal bool HasPendingRebuild => pendingRebuild || resetRequested;
+
+    internal int AtlasVersion { get; private set; }
 
     public string StatusMessage { get; private set; } = "初始化中…";
 
@@ -166,6 +168,12 @@ internal sealed class OverlayFontManager : IDisposable
         {
             pendingRebuild = false;
             ApplySignature(FontSignature.FromConfig(config));
+        }
+
+        if (!resetRequested && fontCache.Count > 28)
+        {
+            resetRequested = true;
+            buildRequested = true;
         }
 
         if (resetRequested && !buildInProgress)
@@ -345,6 +353,11 @@ internal sealed class OverlayFontManager : IDisposable
             return cached;
         }
 
+        if (resetRequested)
+        {
+            return null;
+        }
+
         var handle = CreateTextHandle(atlas, currentSignature, sizePx, useMediumFallback);
         fontCache.Add(key, handle);
         buildRequested = true;
@@ -456,6 +469,7 @@ internal sealed class OverlayFontManager : IDisposable
             return;
         }
 
+        AtlasVersion++;
         isolatedAtlas = CreateIsolatedAtlas();
         buildRequested = true;
         buildError = null;

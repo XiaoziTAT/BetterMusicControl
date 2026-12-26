@@ -14,8 +14,12 @@ internal sealed class ArtworkCache
 {
     private const long MaxThumbnailBytes = 8L * 1024 * 1024;
     private const int MaxAccentCacheEntries = 2048;
+    private const int MaxFailedBackdropEntries = 2048;
+    private const long MaxPlaylistCoversCacheBytes = 64L * 1024 * 1024;
+    private static readonly TimeSpan MaxPlaylistCoversCacheAge = TimeSpan.FromDays(30);
 
     private readonly Dictionary<string, Vector4> accentCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> failedBackdrops = new(StringComparer.OrdinalIgnoreCase);
     private readonly object accentGate = new();
     private int trimRequested;
 
@@ -42,7 +46,7 @@ internal sealed class ArtworkCache
         try
         {
             token.ThrowIfCancellationRequested();
-            using var stream = await properties.Thumbnail.OpenReadAsync();
+            using var stream = await properties.Thumbnail.OpenReadAsync().AsTask(token).ConfigureAwait(false);
             if (stream.Size == 0 || stream.Size > MaxThumbnailBytes)
             {
                 // Never cache a truncated image: a half PNG/JPEG would fail
@@ -57,7 +61,7 @@ internal sealed class ArtworkCache
             var offset = 0;
             while (offset < total)
             {
-                var loaded = (int)await reader.LoadAsync((uint)(total - offset));
+                var loaded = (int)await reader.LoadAsync((uint)(total - offset)).AsTask(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (loaded == 0)
                 {
@@ -129,8 +133,17 @@ internal sealed class ArtworkCache
                 return backdropPath;
             }
 
+            lock (accentGate)
+            {
+                if (failedBackdrops.Contains(coverPath))
+                {
+                    return string.Empty;
+                }
+            }
+
             if (CoverImageProcessor.BuildBlurredBackdrop(coverPath, backdropPath) != backdropPath)
             {
+                RememberFailedBackdrop(coverPath);
                 return string.Empty;
             }
 
@@ -139,7 +152,21 @@ internal sealed class ArtworkCache
         }
         catch
         {
+            RememberFailedBackdrop(coverPath);
             return string.Empty;
+        }
+    }
+
+    private void RememberFailedBackdrop(string coverPath)
+    {
+        lock (accentGate)
+        {
+            if (failedBackdrops.Count >= MaxFailedBackdropEntries)
+            {
+                failedBackdrops.Clear();
+            }
+
+            failedBackdrops.Add(coverPath);
         }
     }
 
@@ -203,7 +230,25 @@ internal sealed class ArtworkCache
             CoverCachePolicy.MaxCacheAge,
             protectedPaths,
             CoverCachePolicy.IsManagedCacheFile);
+
+        var playlistCoversDirectory = Path.Combine(CacheDirectory, "playlist-covers");
+        if (Directory.Exists(playlistCoversDirectory))
+        {
+            CoverCachePolicy.TrimDirectory(
+                playlistCoversDirectory,
+                MaxPlaylistCoversCacheBytes,
+                DateTime.UtcNow,
+                MaxPlaylistCoversCacheAge,
+                protectedPaths,
+                IsManagedPlaylistCoverFile);
+        }
     }
+
+    private static bool IsManagedPlaylistCoverFile(string fileName) =>
+        !string.IsNullOrWhiteSpace(fileName)
+        && (fileName.StartsWith("native_", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("pl_", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase));
 
     private static void Touch(string path)
     {

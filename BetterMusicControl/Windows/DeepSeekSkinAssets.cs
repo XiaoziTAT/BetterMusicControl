@@ -169,72 +169,76 @@ internal sealed class DeepSeekSkinAssets
 
             // Clipped interior ocean atmosphere: caustic light rays, dual animated waves, rising bubbles
             draw.PushClipRect(pos + new Vector2(1.5f * scale), end - new Vector2(1.5f * scale), true);
-
-            // 2a. Gentle swaying underwater caustic light rays from top-left
-            var rayAlphaBase = (0.048f + 0.020f * hoverEased) * fillAlpha;
-            for (var r = 0; r < 3; r++)
+            try
             {
-                var sway = MathF.Sin(time * (0.55f + r * 0.17f) + r * 2.1f) * 16f * scale;
-                var topX = pos.X + size.X * (0.16f + r * 0.28f) + sway;
-                var rayW = (28f + r * 10f) * scale;
-                var slant = 42f * scale;
-                var colTop = ImGui.GetColorU32(new Vector4(0.58f, 0.92f, 1.00f, rayAlphaBase * (1f - r * 0.15f)));
-                draw.AddQuadFilled(
-                    new Vector2(topX, pos.Y),
-                    new Vector2(topX + rayW, pos.Y),
-                    new Vector2(topX + rayW + slant, pos.Y + size.Y * 0.82f),
-                    new Vector2(topX + slant * 0.85f, pos.Y + size.Y * 0.82f),
-                    colTop);
+                // 2a. Gentle swaying underwater caustic light rays from top-left
+                var rayAlphaBase = (0.048f + 0.020f * hoverEased) * fillAlpha;
+                for (var r = 0; r < 3; r++)
+                {
+                    var sway = MathF.Sin(time * (0.55f + r * 0.17f) + r * 2.1f) * 16f * scale;
+                    var topX = pos.X + size.X * (0.16f + r * 0.28f) + sway;
+                    var rayW = (28f + r * 10f) * scale;
+                    var slant = 42f * scale;
+                    var colTop = ImGui.GetColorU32(new Vector4(0.58f, 0.92f, 1.00f, rayAlphaBase * (1f - r * 0.15f)));
+                    draw.AddQuadFilled(
+                        new Vector2(topX, pos.Y),
+                        new Vector2(topX + rayW, pos.Y),
+                        new Vector2(topX + rayW + slant, pos.Y + size.Y * 0.82f),
+                        new Vector2(topX + slant * 0.85f, pos.Y + size.Y * 0.82f),
+                        colTop);
+                }
+
+                // 2b. Dual-layer live undulating ocean wave bands along the bottom
+                var waveSpeed = 1.15f + activity * 1.15f;
+                var waveAmp = (3.0f + activity * 2.4f) * scale;
+                var backBaseY = end.Y - MathF.Min(size.Y * 0.25f, (isPlaylist ? 38f : 30f) * scale);
+                var frontBaseY = end.Y - MathF.Min(size.Y * 0.16f, (isPlaylist ? 24f : 19f) * scale);
+
+                DrawWaveFillBand(
+                    draw,
+                    pos.X,
+                    end.X,
+                    end.Y,
+                    backBaseY,
+                    waveAmp * 0.95f,
+                    freq: 0.017f / MathF.Max(0.5f, scale),
+                    phase: time * waveSpeed * 0.85f,
+                    fillColor: ImGui.GetColorU32(new Vector4(0.18f, 0.46f, 0.86f, 0.22f * fillAlpha)),
+                    crestColor: ImGui.GetColorU32(new Vector4(0.55f, 0.86f, 1.00f, 0.20f * fillAlpha)),
+                    crestThickness: 1.0f * scale);
+
+                DrawWaveFillBand(
+                    draw,
+                    pos.X,
+                    end.X,
+                    end.Y,
+                    frontBaseY,
+                    waveAmp * 0.72f,
+                    freq: 0.023f / MathF.Max(0.5f, scale),
+                    phase: -time * waveSpeed * 1.15f + 1.8f,
+                    fillColor: ImGui.GetColorU32(new Vector4(0.28f, 0.78f, 0.98f, 0.16f * fillAlpha)),
+                    crestColor: ImGui.GetColorU32(new Vector4(0.75f, 0.96f, 1.00f, 0.34f * fillAlpha)),
+                    crestThickness: 1.15f * scale);
+
+                // 2c. Continuously rising translucent ocean bubbles
+                var bubbleCount = isPlaylist ? 9 : 7;
+                for (var i = 0; i < bubbleCount; i++)
+                {
+                    var seed = (i * 0.6180339887f) % 1f;
+                    var speed = 0.09f + (i % 3) * 0.035f + activity * 0.04f;
+                    var cycle = (time * speed + seed) % 1f;
+                    var bx = pos.X + size.X * (0.09f + ((i * 0.173f + 0.08f) % 0.84f))
+                        + MathF.Sin(time * (1.8f + i * 0.35f) + i * 1.7f) * 6.5f * scale;
+                    var by = end.Y - cycle * (size.Y * 0.88f) - 4f * scale;
+                    var fade = MathF.Sin(cycle * MathF.PI);
+                    var br = (2.1f + (i % 3) * 1.35f) * scale;
+                    DrawOceanBubble(draw, new Vector2(bx, by), br, fade * 0.52f * fillAlpha);
+                }
             }
-
-            // 2b. Dual-layer live undulating ocean wave bands along the bottom
-            var waveSpeed = 1.15f + activity * 1.15f;
-            var waveAmp = (3.0f + activity * 2.4f) * scale;
-            var backBaseY = end.Y - MathF.Min(size.Y * 0.25f, (isPlaylist ? 38f : 30f) * scale);
-            var frontBaseY = end.Y - MathF.Min(size.Y * 0.16f, (isPlaylist ? 24f : 19f) * scale);
-
-            DrawWaveFillBand(
-                draw,
-                pos.X,
-                end.X,
-                end.Y,
-                backBaseY,
-                waveAmp * 0.95f,
-                freq: 0.017f / MathF.Max(0.5f, scale),
-                phase: time * waveSpeed * 0.85f,
-                fillColor: ImGui.GetColorU32(new Vector4(0.18f, 0.46f, 0.86f, 0.22f * fillAlpha)),
-                crestColor: ImGui.GetColorU32(new Vector4(0.55f, 0.86f, 1.00f, 0.20f * fillAlpha)),
-                crestThickness: 1.0f * scale);
-
-            DrawWaveFillBand(
-                draw,
-                pos.X,
-                end.X,
-                end.Y,
-                frontBaseY,
-                waveAmp * 0.72f,
-                freq: 0.023f / MathF.Max(0.5f, scale),
-                phase: -time * waveSpeed * 1.15f + 1.8f,
-                fillColor: ImGui.GetColorU32(new Vector4(0.28f, 0.78f, 0.98f, 0.16f * fillAlpha)),
-                crestColor: ImGui.GetColorU32(new Vector4(0.75f, 0.96f, 1.00f, 0.34f * fillAlpha)),
-                crestThickness: 1.15f * scale);
-
-            // 2c. Continuously rising translucent ocean bubbles
-            var bubbleCount = isPlaylist ? 9 : 7;
-            for (var i = 0; i < bubbleCount; i++)
+            finally
             {
-                var seed = (i * 0.6180339887f) % 1f;
-                var speed = 0.09f + (i % 3) * 0.035f + activity * 0.04f;
-                var cycle = (time * speed + seed) % 1f;
-                var bx = pos.X + size.X * (0.09f + ((i * 0.173f + 0.08f) % 0.84f))
-                    + MathF.Sin(time * (1.8f + i * 0.35f) + i * 1.7f) * 6.5f * scale;
-                var by = end.Y - cycle * (size.Y * 0.88f) - 4f * scale;
-                var fade = MathF.Sin(cycle * MathF.PI);
-                var br = (2.1f + (i % 3) * 1.35f) * scale;
-                DrawOceanBubble(draw, new Vector2(bx, by), br, fade * 0.52f * fillAlpha);
+                draw.PopClipRect();
             }
-
-            draw.PopClipRect();
 
             // 2d. Top glossy glass water-surface refraction sheen
             var glossH = MathF.Min(size.Y * 0.24f, 22f * scale);

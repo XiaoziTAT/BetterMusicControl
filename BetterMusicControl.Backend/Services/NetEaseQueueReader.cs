@@ -18,13 +18,78 @@ internal sealed class NetEaseQueueReader
     private static readonly string[] QueueFileNames = ["playingList", "queue"];
     private static readonly string[] VendorFolderNames = ["Netease", "NetEase"];
 
-    public PlaylistSnapshot? TryRead(string? currentTitle, string? currentArtist)
+    public PlaylistSnapshot? TryRead(string? currentTitle, string? currentArtist) =>
+        TryReadWithSource(currentTitle, currentArtist, out _);
+
+    /// <summary>
+    /// Single-pass non-sleeping check for whether NetEase's persisted
+    /// playingList file is currently empty (used to poll completion of
+    /// <c>playingList/clear</c> without the 120ms empty-retry delay).
+    /// </summary>
+    public bool IsQueueFileEmptyFast()
     {
         foreach (var path in GetCandidateFiles())
         {
-            var snapshot = TryReadFile(path, currentTitle, currentArtist);
+            try
+            {
+                using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                if (stream.Length <= 4)
+                {
+                    return true;
+                }
+
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                var text = reader.ReadToEnd().Trim();
+                if (text is "" or "[]" or "{}")
+                {
+                    return true;
+                }
+
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Array)
+                {
+                    return root.GetArrayLength() == 0;
+                }
+
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var key in new[] { "list", "tracks", "songs", "items" })
+                    {
+                        if (root.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
+                        {
+                            return arr.GetArrayLength() == 0;
+                        }
+                    }
+                }
+
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    public PlaylistSnapshot? TryReadWithSource(
+        string? currentTitle,
+        string? currentArtist,
+        out string activePlaylistId)
+    {
+        activePlaylistId = string.Empty;
+        foreach (var path in GetCandidateFiles())
+        {
+            var snapshot = TryReadFile(path, currentTitle, currentArtist, out var playlistId);
             if (snapshot is not null)
             {
+                activePlaylistId = playlistId;
                 return snapshot;
             }
         }
@@ -164,8 +229,10 @@ internal sealed class NetEaseQueueReader
     private static PlaylistSnapshot? TryReadFile(
         string path,
         string? currentTitle,
-        string? currentArtist)
+        string? currentArtist,
+        out string activePlaylistId)
     {
+        activePlaylistId = string.Empty;
         for (var attempt = 0; attempt < 3; attempt++)
         {
             try
@@ -215,6 +282,7 @@ internal sealed class NetEaseQueueReader
 
                 var items = new List<PlaylistItem>();
                 var playlistName = string.Empty;
+                var detectedPlaylistId = string.Empty;
                 foreach (var entry in entries)
                 {
                     if (entry.ValueKind != JsonValueKind.Object)
@@ -227,6 +295,13 @@ internal sealed class NetEaseQueueReader
                         && textElement.ValueKind == JsonValueKind.String)
                     {
                         playlistName = textElement.GetString() ?? string.Empty;
+                    }
+
+                    if (detectedPlaylistId.Length == 0
+                        && entry.TryGetProperty("href", out var hrefElement)
+                        && hrefElement.ValueKind == JsonValueKind.String)
+                    {
+                        detectedPlaylistId = ExtractPlaylistIdFromHref(hrefElement.GetString());
                     }
 
                     var track = FindTrack(entry);
@@ -272,6 +347,7 @@ internal sealed class NetEaseQueueReader
                     return null;
                 }
 
+                activePlaylistId = detectedPlaylistId;
                 return new PlaylistSnapshot
                 {
                     Items = items,
@@ -295,6 +371,56 @@ internal sealed class NetEaseQueueReader
         }
 
         return null;
+    }
+
+    private static string ExtractPlaylistIdFromHref(string? href)
+    {
+        if (string.IsNullOrWhiteSpace(href))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = href.Trim();
+        // Standard NetEase 3.x format: "/playlist/12726911471" (optionally with trailing slash or query)
+        const string pathMarker = "/playlist/";
+        var pathIdx = trimmed.IndexOf(pathMarker, StringComparison.OrdinalIgnoreCase);
+        if (pathIdx >= 0)
+        {
+            var start = pathIdx + pathMarker.Length;
+            var end = start;
+            while (end < trimmed.Length && char.IsAsciiDigit(trimmed[end]))
+            {
+                end++;
+            }
+
+            if (end > start)
+            {
+                return trimmed[start..end];
+            }
+        }
+
+        // Alternate/web format: "/playlist?id=12726911471"
+        if (trimmed.Contains("playlist", StringComparison.OrdinalIgnoreCase))
+        {
+            const string queryMarker = "id=";
+            var qIdx = trimmed.IndexOf(queryMarker, StringComparison.OrdinalIgnoreCase);
+            if (qIdx >= 0)
+            {
+                var start = qIdx + queryMarker.Length;
+                var end = start;
+                while (end < trimmed.Length && char.IsAsciiDigit(trimmed[end]))
+                {
+                    end++;
+                }
+
+                if (end > start)
+                {
+                    return trimmed[start..end];
+                }
+            }
+        }
+
+        return string.Empty;
     }
 
     private static JsonElement? FindTrack(JsonElement entry)

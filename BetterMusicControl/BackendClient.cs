@@ -86,9 +86,26 @@ internal sealed class BackendClient : IDisposable
             backend,
             [options.PreferredPlayer, options.ThemeMode, options.ShowAlbumArt, options.ShowCoverBackdrop, token])!;
         var json = await task.ConfigureAwait(false);
-        return JsonSerializer.Deserialize<MediaSnapshot>(json, JsonOptions)
+        var snapshot = JsonSerializer.Deserialize<MediaSnapshot>(json, JsonOptions)
             ?? throw new InvalidOperationException("The WinRT backend returned an empty snapshot.");
+        return NormalizeSnapshot(snapshot);
     }
+
+    private static MediaSnapshot NormalizeSnapshot(MediaSnapshot snapshot) =>
+        snapshot with
+        {
+            SourceAppUserModelId = snapshot.SourceAppUserModelId ?? string.Empty,
+            SourceDisplayName = snapshot.SourceDisplayName ?? string.Empty,
+            Title = snapshot.Title ?? string.Empty,
+            Artist = snapshot.Artist ?? string.Empty,
+            AlbumTitle = snapshot.AlbumTitle ?? string.Empty,
+            CoverPath = snapshot.CoverPath ?? string.Empty,
+            BlurredCoverPath = snapshot.BlurredCoverPath ?? string.Empty,
+            LyricText = snapshot.LyricText ?? string.Empty,
+            NextLyricText = snapshot.NextLyricText ?? string.Empty,
+            PlaybackMode = snapshot.PlaybackMode ?? string.Empty,
+            Error = snapshot.Error ?? string.Empty,
+        };
 
     public async Task<bool> ControlAsync(MediaControlKind command)
     {

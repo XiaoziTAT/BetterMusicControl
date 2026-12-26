@@ -574,20 +574,31 @@ internal static class PlayerLauncher
 
         try
         {
+            string? fallbackPath = null;
             foreach (var p in processes)
             {
                 try
                 {
                     var path = p.MainModule?.FileName;
-                    if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                     {
-                        return path;
+                        continue;
                     }
+
+                    var normalized = PreferParentLauncherIfVersioned(path);
+                    if (HasRealPlayerUiWindow(p.Id, processName))
+                    {
+                        return normalized;
+                    }
+
+                    fallbackPath ??= normalized;
                 }
                 catch
                 {
                 }
             }
+
+            return fallbackPath;
         }
         finally
         {
@@ -596,8 +607,34 @@ internal static class PlayerLauncher
                 try { p.Dispose(); } catch { }
             }
         }
+    }
 
-        return null;
+    /// <summary>
+    /// Players like KuGou ship a stable launcher (e.g. KGMusic\KuGou.exe) that
+    /// spawns a versioned binary (e.g. KGMusic\20.1.75.28047\KuGou.exe). Prefer
+    /// the parent launcher when present so updates never break cached paths.
+    /// </summary>
+    private static string PreferParentLauncherIfVersioned(string exePath)
+    {
+        try
+        {
+            var fileName = Path.GetFileName(exePath);
+            var dir = Path.GetDirectoryName(exePath);
+            var parentDir = string.IsNullOrWhiteSpace(dir) ? null : Path.GetDirectoryName(dir);
+            if (!string.IsNullOrWhiteSpace(fileName) && !string.IsNullOrWhiteSpace(parentDir))
+            {
+                var parentExe = Path.Combine(parentDir, fileName);
+                if (File.Exists(parentExe))
+                {
+                    return parentExe;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return exePath;
     }
 
     private static string? TryFindFromAppPaths(string exeName)
@@ -878,21 +915,17 @@ internal static class PlayerLauncher
             return false;
         }
 
-        var found = false;
+        var candidatePidsByName = new Dictionary<int, string>();
         try
         {
             foreach (var proc in all)
             {
-                if (found)
-                {
-                    continue;
-                }
-
                 try
                 {
-                    if (processNames.Contains(proc.ProcessName))
+                    var name = proc.ProcessName;
+                    if (processNames.Contains(name))
                     {
-                        found = true;
+                        candidatePidsByName[proc.Id] = name;
                     }
                 }
                 catch
@@ -908,7 +941,116 @@ internal static class PlayerLauncher
             }
         }
 
+        if (candidatePidsByName.Count == 0)
+        {
+            return false;
+        }
+
+        // Chromium/CEF/Electron players (KuGou, NetEase, QQ Music, Spotify) often
+        // leave orphaned windowless --type=renderer / --type=gpu-process child
+        // processes behind after exit. Require a real player top-level UI window
+        // (visible, minimized, or hidden to system tray) before treating the
+        // player as actively running.
+        return AnyPidHasRealPlayerUiWindow(candidatePidsByName);
+    }
+
+    private static bool HasRealPlayerUiWindow(int pid, string processName) =>
+        AnyPidHasRealPlayerUiWindow(new Dictionary<int, string> { [pid] = processName });
+
+    private static bool AnyPidHasRealPlayerUiWindow(Dictionary<int, string> pidsByName)
+    {
+        var found = false;
+        EnumWindows(
+            (hwnd, _) =>
+            {
+                if (GetWindowThreadProcessId(hwnd, out var owner) == 0
+                    || !pidsByName.TryGetValue((int)owner, out var procName))
+                {
+                    return true;
+                }
+
+                if (string.Equals(procName, "KuGou", StringComparison.OrdinalIgnoreCase))
+                {
+                    // KuGou's main window (visible, minimized, or tray-hidden) always
+                    // uses class "kugou_ui" with "酷狗音乐" in the title (excluding
+                    // the desktop lyrics overlay window). Orphan CEF renderer/utility
+                    // processes own no kugou_ui window at all.
+                    if (string.Equals(GetWindowClassName(hwnd), "kugou_ui", StringComparison.Ordinal))
+                    {
+                        var title = GetWindowTitleText(hwnd);
+                        if (title.Contains("酷狗音乐", StringComparison.Ordinal)
+                            && !title.Contains("桌面歌词", StringComparison.Ordinal))
+                        {
+                            found = true;
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                // For other desktop players (NetEase, QQ Music, Spotify, Apple Music,
+                // foobar2000, custom .exe), accept any real top-level UI window
+                // (visible, minimized, or hidden to tray) that has normal UI
+                // dimensions (>= 200x120) and either is visible or carries a title /
+                // known player main-window class.
+                if (HasNormalUiDimensions(hwnd))
+                {
+                    if (IsWindowVisible(hwnd)
+                        || !string.IsNullOrWhiteSpace(GetWindowTitleText(hwnd))
+                        || IsKnownPlayerMainWindowClass(GetWindowClassName(hwnd)))
+                    {
+                        found = true;
+                        return false;
+                    }
+                }
+
+                return true;
+            },
+            nint.Zero);
         return found;
+    }
+
+    private static bool HasNormalUiDimensions(nint hwnd)
+    {
+        if (!IsIconic(hwnd) && GetWindowRect(hwnd, out var rect))
+        {
+            if ((rect.Right - rect.Left) >= 200 && (rect.Bottom - rect.Top) >= 120)
+            {
+                return true;
+            }
+        }
+
+        var placement = new WINDOWPLACEMENT
+        {
+            length = (uint)Marshal.SizeOf<WINDOWPLACEMENT>(),
+        };
+        if (GetWindowPlacement(hwnd, ref placement))
+        {
+            var w = placement.rcNormalPosition.Right - placement.rcNormalPosition.Left;
+            var h = placement.rcNormalPosition.Bottom - placement.rcNormalPosition.Top;
+            if (w >= 200 && h >= 120)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsKnownPlayerMainWindowClass(string className) =>
+        className is "OrpheusBrowserHost" or "TXGuiFoundation" or "Chrome_WidgetWin_1" or "kugou_ui";
+
+    private static string GetWindowClassName(nint hwnd)
+    {
+        var sb = new StringBuilder(128);
+        return GetClassNameW(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
+    }
+
+    private static string GetWindowTitleText(nint hwnd)
+    {
+        var sb = new StringBuilder(256);
+        return GetWindowTextW(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
     }
 
     private static int? StartProcessMinimizedNoActivate(string exePath, string arguments, Action<string>? logWarn)
@@ -970,10 +1112,15 @@ internal static class PlayerLauncher
         try
         {
             var startedAt = Environment.TickCount64;
-            var deadline = startedAt + 7_500;
+            // Multi-stage launchers (such as KuGou.exe spawning its versioned
+            // subfolder KuGou.exe and a splash screen before kugou_ui) can take
+            // 6-12 seconds on a cold launch to present their real main window.
+            var deadline = startedAt + 14_500;
             long settleUntil = 0;
-            var minimizedHandles = new HashSet<nint>();
-            var nextRefreshHint = startedAt + 1_500;
+            var sawRealMainWindow = false;
+            var isKugou = string.Equals(processName, "KuGou", StringComparison.OrdinalIgnoreCase);
+            var minimizeAttempts = new Dictionary<nint, (int Count, long LastTick)>();
+            var nextRefreshHint = startedAt + 1_000;
 
             while (!cancellationToken.IsCancellationRequested && Environment.TickCount64 < deadline)
             {
@@ -983,7 +1130,7 @@ internal static class PlayerLauncher
                 if (now >= nextRefreshHint)
                 {
                     onRefreshHint?.Invoke();
-                    nextRefreshHint = now + 1_500;
+                    nextRefreshHint = now + 1_000;
                 }
 
                 var candidatePids = CollectMatchingPids(launchedPid, processName);
@@ -996,12 +1143,27 @@ internal static class PlayerLauncher
                 var minimizedAnyThisTick = false;
                 foreach (var hwnd in newlyVisible)
                 {
-                    if (!minimizedHandles.Add(hwnd))
+                    if (!sawRealMainWindow && GetWindowRect(hwnd, out var rc)
+                        && (rc.Right - rc.Left) >= 500
+                        && (rc.Bottom - rc.Top) >= 350)
+                    {
+                        sawRealMainWindow = true;
+                    }
+
+                    minimizeAttempts.TryGetValue(hwnd, out var info);
+                    // Custom-chrome players like KuGou call ShowWindow(SW_SHOWNORMAL)
+                    // repeatedly during cold initialization even when started minimized.
+                    // Re-minimize up to 5 times during startup, then stop so later user
+                    // Alt-Tab restores are never disturbed.
+                    var maxRetries = isKugou ? 5 : 3;
+                    if (info.Count >= maxRetries || (info.Count > 0 && now - info.LastTick < 260))
                     {
                         continue;
                     }
 
-                    ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+                    var cmd = info.Count == 0 ? SW_SHOWMINNOACTIVE : SW_MINIMIZE;
+                    ShowWindowAsync(hwnd, cmd);
+                    minimizeAttempts[hwnd] = (info.Count + 1, now);
                     minimizedAnyThisTick = true;
                 }
 
@@ -1025,13 +1187,15 @@ internal static class PlayerLauncher
 
                 if (minimizedAnyThisTick)
                 {
-                    // Allow a brief 1.4s settle window in case a splash screen closes
-                    // and the player's real main window opens immediately after, then stop
-                    // monitoring so later manual Alt-Tab restores are never disturbed.
-                    settleUntil = Math.Max(settleUntil, now + 1_400);
+                    // Do not let an early splash screen cut the watch short before
+                    // KuGou's real main window (>= 500x350) has appeared and settled.
+                    settleUntil = Math.Max(settleUntil, now + (isKugou ? 3_500 : 2_800));
                 }
 
-                if (settleUntil > 0 && now >= settleUntil)
+                if (settleUntil > 0
+                    && now >= settleUntil
+                    && (!isKugou || sawRealMainWindow)
+                    && now - startedAt >= 5_500)
                 {
                     break;
                 }
@@ -1135,6 +1299,7 @@ internal static class PlayerLauncher
     }
 
     private const int STARTF_USESHOWWINDOW = 0x00000001;
+    private const short SW_MINIMIZE = 6;
     private const short SW_SHOWMINNOACTIVE = 7;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -1220,6 +1385,33 @@ internal static class PlayerLauncher
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINDOWPLACEMENT
+    {
+        public uint length;
+        public uint flags;
+        public uint showCmd;
+        public POINT ptMinPosition;
+        public POINT ptMaxPosition;
+        public RECT rcNormalPosition;
+    }
+
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowPlacement(nint hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(nint hWnd, StringBuilder lpString, int nMaxCount);
 }

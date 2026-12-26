@@ -60,6 +60,7 @@ internal sealed class NetEasePlaybackLogReader
     private bool hasSeenAudioPlayerEvents;
     private long pendingSoftPauseUptimeMs = -1;
     private long smtcMismatchSinceUptimeMs = -1;
+    private long lastSeenRawUptimeMs = -1;
 
     public readonly record struct SeekEvent(TimeSpan Position, DateTime EventUtc);
     public readonly record struct PlaybackStartEvent(DateTime EventUtc, string SongId);
@@ -191,6 +192,7 @@ internal sealed class NetEasePlaybackLogReader
         trackedLastEventUptimeMs = -1;
         pendingSoftPauseUptimeMs = -1;
         smtcMismatchSinceUptimeMs = -1;
+        lastSeenRawUptimeMs = -1;
     }
 
     public void Initialize()
@@ -204,7 +206,7 @@ internal sealed class NetEasePlaybackLogReader
             }
 
             logPath = path;
-            offset = new FileInfo(path).Length;
+            offset = 0;
             carry = [];
             CurrentMode = string.Empty;
             ResetTrackedPlayback();
@@ -403,7 +405,10 @@ internal sealed class NetEasePlaybackLogReader
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length <= 0)
+            var snapshotLength = stream.Length;
+            offset = snapshotLength;
+            carry = [];
+            if (snapshotLength <= 0)
             {
                 return;
             }
@@ -415,10 +420,11 @@ internal sealed class NetEasePlaybackLogReader
             const int chunkSize = 2 * 1024 * 1024;
             const long maxScanBytes = 10L * 1024 * 1024;
             const int maxTimelineChunks = 3;
-            var remaining = Math.Min(stream.Length, maxScanBytes);
-            var endPos = stream.Length;
+            var remaining = Math.Min(snapshotLength, maxScanBytes);
+            var endPos = snapshotLength;
             var buffer = new byte[chunkSize];
             string[]? singleChunkLines = null;
+            long singleChunkStartPos = 0;
             var timelineChunkCount = 0;
             long earliestTimelineStartPos = -1;
             var foundTimelineStart = false;
@@ -445,6 +451,35 @@ internal sealed class NetEasePlaybackLogReader
                     break;
                 }
 
+                if (endPos == snapshotLength)
+                {
+                    // Preserve any incomplete trailing line after the last newline
+                    // so the next incremental Poll() continues seamlessly at snapshotLength.
+                    var lastNl = -1;
+                    for (var idx = read - 1; idx >= 0; idx--)
+                    {
+                        if (buffer[idx] == EncodedNewline)
+                        {
+                            lastNl = idx;
+                            break;
+                        }
+                    }
+
+                    if (lastNl < 0)
+                    {
+                        carry = read <= 1024 * 1024 ? buffer.AsSpan(0, read).ToArray() : [];
+                        break;
+                    }
+
+                    if (lastNl + 1 < read)
+                    {
+                        var tailLen = read - (lastNl + 1);
+                        carry = tailLen <= 1024 * 1024 ? buffer.AsSpan(lastNl + 1, tailLen).ToArray() : [];
+                    }
+
+                    read = lastNl;
+                }
+
                 var decoded = Decode(buffer.AsSpan(0, read));
                 var lines = decoded.Split('\n');
 
@@ -452,10 +487,19 @@ internal sealed class NetEasePlaybackLogReader
                 {
                     timelineChunkCount++;
                     earliestTimelineStartPos = startPos;
-                    singleChunkLines = timelineChunkCount == 1 ? lines : null;
-                    foreach (var line in lines)
+                    if (timelineChunkCount == 1)
                     {
-                        if (TryParseStartLine(line, out _))
+                        singleChunkLines = lines;
+                        singleChunkStartPos = startPos;
+                    }
+                    else
+                    {
+                        singleChunkLines = null;
+                    }
+
+                    for (var li = startPos > 0 ? 1 : 0; li < lines.Length; li++)
+                    {
+                        if (TryParseStartLine(lines[li], out _))
                         {
                             foundTimelineStart = true;
                             break;
@@ -466,9 +510,9 @@ internal sealed class NetEasePlaybackLogReader
                 if (CurrentMode.Length == 0)
                 {
                     var latestMode = string.Empty;
-                    foreach (var line in lines)
+                    for (var li = startPos > 0 ? 1 : 0; li < lines.Length; li++)
                     {
-                        if (TryParseModeLine(line, out var mode))
+                        if (TryParseModeLine(lines[li], out var mode))
                         {
                             latestMode = mode;
                         }
@@ -500,20 +544,21 @@ internal sealed class NetEasePlaybackLogReader
             var nowUptime = Environment.TickCount64;
             if (singleChunkLines is not null)
             {
-                foreach (var line in singleChunkLines)
+                for (var li = singleChunkStartPos > 0 ? 1 : 0; li < singleChunkLines.Length; li++)
                 {
-                    ApplyTimelineLine(line, nowUptime);
+                    ApplyTimelineLine(singleChunkLines[li], nowUptime);
                 }
             }
             else if (earliestTimelineStartPos >= 0)
             {
-                // Multi-chunk cold-start: read forward sequentially without overlap
-                // so no line is ever duplicated or split across chunk boundaries.
+                // Multi-chunk cold-start: read forward sequentially up to snapshotLength
+                // without overlap so no line is ever duplicated or split across chunk boundaries.
                 stream.Seek(earliestTimelineStartPos, SeekOrigin.Begin);
+                var skipPartialFirstLine = earliestTimelineStartPos > 0;
                 var replayCarry = Array.Empty<byte>();
-                while (stream.Position < stream.Length)
+                while (stream.Position < snapshotLength)
                 {
-                    var toRead = (int)Math.Min(stream.Length - stream.Position, chunkSize);
+                    var toRead = (int)Math.Min(snapshotLength - stream.Position, chunkSize);
                     var read = 0;
                     while (read < toRead)
                     {
@@ -531,13 +576,31 @@ internal sealed class NetEasePlaybackLogReader
                         break;
                     }
 
-                    var merged = new byte[replayCarry.Length + read];
+                    var spanOffset = 0;
+                    if (skipPartialFirstLine)
+                    {
+                        var firstNl = Array.IndexOf(buffer, EncodedNewline, 0, read);
+                        if (firstNl < 0)
+                        {
+                            continue;
+                        }
+
+                        spanOffset = firstNl + 1;
+                        skipPartialFirstLine = false;
+                        if (spanOffset >= read)
+                        {
+                            continue;
+                        }
+                    }
+
+                    var usableRead = read - spanOffset;
+                    var merged = new byte[replayCarry.Length + usableRead];
                     if (replayCarry.Length > 0)
                     {
                         Buffer.BlockCopy(replayCarry, 0, merged, 0, replayCarry.Length);
                     }
 
-                    Buffer.BlockCopy(buffer, 0, merged, replayCarry.Length, read);
+                    Buffer.BlockCopy(buffer, spanOffset, merged, replayCarry.Length, usableRead);
 
                     var lastNewline = -1;
                     for (var idx = merged.Length - 1; idx >= 0; idx--)
@@ -562,6 +625,8 @@ internal sealed class NetEasePlaybackLogReader
                         ApplyTimelineLine(line, nowUptime);
                     }
                 }
+
+                carry = replayCarry.Length <= 1024 * 1024 ? replayCarry : [];
             }
         }
         catch
@@ -581,6 +646,14 @@ internal sealed class NetEasePlaybackLogReader
         {
             return;
         }
+
+        if (lastSeenRawUptimeMs > 0 && uptimeMs + 5_000 < lastSeenRawUptimeMs)
+        {
+            // Windows hardware uptime reset across a reboot inside the same log file.
+            ResetTrackedPlayback();
+        }
+
+        lastSeenRawUptimeMs = uptimeMs;
 
         if (TryParseStartLine(line, out var startSongId))
         {

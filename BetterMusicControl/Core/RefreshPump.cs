@@ -12,7 +12,9 @@ public sealed class RefreshPump
     private readonly Func<int> intervalMilliseconds;
     private readonly SemaphoreSlim wake = new(0, 1);
     private readonly CancellationTokenSource stopSource = new();
+    private readonly object lifecycleGate = new();
     private Task? loopTask;
+    private Task? stopTask;
     private int started;
     private int stopped;
     private int refreshCount;
@@ -29,17 +31,21 @@ public sealed class RefreshPump
 
     public void Start()
     {
-        if (Interlocked.Exchange(ref started, 1) != 0)
+        lock (lifecycleGate)
         {
-            throw new InvalidOperationException("The refresh pump has already been started.");
-        }
+            if (Interlocked.Exchange(ref started, 1) != 0)
+            {
+                throw new InvalidOperationException("The refresh pump has already been started.");
+            }
 
-        if (Volatile.Read(ref stopped) != 0)
-        {
-            return;
-        }
+            if (Volatile.Read(ref stopped) != 0)
+            {
+                return;
+            }
 
-        loopTask = Task.Run(() => RunAsync(stopSource.Token));
+            var token = stopSource.Token;
+            loopTask = Task.Run(() => RunAsync(token));
+        }
     }
 
     public void Pulse()
@@ -73,15 +79,24 @@ public sealed class RefreshPump
         }
     }
 
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        if (Interlocked.Exchange(ref stopped, 1) != 0)
+        lock (lifecycleGate)
         {
-            return;
-        }
+            if (stopTask is not null)
+            {
+                return stopTask;
+            }
 
-        stopSource.Cancel();
-        var task = loopTask;
+            Volatile.Write(ref stopped, 1);
+            stopTask = StopCoreAsync(loopTask);
+            return stopTask;
+        }
+    }
+
+    private async Task StopCoreAsync(Task? task)
+    {
+        Cancel();
         if (task != null)
         {
             try

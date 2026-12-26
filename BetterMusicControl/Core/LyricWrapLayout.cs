@@ -63,6 +63,12 @@ internal static class LyricWrapLayout
             var leftChar = normalized[k - 1];
             var rightChar = normalized[k];
 
+            // Never slice inside a UTF-16 surrogate pair (e.g. emoji or supplementary CJK).
+            if (char.IsHighSurrogate(leftChar) && char.IsLowSurrogate(rightChar))
+            {
+                continue;
+            }
+
             // Skip breaks right after spaces (prefer breaking AT the space boundary itself so trim is clean).
             var firstRaw = normalized[..k];
             var firstTrimmed = firstRaw.TrimEnd();
@@ -166,9 +172,15 @@ internal static class LyricWrapLayout
         while (lo <= hi)
         {
             var mid = lo + (hi - lo) / 2;
-            if (measureWidth(text[..mid]) <= maxWidth + 0.5f)
+            var probe = AdjustOutOfSurrogatePair(text, mid);
+            if (probe <= 0)
             {
-                best = mid;
+                probe = Math.Min(text.Length, 2);
+            }
+
+            if (measureWidth(text[..probe]) <= maxWidth + 0.5f)
+            {
+                best = probe;
                 lo = mid + 1;
             }
             else
@@ -177,7 +189,9 @@ internal static class LyricWrapLayout
             }
         }
 
-        return best;
+        return AdjustOutOfSurrogatePair(text, best) is > 0 and var safeBest
+            ? safeBest
+            : Math.Min(text.Length, char.IsHighSurrogate(text[0]) && text.Length >= 2 ? 2 : 1);
     }
 
     private static string EllipsizeToWidth(string text, float maxWidth, Func<string, float> measureWidth)
@@ -189,10 +203,11 @@ internal static class LyricWrapLayout
         while (lo <= hi)
         {
             var mid = lo + (hi - lo) / 2;
-            var candidate = text[..mid].TrimEnd() + ellipsis;
+            var probe = AdjustOutOfSurrogatePair(text, mid);
+            var candidate = text[..probe].TrimEnd() + ellipsis;
             if (measureWidth(candidate) <= maxWidth + 0.5f)
             {
-                best = mid;
+                best = probe;
                 lo = mid + 1;
             }
             else
@@ -207,7 +222,12 @@ internal static class LyricWrapLayout
         }
 
         // Avoid cutting in the middle of an ASCII word right before the ellipsis when a word boundary is nearby.
-        var cut = best;
+        var cut = AdjustOutOfSurrogatePair(text, best);
+        if (cut <= 0)
+        {
+            return ellipsis;
+        }
+
         if (cut < text.Length && IsAsciiWordChar(text[cut - 1]) && IsAsciiWordChar(text[cut]))
         {
             for (var i = cut - 1; i >= Math.Max(1, cut - 8); i--)
@@ -220,9 +240,15 @@ internal static class LyricWrapLayout
             }
         }
 
-        var trimmed = text[..cut].TrimEnd();
+        cut = AdjustOutOfSurrogatePair(text, cut);
+        var trimmed = cut > 0 ? text[..cut].TrimEnd() : string.Empty;
         return trimmed.Length > 0 ? trimmed + ellipsis : ellipsis;
     }
+
+    private static int AdjustOutOfSurrogatePair(string text, int index) =>
+        index > 0 && index < text.Length && char.IsHighSurrogate(text[index - 1]) && char.IsLowSurrogate(text[index])
+            ? index - 1
+            : index;
 
     private static string NormalizeWhitespace(string text)
     {

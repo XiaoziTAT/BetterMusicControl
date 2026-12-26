@@ -86,12 +86,24 @@ internal sealed class WinRtDispatcher : IDisposable
 
         if (Thread.CurrentThread != thread)
         {
+            var joined = false;
             try
             {
-                thread.Join(800);
+                joined = thread.Join(800);
             }
             catch
             {
+            }
+
+            if (joined)
+            {
+                try
+                {
+                    queue.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
     }
@@ -103,7 +115,7 @@ internal sealed class WinRtDispatcher : IDisposable
             queue.Add(action);
             return true;
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
             return false;
         }
@@ -138,7 +150,7 @@ internal sealed class WinRtDispatcher : IDisposable
             {
                 queue.Add(() => callback(state));
             }
-            catch (InvalidOperationException)
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
             {
                 // Dispatcher is shutting down: still run continuation on ThreadPool
                 // so in-flight awaits / SemaphoreSlim releases never hang forever.

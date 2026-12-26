@@ -46,16 +46,14 @@ internal sealed class QqMusicQueueReader
                     return null;
                 }
 
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                if (!TryReadFileStamp(path, out var stamp))
                 {
                     return null;
                 }
 
-                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
                 if (cached is not { } hit || hit.Stamp != stamp || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
-                    var items = ReadQueueFile(path, info.Length);
+                    var items = ReadQueueFile(path, stamp.Length);
                     if (items is null || items.Count == 0)
                     {
                         cached = null;
@@ -104,13 +102,11 @@ internal sealed class QqMusicQueueReader
                     return null;
                 }
 
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                if (!TryReadFileStamp(path, out var stamp))
                 {
                     return null;
                 }
 
-                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
                 var accountId = ResolveAccountId(path, stamp);
                 if (accountId is null)
                 {
@@ -127,7 +123,7 @@ internal sealed class QqMusicQueueReader
                     || hit.AccountId != accountId.Value
                     || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
-                    var lists = ReadUserPlaylistsFile(path, info.Length, accountId.Value);
+                    var lists = ReadUserPlaylistsFile(path, stamp.Length, accountId.Value);
                     if (lists is null)
                     {
                         cachedUserPlaylists = null;
@@ -180,20 +176,18 @@ internal sealed class QqMusicQueueReader
                     return null;
                 }
 
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                if (!TryReadFileStamp(path, out var stamp))
                 {
                     return null;
                 }
 
-                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
                 var accountId = ResolveAccountId(path, stamp);
                 if (accountId is null)
                 {
                     return null;
                 }
 
-                return WithDecodedDatabase(path, info.Length, "qq-playlist-", temp =>
+                return WithDecodedDatabase(path, stamp.Length, "qq-playlist-", temp =>
                 {
                     var catRows = WindowsSqlite.ReadRows(
                         temp,
@@ -258,20 +252,18 @@ internal sealed class QqMusicQueueReader
                     return null;
                 }
 
-                var info = new FileInfo(path);
-                if (!info.Exists || info.Length is < 4096 or > MaximumDatabaseBytes)
+                if (!TryReadFileStamp(path, out var stamp))
                 {
                     return null;
                 }
 
-                var stamp = new FileStamp(info.LastWriteTimeUtc, info.Length);
                 var accountId = ResolveAccountId(path, stamp);
                 if (accountId is null)
                 {
                     return null;
                 }
 
-                var found = WithDecodedDatabase(path, info.Length, "qq-match-", temp =>
+                var found = WithDecodedDatabase(path, stamp.Length, "qq-match-", temp =>
                 {
                     var catRows = WindowsSqlite.ReadRows(
                         temp,
@@ -747,15 +739,16 @@ internal sealed class QqMusicQueueReader
         byte[] bytes;
         try
         {
-            using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length != length || length > MaximumDatabaseBytes)
-            {
-                return null;
-            }
+        using var stream = new FileStream(
+            path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var actualLength = stream.Length;
+        if (actualLength is < 4096 or > MaximumDatabaseBytes)
+        {
+            return null;
+        }
 
-            bytes = new byte[length];
-            stream.ReadExactly(bytes);
+        bytes = new byte[(int)actualLength];
+        stream.ReadExactly(bytes);
         }
         catch
         {
@@ -942,5 +935,70 @@ internal sealed class QqMusicQueueReader
 
     private sealed record AccountMatch(long AccountId);
 
-    private readonly record struct FileStamp(DateTime ModifiedUtc, long Length);
+    private static bool TryReadFileStamp(string path, out FileStamp stamp)
+    {
+        stamp = default;
+        try
+        {
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = stream.Length;
+            if (length is < 4096 or > MaximumDatabaseBytes)
+            {
+                return false;
+            }
+
+            Span<byte> head = stackalloc byte[256];
+            var read = stream.Read(head);
+            var headerHash = ComputeFnv1a64(head[..read]);
+            var modifiedUtc = File.GetLastWriteTimeUtc(path);
+
+            long walLength = 0;
+            ulong walHash = 0;
+            var walPath = path + "-wal";
+            if (File.Exists(walPath))
+            {
+                try
+                {
+                    using var walStream = new FileStream(
+                        walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    walLength = walStream.Length;
+                    Span<byte> walHead = stackalloc byte[64];
+                    var walRead = walStream.Read(walHead);
+                    walHash = ComputeFnv1a64(walHead[..walRead]);
+                }
+                catch
+                {
+                }
+            }
+
+            stamp = new FileStamp(modifiedUtc, length, headerHash, walLength, walHash);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static ulong ComputeFnv1a64(ReadOnlySpan<byte> bytes)
+    {
+        const ulong offsetBasis = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        var hash = offsetBasis;
+        foreach (var b in bytes)
+        {
+            hash ^= b;
+            hash *= prime;
+        }
+
+        return hash;
+    }
+
+    private readonly record struct FileStamp(
+        DateTime ModifiedUtc,
+        long Length,
+        ulong HeaderHash,
+        long WalLength,
+        ulong WalHash);
 }

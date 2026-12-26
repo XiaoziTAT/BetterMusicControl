@@ -70,10 +70,7 @@ internal static class AdaptiveLayoutEngine
         var secondarySize = Math.Clamp(MathF.Round(targetSecondaryPx / effectiveScale * 10f) / 10f, 10f, 24f);
         var playlistSize = Math.Clamp(MathF.Round(targetPlaylistPx / effectiveScale * 10f) / 10f, 11f, 26f);
 
-        var summary = $"自动适配 {vpW:F0}×{vpH:F0} · DPI {dpiScale * 100f:F0}% · 卫月 {globalScale * 100f:F0}%"
-            + $" · 界面 {uiScale * 100f:F0}% · 字体修正 {fontVisualScale:F2}x"
-            + $" · 实际字号 {targetPrimaryPx:F1}/{targetSecondaryPx:F1}/{targetPlaylistPx:F1}px"
-            + $" · 字重 {fontWeight * 100f:F0}%";
+        var summary = $"{vpW:F0}×{vpH:F0} · 界面 {uiScale * 100f:F0}% · 字号 {targetPrimaryPx:F0}/{targetSecondaryPx:F0}/{targetPlaylistPx:F0} · 字重 {fontWeight * 100f:F0}%";
         return new AdaptiveLayoutProposal(uiScale, primarySize, secondarySize, playlistSize, fontWeight, summary);
     }
 

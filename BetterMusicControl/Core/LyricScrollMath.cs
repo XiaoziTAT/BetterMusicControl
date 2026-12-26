@@ -30,18 +30,26 @@ internal static class LyricScrollMath
         bool autoAdaptive,
         bool isTimedLyric)
     {
-        var overflow = textWidthPx - laneWidthPx;
-        if (overflow <= 0.5f || laneWidthPx <= 1f)
+        if (!float.IsFinite(textWidthPx)
+            || !float.IsFinite(laneWidthPx)
+            || laneWidthPx <= 1f)
         {
             return new LyricScrollResult(0f, 0f, 0f, 0f, 0f, IsAdaptive: false);
         }
 
-        var safeElapsed = MathF.Max(0f, elapsedSeconds);
-        var safeBaseSpeed = Math.Clamp(baseSpeedPxPerSec, 10f, 100f);
+        var overflow = textWidthPx - laneWidthPx;
+        if (overflow <= 0.5f)
+        {
+            return new LyricScrollResult(0f, 0f, 0f, 0f, 0f, IsAdaptive: false);
+        }
+
+        var safeElapsed = float.IsFinite(elapsedSeconds) ? MathF.Max(0f, elapsedSeconds) : 0f;
+        var safeBaseSpeed = float.IsFinite(baseSpeedPxPerSec) ? Math.Clamp(baseSpeedPxPerSec, 10f, 100f) : 32f;
+        var safeGap = float.IsFinite(marqueeGapPx) ? MathF.Max(0f, marqueeGapPx) : 42f;
 
         if (!autoAdaptive || !isTimedLyric)
         {
-            var cycle = MathF.Max(1f, textWidthPx + MathF.Max(0f, marqueeGapPx));
+            var cycle = MathF.Max(1f, textWidthPx + safeGap);
             var classicOffset = safeElapsed > ClassicLeadDelaySeconds
                 ? (safeElapsed - ClassicLeadDelaySeconds) * safeBaseSpeed % cycle
                 : 0f;
@@ -54,7 +62,8 @@ internal static class LyricScrollMath
                 IsAdaptive: false);
         }
 
-        var safeFont = Math.Clamp(fontSizePx, 10f, 64f);
+        var safeFont = float.IsFinite(fontSizePx) ? Math.Clamp(fontSizePx, 10f, 64f) : 21f;
+        var safeAvailDuration = float.IsFinite(availableDurationSeconds) ? availableDurationSeconds : 0f;
         var fontScale = Math.Clamp(safeFont / 21f, 0.75f, 2.2f);
 
         // Human-eye readable speed is governed by characters/sec (px/s relative to fontSize),
@@ -63,8 +72,8 @@ internal static class LyricScrollMath
         var prefFactor = Math.Clamp(1.0f + (safeBaseSpeed - 32f) / 160f, 0.78f, 1.28f);
         var maxComfortSpeed = Math.Clamp(safeFont * 6.8f * prefFactor, minSpeed, safeFont * 8.8f);
 
-        var duration = availableDurationSeconds > 0.5f
-            ? Math.Clamp(availableDurationSeconds, 1.0f, 20.0f)
+        var duration = safeAvailDuration > 0.5f
+            ? Math.Clamp(safeAvailDuration, 1.0f, 20.0f)
             : EstimateFallbackDuration(overflow, safeFont);
 
         // Relaxed lead/tail pauses when time is generous; smoothly tighten when the lyric

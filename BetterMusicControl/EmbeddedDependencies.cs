@@ -53,6 +53,8 @@ internal static class EmbeddedDependencies
 
     private static string? pluginDirectory;
     private static string? dependencyDirectory;
+    private static AssemblyLoadContext? registeredContext;
+    private static Func<AssemblyLoadContext, AssemblyName, Assembly?>? registeredHandler;
     private static readonly object StatusGate = new();
     private static string lastActionSummary = "尚未检查运行库状态";
     private static int dependencyOpInProgress;
@@ -90,9 +92,39 @@ internal static class EmbeddedDependencies
     [ModuleInitializer]
     internal static void Initialize()
     {
-        var assembly = typeof(EmbeddedDependencies).Assembly;
-        var context = AssemblyLoadContext.GetLoadContext(assembly) ?? AssemblyLoadContext.Default;
-        context.Resolving += (_, name) => Resolve(name);
+        EnsureResolverRegistered();
+    }
+
+    internal static void EnsureResolverRegistered()
+    {
+        lock (StatusGate)
+        {
+            if (registeredHandler is not null)
+            {
+                return;
+            }
+
+            var assembly = typeof(EmbeddedDependencies).Assembly;
+            var context = AssemblyLoadContext.GetLoadContext(assembly) ?? AssemblyLoadContext.Default;
+            Func<AssemblyLoadContext, AssemblyName, Assembly?> handler = static (_, name) => Resolve(name);
+            context.Resolving += handler;
+            registeredContext = context;
+            registeredHandler = handler;
+        }
+    }
+
+    internal static void UnregisterResolver()
+    {
+        lock (StatusGate)
+        {
+            if (registeredContext is not null && registeredHandler is not null)
+            {
+                registeredContext.Resolving -= registeredHandler;
+            }
+
+            registeredContext = null;
+            registeredHandler = null;
+        }
     }
 
     internal static void SetPluginDirectory(string? directory)
@@ -869,7 +901,8 @@ internal static class EmbeddedDependencies
                     1,
                     FileOptions.DeleteOnClose);
             }
-            catch (IOException) when (Environment.TickCount64 < deadline)
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
+                                       && Environment.TickCount64 < deadline)
             {
                 await Task.Delay(250, cancellationToken).ConfigureAwait(false);
             }
@@ -1076,7 +1109,7 @@ internal static class EmbeddedDependencies
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("BetterMusicControl/1.4.0.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("BetterMusicControl/1.4.1.0");
         return client;
     }
 

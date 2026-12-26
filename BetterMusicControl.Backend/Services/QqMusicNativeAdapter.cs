@@ -156,11 +156,16 @@ internal sealed class QqMusicNativeAdapter : IDisposable
     }
 
     /// <summary>
-    /// Immediately starts playing <paramref name="orderedSongIds"/>[0] and loads
-    /// the remaining tracks into QQ Music's play queue in a single IPC command
-    /// (<c>AddPlaySongsQueue</c> via <c>/playbysongid</c>), avoiding multi-step
-    /// Next/Previous cycling. Falls back to single-track play if the batch call
-    /// is rejected.
+    /// Replaces QQ Music's active play queue (Cat 985) with
+    /// <paramref name="orderedSongIds"/> and immediately starts playing
+    /// <paramref name="orderedSongIds"/>[0] in a single silent IPC command.
+    ///
+    /// QQ Music's <c>HandlePlayBySongID</c> parses comma-separated song IDs in
+    /// a single <c>cmd_count==1</c> entry (<c>id_0==a,b,c&amp;&amp;songtype_0==0,0,0</c>)
+    /// as a full queue replacement (whereas multiple <c>cmd_count</c> entries or
+    /// a single ID append into Cat 201 "试听列表"). Keep the total command line
+    /// safely inside Windows' CreateProcessW limit so large playlists work
+    /// reliably on every machine.
     /// </summary>
     public bool TryPlaySongsQueue(IReadOnlyList<string> orderedSongIds)
     {
@@ -169,8 +174,8 @@ internal sealed class QqMusicNativeAdapter : IDisposable
             return false;
         }
 
-        const int maxSongs = 120;
-        const int maxArgsLength = 6000;
+        const int maxSongs = 1500;
+        const int maxArgsLength = 24000;
         var validIds = new List<string>(Math.Min(orderedSongIds.Count, maxSongs));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var raw in orderedSongIds)
@@ -201,17 +206,27 @@ internal sealed class QqMusicNativeAdapter : IDisposable
             return TryPlaySongById(validIds[0]);
         }
 
-        var builder = new System.Text.StringBuilder(Math.Min(maxArgsLength, validIds.Count * 40 + 48));
+        var idBuilder = new System.Text.StringBuilder(Math.Min(maxArgsLength, validIds.Count * 12));
+        var typeBuilder = new System.Text.StringBuilder(validIds.Count * 2);
         var included = 0;
+        const int prefixOverhead = 48; // "/playbysongid cmd_count==1&&id_0==&&songtype_0=="
         for (var i = 0; i < validIds.Count; i++)
         {
-            var entry = $"&&id_{i}=={validIds[i]}&&songtype_{i}==0";
-            if (builder.Length + entry.Length + 32 > maxArgsLength && included > 0)
+            var id = validIds[i];
+            var extraLen = id.Length + 2 + (included > 0 ? 2 : 0); // id + "0" + two commas
+            if (prefixOverhead + idBuilder.Length + typeBuilder.Length + extraLen > maxArgsLength && included > 0)
             {
                 break;
             }
 
-            builder.Append(entry);
+            if (included > 0)
+            {
+                idBuilder.Append(',');
+                typeBuilder.Append(',');
+            }
+
+            idBuilder.Append(id);
+            typeBuilder.Append('0');
             included++;
         }
 
@@ -220,7 +235,7 @@ internal sealed class QqMusicNativeAdapter : IDisposable
             return TryPlaySongById(validIds[0]);
         }
 
-        var arguments = $"/playbysongid cmd_count=={included}{builder}";
+        var arguments = $"/playbysongid cmd_count==1&&id_0=={idBuilder}&&songtype_0=={typeBuilder}";
         if (RunClientCommand(arguments))
         {
             return true;

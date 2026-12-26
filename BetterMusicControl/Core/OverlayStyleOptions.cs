@@ -117,12 +117,12 @@ public static class SystemFontCatalog
 
     public static string GetFontSourceLabel(OverlayFontSource source) => source switch
     {
-        OverlayFontSource.NotoSansCjkMedium => "思源黑体 Medium（卫月内置·推荐）",
-        OverlayFontSource.NotoSansCjkRegular => "思源黑体 Regular（卫月内置）",
-        OverlayFontSource.SystemFont => "Windows 系统字体",
-        OverlayFontSource.CustomFile => "自定义字体文件（.ttf / .otf / .ttc）",
+        OverlayFontSource.NotoSansCjkMedium => "思源黑体 Medium（推荐）",
+        OverlayFontSource.NotoSansCjkRegular => "思源黑体 Regular",
+        OverlayFontSource.SystemFont => "系统字体",
+        OverlayFontSource.CustomFile => "自定义字体",
         OverlayFontSource.GameAxis => "游戏内置字体（Axis）",
-        _ => "思源黑体 Medium（卫月内置·推荐）",
+        _ => "思源黑体 Medium（推荐）",
     };
 
     private static string[] GetFontDirectories()

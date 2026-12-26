@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.Loader;
 using System.Text.Json;
 using BetterMusicControl.Core;
 using BetterMusicControl.Windows;
@@ -35,6 +36,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     internal GeminiSkinAssets SkinAssets { get; private set; } = null!;
     internal DeepSeekSkinAssets DeepSeekAssets { get; private set; } = null!;
     internal ClaudeSkinAssets ClaudeAssets { get; private set; } = null!;
+    internal GptSkinAssets GptAssets { get; private set; } = null!;
     internal MusicOverlayWindow OverlayWindow { get; private set; } = null!;
     internal MusicPlaylistWindow PlaylistWindow { get; private set; } = null!;
     internal MusicConfigWindow ConfigWindow { get; private set; } = null!;
@@ -54,6 +56,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private int generation;
     private long playPauseFeedbackUntil;
     private bool playPauseFeedbackValue;
+    private long trackSwitchResetUntilTick;
+    private string trackSwitchOriginKey = string.Empty;
+    private long trackSwitchOriginPosMs;
+    private long trackSwitchNonce;
     private float lastAutoVpW = -1f;
     private float lastAutoVpH = -1f;
     private float lastAutoGlobalScale = -1f;
@@ -77,6 +83,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private int userPlaylistsLoadVersion;
     private long nextUserPlaylistsRefreshTick;
     private int userPlaylistsRefreshInFlight;
+    private int playlistTracksRefreshInFlight;
     private int consecutiveEmptyUserPlaylistsRefresh;
     private string lastUserPlaylistsSource = string.Empty;
     private string lastPlaylistSyncTrackKey = string.Empty;
@@ -97,6 +104,26 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private string sourceProbeTimestamp = string.Empty;
 
     public MediaSnapshot Current => Volatile.Read(ref currentSnapshot);
+    public long TrackSwitchNonce => Volatile.Read(ref trackSwitchNonce);
+
+    public bool IsTrackSwitchResetActive(MediaSnapshot state)
+    {
+        var until = Volatile.Read(ref trackSwitchResetUntilTick);
+        if (until <= 0)
+        {
+            return false;
+        }
+
+        if (Environment.TickCount64 >= until)
+        {
+            Volatile.Write(ref trackSwitchResetUntilTick, 0L);
+            return false;
+        }
+
+        var originKey = Volatile.Read(ref trackSwitchOriginKey);
+        return state.HasSession
+            && string.Equals(BuildTrackIdentityKey(state), originKey, StringComparison.Ordinal);
+    }
     public bool QuickLaunchInProgress => Volatile.Read(ref quickLaunchInProgress) != 0;
     public string QuickLaunchStatus =>
         Environment.TickCount64 < Volatile.Read(ref quickLaunchStatusUntilTick)
@@ -158,6 +185,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     assetDirectory = PluginInterface.DalamudAssetDirectory.FullName;
                     var dependencyDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "dependencies");
                     EmbeddedDependencies.SetDirectories(pluginDirectory, dependencyDirectory);
+                    EmbeddedDependencies.EnsureResolverRegistered();
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -224,6 +252,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         SkinAssets = new GeminiSkinAssets(TextureProvider);
                         DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
                         ClaudeAssets = new ClaudeSkinAssets(TextureProvider);
+                        GptAssets = new GptSkinAssets(TextureProvider);
 
                         OverlayWindow = new MusicOverlayWindow(this);
                         PlaylistWindow = new MusicPlaylistWindow(this);
@@ -316,6 +345,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         Interlocked.Exchange(ref backend!, null)?.Dispose();
+        var pluginLoadContext = AssemblyLoadContext.GetLoadContext(typeof(Plugin).Assembly);
+        if (pluginLoadContext is not null && pluginLoadContext != AssemblyLoadContext.Default)
+        {
+            EmbeddedDependencies.UnregisterResolver();
+        }
     }
 
     private void CleanupUiAndServicesOnCallerThread()
@@ -375,6 +409,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         WindowSystem.RemoveAllWindows();
         OverlayWindow?.Dispose();
+        PlaylistWindow?.Dispose();
         IconAtlas?.Dispose();
         VectorTextCache?.Dispose();
         FontManager?.Dispose();
@@ -700,7 +735,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             var resolved = PlayerLauncher.ResolveTarget(Config, overrideTargetKey);
             Volatile.Write(ref quickLaunchStatus, $"正在后台启动 {resolved.DisplayName}…");
-            Volatile.Write(ref quickLaunchStatusUntilTick, Environment.TickCount64 + 10_000);
+            Volatile.Write(ref quickLaunchStatusUntilTick, Environment.TickCount64 + 14_000);
 
             var result = await PlayerLauncher.LaunchInBackgroundAsync(
                 Config,
@@ -726,16 +761,60 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 Chat("BetterMusicControl: " + result.Message);
             }
 
-            // Wait briefly for the launched player to publish its SMTC session while pulsing refreshes.
-            var waitUntil = Environment.TickCount64 + 6_500;
+            // Wait for the launched player to publish its SMTC or native session while pulsing refreshes.
+            // For KuGou, cold launch restores the last track paused without registering Windows SMTC
+            // until playback begins; automatically send Play once KuGou's UI finishes initializing so
+            // it immediately begins playing and binds SMTC + kgplayer.dll cleanly.
+            var isKugouTarget = string.Equals(resolved.Key, "kugou", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(resolved.ProcessName, "KuGou", StringComparison.OrdinalIgnoreCase);
+            var autoPlayAttempts = 0;
+            long nextAutoPlayTick = 0;
+            var waitUntil = Environment.TickCount64 + 16_000;
             while (!isDisposed && !token.IsCancellationRequested && Environment.TickCount64 < waitUntil)
             {
-                if (Current.HasSession)
+                var snap = Current;
+                if (snap.HasSession)
                 {
-                    break;
+                    if (!isKugouTarget || snap.IsPlaying || autoPlayAttempts >= 3)
+                    {
+                        break;
+                    }
+
+                    var nowTick = Environment.TickCount64;
+                    if (nextAutoPlayTick == 0)
+                    {
+                        // Give KuGou's freshly opened kugou_ui ~1.2s to finish binding its footer bar.
+                        nextAutoPlayTick = nowTick + 1_200;
+                        Volatile.Write(ref quickLaunchStatus, "酷狗已启动，正在自动开始播放…");
+                    }
+                    else if (nowTick >= nextAutoPlayTick)
+                    {
+                        autoPlayAttempts++;
+                        try
+                        {
+                            var client = Volatile.Read(ref backend);
+                            if (client is not null && !isDisposed && await client.ControlAsync(MediaControlKind.Play).ConfigureAwait(false))
+                            {
+                                RequestRefresh();
+                                await Task.Delay(1_400, token).ConfigureAwait(false);
+                                RequestRefresh();
+                                await Task.Delay(500, token).ConfigureAwait(false);
+                                if (Current.IsPlaying)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        nextAutoPlayTick = Environment.TickCount64 + 1_500;
+                        continue;
+                    }
                 }
 
-                await Task.Delay(500, token).ConfigureAwait(false);
+                await Task.Delay(400, token).ConfigureAwait(false);
                 RequestRefresh();
             }
 
@@ -870,7 +949,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         || IsKugouSource(sourceAppUserModelId);
 
     public static bool CanPlaySelectedUserPlaylist(string? sourceAppUserModelId) =>
-        IsNetEaseSource(sourceAppUserModelId) || IsQQMusicSource(sourceAppUserModelId);
+        IsNetEaseSource(sourceAppUserModelId)
+        || IsQQMusicSource(sourceAppUserModelId)
+        || IsKugouSource(sourceAppUserModelId);
 
     private static string NextPlaybackMode(string mode) => mode switch
     {
@@ -894,7 +975,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
     {
         try
         {
-            var snapshot = await backend.RefreshAsync(options, token).ConfigureAwait(false);
+            var client = Volatile.Read(ref backend);
+            if (client is null || isDisposed)
+            {
+                firstRefreshCompleted.TrySetResult();
+                return;
+            }
+
+            var snapshot = await client.RefreshAsync(options, token).ConfigureAwait(false);
             if (Environment.TickCount64 < Volatile.Read(ref playPauseFeedbackUntil))
             {
                 snapshot = snapshot with { IsPlaying = Volatile.Read(ref playPauseFeedbackValue) };
@@ -916,6 +1004,24 @@ public sealed class Plugin : IAsyncDalamudPlugin
             {
                 Volatile.Write(ref optimisticVolumePercent, -1f);
             }
+            var resetUntil = Volatile.Read(ref trackSwitchResetUntilTick);
+            if (resetUntil > 0)
+            {
+                var originKey = Volatile.Read(ref trackSwitchOriginKey);
+                var freshKey = BuildTrackIdentityKey(snapshot);
+                var originPosMs = Volatile.Read(ref trackSwitchOriginPosMs);
+                var restartedSameTrack = string.Equals(freshKey, originKey, StringComparison.Ordinal)
+                    && originPosMs >= 1500
+                    && snapshot.Position.TotalMilliseconds < 1500;
+                if (!snapshot.HasSession
+                    || !string.Equals(freshKey, originKey, StringComparison.Ordinal)
+                    || restartedSameTrack
+                    || Environment.TickCount64 >= resetUntil)
+                {
+                    Volatile.Write(ref trackSwitchResetUntilTick, 0L);
+                }
+            }
+
             if (!token.IsCancellationRequested && expectedGeneration == Volatile.Read(ref generation))
             {
                 Volatile.Write(ref currentSnapshot, snapshot);
@@ -1010,15 +1116,26 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     public async Task ExecuteMediaCommandAsync(MediaControlKind command)
     {
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed)
+        {
+            return;
+        }
+
         var optimistic = command is MediaControlKind.PlayPause or MediaControlKind.Play or MediaControlKind.Pause;
+        var isTrackSwitch = command is MediaControlKind.Next or MediaControlKind.Previous;
         if (optimistic)
         {
             ApplyOptimisticPlaybackState(command);
         }
+        else if (isTrackSwitch)
+        {
+            BeginOptimisticTrackSwitch();
+        }
 
         try
         {
-            if (await backend.ControlAsync(command))
+            if (await client.ControlAsync(command))
             {
                 RequestRefresh();
             }
@@ -1028,6 +1145,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 {
                     ClearOptimisticPlaybackState();
                     RequestRefresh();
+                }
+                else if (isTrackSwitch)
+                {
+                    CancelOptimisticTrackSwitch();
                 }
 
                 ChatError("更好的音乐控制界面: 当前播放器未接受该媒体控制命令。");
@@ -1040,6 +1161,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 ClearOptimisticPlaybackState();
                 RequestRefresh();
             }
+            else if (isTrackSwitch)
+            {
+                CancelOptimisticTrackSwitch();
+            }
 
             ChatError("更好的音乐控制界面命令失败: " + exception.Message);
         }
@@ -1047,6 +1172,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     public async Task CyclePlaybackModeAsync()
     {
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed)
+        {
+            return;
+        }
+
         var before = Volatile.Read(ref currentSnapshot);
         if (!before.HasSession || string.IsNullOrEmpty(before.PlaybackMode))
         {
@@ -1057,7 +1188,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         Volatile.Write(ref currentSnapshot, before with { PlaybackMode = next });
         try
         {
-            if (await backend.SetPlaybackModeAsync(next))
+            if (await client.SetPlaybackModeAsync(next))
             {
                 RequestRefresh();
                 return;
@@ -1209,6 +1340,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         // Keep the active-track highlight synchronized when tracks advance while
         // the playlist window remains open.
         var trackKey = BuildTrackSyncKey(current);
+        var verificationPending = Volatile.Read(ref playbackVerificationCts) is not null;
         if (!string.Equals(trackKey, lastPlaylistSyncTrackKey, StringComparison.Ordinal))
         {
             lastPlaylistSyncTrackKey = trackKey;
@@ -1219,14 +1351,24 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 {
                     activeList.CurrentIndex = matched;
                 }
-                else if (string.IsNullOrEmpty(SelectedUserPlaylistId))
+                else if (!verificationPending)
                 {
-                    var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
-                    _ = LoadPlaylistAsync(queueVersion, preserveExistingOnRefresh: true);
-                }
-                else
-                {
-                    activeList.CurrentIndex = -1;
+                    if (string.IsNullOrEmpty(SelectedUserPlaylistId))
+                    {
+                        var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
+                        _ = LoadPlaylistAsync(queueVersion, preserveExistingOnRefresh: true);
+                    }
+                    else
+                    {
+                        // Trigger an immediate ID-based background sync (handles QQ/KuGou
+                        // tracks whose DB title differs slightly from SMTC title) instead
+                        // of blinking CurrentIndex to -1 for 2.5 seconds.
+                        _ = LoadUserPlaylistTracksAsync(
+                            Volatile.Read(ref playlistLoadVersion),
+                            SelectedUserPlaylistId,
+                            SelectedUserPlaylistName,
+                            backgroundRefresh: true);
+                    }
                 }
             }
         }
@@ -1239,6 +1381,31 @@ public sealed class Plugin : IAsyncDalamudPlugin
         nextUserPlaylistsRefreshTick = now + 2500;
         _ = LoadUserPlaylistsAsync(
             Volatile.Read(ref userPlaylistsLoadVersion), backgroundRefresh: true);
+
+        // Also keep the active right-hand track list (either a browsed playlist
+        // or the live queue) synchronized when songs are added/deleted inside
+        // KuGou / QQ Music / NetEase while the playlist window stays open.
+        var trackSwitchPending = IsTrackSwitchResetActive(current)
+            || Volatile.Read(ref playbackVerificationCts) is not null;
+        if (!PlaylistLoading && !PlaylistBusy && !trackSwitchPending)
+        {
+            var currentTracksVersion = Volatile.Read(ref playlistLoadVersion);
+            if (!string.IsNullOrEmpty(SelectedUserPlaylistId))
+            {
+                _ = LoadUserPlaylistTracksAsync(
+                    currentTracksVersion,
+                    SelectedUserPlaylistId,
+                    SelectedUserPlaylistName,
+                    backgroundRefresh: true);
+            }
+            else
+            {
+                _ = LoadPlaylistAsync(
+                    currentTracksVersion,
+                    preserveExistingOnRefresh: true,
+                    backgroundRefresh: true);
+            }
+        }
     }
 
     private async Task LoadUserPlaylistsAsync(int sidebarVersion, bool backgroundRefresh = false)
@@ -1251,7 +1418,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         try
         {
-            var json = await backend.GetUserPlaylistsAsync().ConfigureAwait(false);
+            var client = Volatile.Read(ref backend);
+            if (client is null || isDisposed)
+            {
+                return;
+            }
+
+            var json = await client.GetUserPlaylistsAsync().ConfigureAwait(false);
             if (sidebarVersion != Volatile.Read(ref userPlaylistsLoadVersion))
             {
                 return;
@@ -1372,12 +1545,28 @@ public sealed class Plugin : IAsyncDalamudPlugin
         _ = LoadUserPlaylistTracksAsync(version, playlistId, playlistName);
     }
 
-    private async Task LoadUserPlaylistTracksAsync(int version, string playlistId, string playlistName)
+    private async Task LoadUserPlaylistTracksAsync(
+        int version,
+        string playlistId,
+        string playlistName,
+        bool backgroundRefresh = false)
     {
+        if (backgroundRefresh
+            && Interlocked.CompareExchange(ref playlistTracksRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
         try
         {
+            var client = Volatile.Read(ref backend);
+            if (client is null || isDisposed)
+            {
+                return;
+            }
+
             var current = Current;
-            var json = await backend.GetUserPlaylistTracksAsync(playlistId, playlistName, current.Title, current.Artist).ConfigureAwait(false);
+            var json = await client.GetUserPlaylistTracksAsync(playlistId, playlistName, current.Title, current.Artist).ConfigureAwait(false);
             if (version != Volatile.Read(ref playlistLoadVersion))
             {
                 return;
@@ -1392,16 +1581,35 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             RunOnMainThread(() =>
             {
-                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                if (version != Volatile.Read(ref playlistLoadVersion)
+                    || !PlaylistOpen
+                    || !string.Equals(SelectedUserPlaylistId, playlistId, StringComparison.Ordinal))
                 {
                     return;
                 }
 
                 if (loaded is null)
                 {
+                    if (backgroundRefresh)
+                    {
+                        return;
+                    }
+
                     Playlist = null;
                     PlaylistError = $"未能读取歌单「{playlistName}」的歌曲列表";
                     PlaylistLoading = false;
+                    return;
+                }
+
+                if (backgroundRefresh)
+                {
+                    if (!PlaylistSnapshotsEqual(Playlist, loaded))
+                    {
+                        Playlist = loaded;
+                        PlaylistError = string.Empty;
+                        PlaylistScrollOffset = Math.Clamp(PlaylistScrollOffset, 0, Math.Max(0, loaded.Items.Count - 1));
+                    }
+
                     return;
                 }
 
@@ -1414,6 +1622,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
         catch (Exception exception)
         {
+            if (backgroundRefresh)
+            {
+                return;
+            }
+
             var message = "读取歌单歌曲失败: " + exception.Message;
             RunOnMainThread(() =>
             {
@@ -1427,6 +1640,48 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 PlaylistLoading = false;
             });
         }
+        finally
+        {
+            if (backgroundRefresh)
+            {
+                Volatile.Write(ref playlistTracksRefreshInFlight, 0);
+            }
+        }
+    }
+
+    private static bool PlaylistSnapshotsEqual(PlaylistSnapshot? left, PlaylistSnapshot? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        if (left.CurrentIndex != right.CurrentIndex
+            || !string.Equals(left.PlaylistName, right.PlaylistName, StringComparison.Ordinal)
+            || left.Items.Count != right.Items.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Items.Count; i++)
+        {
+            var a = left.Items[i];
+            var b = right.Items[i];
+            if (!string.Equals(a.Id, b.Id, StringComparison.Ordinal)
+                || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
+                || !string.Equals(a.Artist, b.Artist, StringComparison.Ordinal)
+                || a.IsPlayable != b.IsPlayable)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void NormalizePlaylist(PlaylistSnapshot? snapshot)
@@ -1437,6 +1692,37 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         snapshot.Items ??= [];
+        for (var i = snapshot.Items.Count - 1; i >= 0; i--)
+        {
+            var item = snapshot.Items[i];
+            if (item is null)
+            {
+                snapshot.Items.RemoveAt(i);
+                if (snapshot.CurrentIndex > i)
+                {
+                    snapshot.CurrentIndex--;
+                }
+                else if (snapshot.CurrentIndex == i)
+                {
+                    snapshot.CurrentIndex = -1;
+                }
+
+                continue;
+            }
+
+            if (item.Id is null || item.Title is null || item.Artist is null || item.AvailabilityReason is null)
+            {
+                snapshot.Items[i] = new PlaylistItem(
+                    item.Id ?? string.Empty,
+                    item.Title ?? string.Empty,
+                    item.Artist ?? string.Empty)
+                {
+                    IsPlayable = item.IsPlayable,
+                    AvailabilityReason = item.AvailabilityReason ?? string.Empty,
+                };
+            }
+        }
+
         snapshot.PlaylistName ??= string.Empty;
         snapshot.CurrentIndex = snapshot.Items.Count == 0
             ? -1
@@ -1450,13 +1736,45 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
-        snapshot.Created ??= [];
-        snapshot.Subscribed ??= [];
+        snapshot.Created = NormalizeUserPlaylistList(snapshot.Created);
+        snapshot.Subscribed = NormalizeUserPlaylistList(snapshot.Subscribed);
+    }
+
+    private static List<UserPlaylistEntry> NormalizeUserPlaylistList(List<UserPlaylistEntry>? entries)
+    {
+        if (entries is null)
+        {
+            return [];
+        }
+
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            var entry = entries[i];
+            if (entry is null)
+            {
+                entries.RemoveAt(i);
+                continue;
+            }
+
+            if (entry.Id is null || entry.Name is null || entry.CoverUrl is null || entry.LocalCoverPath is null)
+            {
+                entries[i] = entry with
+                {
+                    Id = entry.Id ?? string.Empty,
+                    Name = entry.Name ?? string.Empty,
+                    CoverUrl = entry.CoverUrl ?? string.Empty,
+                    LocalCoverPath = entry.LocalCoverPath ?? string.Empty,
+                };
+            }
+        }
+
+        return entries;
     }
 
     public async Task PlaySelectedUserPlaylistAsync()
     {
-        if (PlaylistBusy || string.IsNullOrWhiteSpace(SelectedUserPlaylistId))
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed || PlaylistBusy || string.IsNullOrWhiteSpace(SelectedUserPlaylistId))
         {
             return;
         }
@@ -1466,12 +1784,17 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var version = Volatile.Read(ref playlistLoadVersion);
         PlaylistBusy = true;
         PlaylistError = string.Empty;
+        BeginOptimisticTrackSwitch();
         try
         {
-            var accepted = await backend.PlayUserPlaylistAsync(playlistId).ConfigureAwait(false);
+            var accepted = await client.PlayUserPlaylistAsync(playlistId).ConfigureAwait(false);
             if (accepted)
             {
                 ApplyOptimisticPlaybackState(MediaControlKind.Play);
+            }
+            else
+            {
+                CancelOptimisticTrackSwitch();
             }
 
             RunOnMainThread(() =>
@@ -1499,6 +1822,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
         catch (Exception exception)
         {
+            CancelOptimisticTrackSwitch();
             var message = "播放歌单失败: " + exception.Message;
             RunOnMainThread(() =>
             {
@@ -1513,12 +1837,27 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private async Task LoadPlaylistAsync(int version, bool preserveExistingOnRefresh = false)
+    private async Task LoadPlaylistAsync(
+        int version,
+        bool preserveExistingOnRefresh = false,
+        bool backgroundRefresh = false)
     {
+        if (backgroundRefresh
+            && Interlocked.CompareExchange(ref playlistTracksRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
         try
         {
+            var client = Volatile.Read(ref backend);
+            if (client is null || isDisposed)
+            {
+                return;
+            }
+
             var current = Current;
-            var json = await backend.GetPlaylistAsync(current.Title, current.Artist).ConfigureAwait(false);
+            var json = await client.GetPlaylistAsync(current.Title, current.Artist).ConfigureAwait(false);
             if (version != Volatile.Read(ref playlistLoadVersion))
             {
                 return;
@@ -1556,7 +1895,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
             NormalizePlaylist(loaded);
             RunOnMainThread(() =>
             {
-                if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
+                if (version != Volatile.Read(ref playlistLoadVersion)
+                    || !PlaylistOpen
+                    || (backgroundRefresh && !string.IsNullOrEmpty(SelectedUserPlaylistId)))
                 {
                     return;
                 }
@@ -1574,6 +1915,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     return;
                 }
 
+                if (backgroundRefresh && PlaylistSnapshotsEqual(Playlist, loaded))
+                {
+                    return;
+                }
+
                 Playlist = loaded;
                 PlaylistError = string.Empty;
                 if (!preserveExistingOnRefresh)
@@ -1582,6 +1928,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
                         : 0;
                     PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
+                }
+                else
+                {
+                    PlaylistScrollOffset = Math.Clamp(PlaylistScrollOffset, 0, Math.Max(0, loaded.Items.Count - 1));
                 }
 
                 PlaylistLoading = false;
@@ -1607,11 +1957,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 PlaylistLoading = false;
             });
         }
+        finally
+        {
+            if (backgroundRefresh)
+            {
+                Volatile.Write(ref playlistTracksRefreshInFlight, 0);
+            }
+        }
     }
 
     public async Task PlayPlaylistItemAsync(string songId)
     {
-        if (PlaylistBusy)
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed || PlaylistBusy)
         {
             return;
         }
@@ -1635,14 +1993,27 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        BeginOptimisticTrackSwitch();
         try
         {
             var accepted = browsingUserPlaylist && orderedIds.Length > 0
-                ? await backend.PlaySongWithQueueAsync(songId, orderedIds, selectedPlaylistId).ConfigureAwait(false)
-                : await backend.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
+                ? await client.PlaySongWithQueueAsync(songId, orderedIds, selectedPlaylistId).ConfigureAwait(false)
+                : await client.PlayPlaylistItemAsync(songId).ConfigureAwait(false);
+            var actionError = string.Empty;
             if (accepted)
             {
                 ApplyOptimisticPlaybackState(MediaControlKind.Play);
+            }
+            else
+            {
+                CancelOptimisticTrackSwitch();
+                try
+                {
+                    actionError = client.GetLastActionError();
+                }
+                catch
+                {
+                }
             }
 
             RunOnMainThread(() =>
@@ -1678,7 +2049,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 }
                 else
                 {
-                    var actionError = backend.GetLastActionError();
                     PlaylistError = !string.IsNullOrWhiteSpace(actionError)
                         ? actionError
                         : "当前会话未能播放该歌曲。";
@@ -1687,6 +2057,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
         catch (Exception exception)
         {
+            CancelOptimisticTrackSwitch();
             var message = "播放选定歌曲失败: " + exception.Message;
             RunOnMainThread(() =>
             {
@@ -1717,9 +2088,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
     {
         try
         {
-            // NetEase can need a short moment to update SMTC metadata. Polling
-            // avoids declaring a valid track unavailable during that handoff.
-            for (var attempt = 0; attempt < 8; attempt++)
+            // NetEase can need a short moment to switch playlists and update
+            // SMTC metadata. Polling avoids falsely marking a valid track
+            // unavailable during a cross-playlist handoff on slower PCs.
+            for (var attempt = 0; attempt < 11; attempt++)
             {
                 await Task.Delay(350, token).ConfigureAwait(false);
                 if (TrackMatches(Current, requestedItem))
@@ -1800,6 +2172,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     public async Task SeekToAsync(TimeSpan position)
     {
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed)
+        {
+            return;
+        }
+
+        CancelOptimisticTrackSwitch();
         var before = Volatile.Read(ref currentSnapshot);
         var clamped = before.Duration > TimeSpan.Zero
             ? TimeSpan.FromTicks(Math.Clamp(position.Ticks, 0, before.Duration.Ticks))
@@ -1815,7 +2194,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         try
         {
-            if (await backend.SeekAsync(clamped).ConfigureAwait(false))
+            if (await client.SeekAsync(clamped).ConfigureAwait(false))
             {
                 RequestRefresh();
             }
@@ -1834,6 +2213,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     public async Task SetVolumeAsync(float volumePercent)
     {
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed)
+        {
+            return;
+        }
+
         var target = Math.Clamp(volumePercent, 0f, 100f);
         var requestVersion = Interlocked.Increment(ref volumeFeedbackVersion);
         var before = Volatile.Read(ref currentSnapshot);
@@ -1846,7 +2231,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         try
         {
-            if (await backend.SetVolumeAsync(target).ConfigureAwait(false))
+            if (await client.SetVolumeAsync(target).ConfigureAwait(false))
             {
                 RequestRefresh();
             }
@@ -1884,9 +2269,15 @@ public sealed class Plugin : IAsyncDalamudPlugin
     }
     public async Task SetMutedAsync(bool muted)
     {
+        var client = Volatile.Read(ref backend);
+        if (client is null || isDisposed)
+        {
+            return;
+        }
+
         try
         {
-            if (await backend.SetMutedAsync(muted))
+            if (await client.SetMutedAsync(muted))
             {
                 RequestRefresh();
             }
@@ -1941,6 +2332,28 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void ClearOptimisticPlaybackState() =>
         Volatile.Write(ref playPauseFeedbackUntil, 0L);
+
+    private static string BuildTrackIdentityKey(MediaSnapshot snapshot) =>
+        (snapshot.SourceAppUserModelId ?? string.Empty)
+        + "\u001f" + (snapshot.Title ?? string.Empty)
+        + "\u001f" + (snapshot.Artist ?? string.Empty);
+
+    private void BeginOptimisticTrackSwitch()
+    {
+        var current = Volatile.Read(ref currentSnapshot);
+        if (!current.HasSession)
+        {
+            return;
+        }
+
+        Volatile.Write(ref trackSwitchOriginKey, BuildTrackIdentityKey(current));
+        Volatile.Write(ref trackSwitchOriginPosMs, (long)Math.Max(0.0, current.Position.TotalMilliseconds));
+        Volatile.Write(ref trackSwitchResetUntilTick, Environment.TickCount64 + 2200L);
+        Interlocked.Increment(ref trackSwitchNonce);
+    }
+
+    private void CancelOptimisticTrackSwitch() =>
+        Volatile.Write(ref trackSwitchResetUntilTick, 0L);
 
     public void Chat(string message) => RunOnMainThread(() => ChatGui.Print(message));
 

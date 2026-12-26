@@ -113,6 +113,33 @@ internal static class ConnectionTransitionEffects
                     break;
                 }
 
+                case OverlayThemeStyle.GptDragon:
+                {
+                    // "Silver Dragon Wing Unfurl & Arcane Sweep": luminous forged-silver dragon-wing
+                    // energy blades surging across the obsidian crystal, trailed by a razor-bright
+                    // moonlight refraction flash and faint silver rune arc.
+                    var wingReach = cardSize.X * (0.22f + 0.90f * sweepEased);
+                    var silverBlade = ImGui.GetColorU32(new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.56f * env));
+                    var astralBlade = ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.42f * env));
+
+                    for (var w = 0; w < 2; w++)
+                    {
+                        var rArc = wingReach * (1f - w * 0.20f);
+                        draw.PathClear();
+                        draw.PathArcTo(vinylCenter, rArc, -0.72f, 0.72f, 36);
+                        draw.PathStroke(w == 0 ? silverBlade : astralBlade, ImDrawFlags.None, (w == 0 ? 2.4f : 1.3f) * scale);
+                    }
+
+                    var bandW = 86f * scale;
+                    var slant = 32f * scale;
+                    var x = cardPos.X - bandW - slant + (cardSize.X + bandW * 2f + slant * 2f) * sweepEased;
+                    DrawDiagonalRibbon(draw, x, cardPos.Y, end.Y, bandW, slant,
+                        new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.18f * env),
+                        new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.34f * env),
+                        new Vector4(GptSkinAssets.PlatinumSilver.X, GptSkinAssets.PlatinumSilver.Y, GptSkinAssets.PlatinumSilver.Z, 0.22f * env));
+                    break;
+                }
+
                 case OverlayThemeStyle.NetEaseRed:
                 {
                     // Sharp crimson laser scanline sweeping horizontally from the vinyl record
@@ -324,6 +351,73 @@ internal static class ConnectionTransitionEffects
                 break;
             }
 
+            case OverlayThemeStyle.GptDragon:
+            {
+                // Silver Arcane Magic-Circle Awakening: expanding forged-silver rune rings +
+                // inscribed counter-rotating hexagram + radiating 6-petal silver sigils & 4-point silver stars.
+                var r1 = vinylRadius * (1.02f + 0.62f * burstEased);
+                var r2 = vinylRadius * (0.98f + 1.00f * EaseOutQuart(burstRaw));
+                GptSkinAssets.DrawArcaneMagicCircle(draw, vinylCenter, r1, t * 2.4f, scale, 0.72f * alpha);
+                draw.AddCircle(
+                    vinylCenter,
+                    r2,
+                    ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.48f * alpha)),
+                    64,
+                    1.2f * scale);
+
+                var orbRx = vinylRadius * (1.16f + 0.70f * burstEased);
+                var orbRy = vinylRadius * (0.42f + 0.24f * burstEased);
+                GptSkinAssets.DrawTiltedOrbit(
+                    draw,
+                    vinylCenter,
+                    orbRx,
+                    orbRy,
+                    -0.42f + burstEased * 0.22f,
+                    ImGui.GetColorU32(new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.80f * alpha)),
+                    1.45f * scale,
+                    48);
+                GptSkinAssets.DrawTiltedOrbit(
+                    draw,
+                    vinylCenter,
+                    orbRx * 0.94f,
+                    orbRy * 0.88f,
+                    0.42f - burstEased * 0.22f,
+                    ImGui.GetColorU32(new Vector4(GptSkinAssets.PlatinumSilver.X, GptSkinAssets.PlatinumSilver.Y, GptSkinAssets.PlatinumSilver.Z, 0.60f * alpha)),
+                    1.15f * scale,
+                    48);
+
+                const int motes = 12;
+                for (var i = 0; i < motes; i++)
+                {
+                    var ang = i * (MathF.Tau / motes) + burstEased * 0.36f;
+                    var dist = vinylRadius * (0.82f + (0.52f + (i % 3) * 0.25f) * burstEased);
+                    var pt = vinylCenter + new Vector2(MathF.Cos(ang), MathF.Sin(ang)) * dist;
+                    if (i % 4 == 0)
+                    {
+                        GptSkinAssets.DrawOpenAiKnot(
+                            draw,
+                            pt,
+                            (4.4f * scale) * (0.55f + 0.45f * fadeOut),
+                            burstEased * 1.8f + i,
+                            ImGui.GetColorU32(new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.90f * alpha)),
+                            MathF.Max(0.85f, 0.9f * scale),
+                            ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.92f * alpha)));
+                    }
+                    else
+                    {
+                        GptSkinAssets.DrawFourPointSilverStar(
+                            draw,
+                            pt,
+                            (4.0f + (i % 3) * 0.9f) * scale * (0.55f + 0.45f * fadeOut),
+                            ImGui.GetColorU32(new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.94f * alpha)),
+                            ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.45f * alpha)),
+                            burstEased * 1.4f + i);
+                    }
+                }
+
+                break;
+            }
+
             case OverlayThemeStyle.NetEaseRed:
             {
                 // Twin crimson acoustic shockwave rings + rotating crimson tonearm light arc
@@ -406,6 +500,7 @@ internal static class ConnectionTransitionEffects
             OverlayThemeStyle.GeminiAnime => new Vector2(12f * scale * e, -7f * scale * e),
             OverlayThemeStyle.DeepSeekWhale => new Vector2(4f * scale * e, -11f * scale * e),
             OverlayThemeStyle.ClaudeOjousama => new Vector2(8f * scale * e, -5f * scale * e),
+            OverlayThemeStyle.GptDragon => new Vector2(6f * scale * e, -8f * scale * e),
             OverlayThemeStyle.NetEaseRed => new Vector2(18f * scale * e, 0f),
             _ => new Vector2(0f, -9f * scale * e),
         };

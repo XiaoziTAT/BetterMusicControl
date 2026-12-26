@@ -181,43 +181,47 @@ internal sealed class ClaudeSkinAssets
                 ImDrawFlags.RoundCornersBottom);
 
             draw.PushClipRect(pos + new Vector2(1.5f * scale), end - new Vector2(1.5f * scale), true);
-
-            // 1a. Huge slowly turning Claude spark watermark (bottom-right, breathes with the music)
-            var wmRadius = MathF.Min(size.Y * (isPlaylist ? 0.34f : 0.78f), 120f * scale);
-            var wmCenter = isPlaylist
-                ? new Vector2(end.X - wmRadius * 0.55f, end.Y - wmRadius * 0.55f)
-                : new Vector2(end.X - wmRadius * 0.62f, end.Y - wmRadius * 0.30f);
-            var breathe = 1f + 0.035f * MathF.Sin(time * 2.2f) * activity;
-            DrawSpark(draw, wmCenter, wmRadius * breathe, time * 0.06f,
-                ImGui.GetColorU32(new Vector4(Coral.X, Coral.Y, Coral.Z, (0.055f + hoverEased * 0.015f) * fill)), 0.17f);
-
-            // 1b. Drifting coral sparks + gold dust floating up like tea steam
-            var count = isPlaylist ? 9 : 7;
-            for (var i = 0; i < count; i++)
+            try
             {
-                var seed = (i * 0.6180339887f) % 1f;
-                var speed = 0.045f + (i % 3) * 0.018f + activity * 0.03f;
-                var cycle = (time * speed + seed) % 1f;
-                var x = pos.X + size.X * (0.07f + ((i * 0.197f + 0.05f) % 0.86f))
-                    + MathF.Sin(time * (0.9f + i * 0.23f) + i * 1.9f) * 7f * scale;
-                var y = end.Y - cycle * size.Y * 0.95f;
-                var fade = MathF.Sin(cycle * MathF.PI) * fill;
-                if (i % 2 == 0)
+                // 1a. Huge slowly turning Claude spark watermark (bottom-right, breathes with the music)
+                var wmRadius = MathF.Min(size.Y * (isPlaylist ? 0.34f : 0.78f), 120f * scale);
+                var wmCenter = isPlaylist
+                    ? new Vector2(end.X - wmRadius * 0.55f, end.Y - wmRadius * 0.55f)
+                    : new Vector2(end.X - wmRadius * 0.62f, end.Y - wmRadius * 0.30f);
+                var breathe = 1f + 0.035f * MathF.Sin(time * 2.2f) * activity;
+                DrawSpark(draw, wmCenter, wmRadius * breathe, time * 0.06f,
+                    ImGui.GetColorU32(new Vector4(Coral.X, Coral.Y, Coral.Z, (0.055f + hoverEased * 0.015f) * fill)), 0.17f);
+
+                // 1b. Drifting coral sparks + gold dust floating up like tea steam
+                var count = isPlaylist ? 9 : 7;
+                for (var i = 0; i < count; i++)
                 {
-                    DrawSpark(draw, new Vector2(x, y), (2.6f + (i % 3) * 0.9f) * scale, time * 0.8f + i,
-                        ImGui.GetColorU32(new Vector4(Coral.X, Coral.Y, Coral.Z, 0.30f * fade)), 0.26f);
+                    var seed = (i * 0.6180339887f) % 1f;
+                    var speed = 0.045f + (i % 3) * 0.018f + activity * 0.03f;
+                    var cycle = (time * speed + seed) % 1f;
+                    var x = pos.X + size.X * (0.07f + ((i * 0.197f + 0.05f) % 0.86f))
+                        + MathF.Sin(time * (0.9f + i * 0.23f) + i * 1.9f) * 7f * scale;
+                    var y = end.Y - cycle * size.Y * 0.95f;
+                    var fade = MathF.Sin(cycle * MathF.PI) * fill;
+                    if (i % 2 == 0)
+                    {
+                        DrawSpark(draw, new Vector2(x, y), (2.6f + (i % 3) * 0.9f) * scale, time * 0.8f + i,
+                            ImGui.GetColorU32(new Vector4(Coral.X, Coral.Y, Coral.Z, 0.30f * fade)), 0.26f);
+                    }
+                    else
+                    {
+                        draw.AddCircleFilled(new Vector2(x, y), (1.1f + (i % 3) * 0.45f) * scale,
+                            ImGui.GetColorU32(new Vector4(Gold.X, Gold.Y, Gold.Z, 0.45f * fade)), 10);
+                    }
                 }
-                else
-                {
-                    draw.AddCircleFilled(new Vector2(x, y), (1.1f + (i % 3) * 0.45f) * scale,
-                        ImGui.GetColorU32(new Vector4(Gold.X, Gold.Y, Gold.Z, 0.45f * fade)), 10);
-                }
+
+                // 1c. Scalloped lace hem along the bottom edge
+                DrawLaceHem(draw, pos.X, end.X, end.Y, scale, fill);
             }
-
-            // 1c. Scalloped lace hem along the bottom edge
-            DrawLaceHem(draw, pos.X, end.X, end.Y, scale, fill);
-
-            draw.PopClipRect();
+            finally
+            {
+                draw.PopClipRect();
+            }
 
             // 1d. Porcelain gloss on top
             var glossH = MathF.Min(size.Y * 0.22f, 20f * scale);

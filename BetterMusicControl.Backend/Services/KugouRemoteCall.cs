@@ -37,6 +37,9 @@ internal static class KugouRemoteCall
         nint process, nint address, byte[] buffer, nuint size, out nuint written);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushInstructionCache(nint process, nint baseAddress, nuint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint CreateRemoteThread(
         nint process,
         nint attributes,
@@ -111,13 +114,15 @@ internal static class KugouRemoteCall
                 return false;
             }
 
+            FlushInstructionCache(process, remote, (nuint)stub.Length);
+
             thread = CreateRemoteThread(process, nint.Zero, nuint.Zero, remote, nint.Zero, 0, out _);
             if (thread == nint.Zero)
             {
                 return false;
             }
 
-            threadFinished = WaitForSingleObject(thread, 4000) == 0;
+            threadFinished = WaitForSingleObject(thread, 6000) == 0;
             if (!threadFinished)
             {
                 return false;
@@ -177,10 +182,10 @@ internal static class KugouRemoteCall
         writer.Write(seekMethod);
         // call rax
         writer.Write([0xFF, 0xD0]);
-        // mov rcx,80000000h ; dec rcx ; jnz short back
+        // mov rcx,08000000h ; dec rcx ; jnz short back
         writer.Write((byte)0x48);
         writer.Write((byte)0xB9);
-        writer.Write(0x80000000L);
+        writer.Write(0x08000000L);
         writer.Write([0x48, 0xFF, 0xC9, 0x75, 0xFB]);
         // add rsp,28h ; xor eax,eax ; ret
         writer.Write([0x48, 0x83, 0xC4, 0x28, 0x31, 0xC0, 0xC3]);

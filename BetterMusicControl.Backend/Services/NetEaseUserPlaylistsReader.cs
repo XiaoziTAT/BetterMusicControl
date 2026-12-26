@@ -23,9 +23,11 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 {
     private const int MaxHttpResponseBytes = 4 * 1024 * 1024;
     private const int MaxPlaylistCoverBytes = 512 * 1024;
+    private const long CoverFailureCooldownMs = 5 * 60 * 1000;
     private const int SqliteOpenReadOnly = 0x00000001;
     private const int SqliteOpenUri = 0x00000040;
     private const int SqliteRow = 100;
+    private const int SqliteDone = 101;
 
     private static readonly string[] VendorFolderNames = ["Netease", "NetEase"];
 
@@ -33,6 +35,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     private readonly HttpClient httpClient;
     private readonly SemaphoreSlim downloadSlots = new(8, 8);
     private readonly ConcurrentDictionary<string, byte> inflightDownloads = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> failedCoversUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedPlaylistDetail> detailCache = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource disposeCts = new();
     private readonly object cacheGate = new();
@@ -40,6 +43,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     private string cachedDbPath = string.Empty;
     private long cachedDbTicks;
     private long cachedDbLength;
+    private long cachedWalTicks;
+    private long cachedWalLength;
     private string cachedUid = string.Empty;
     private UserPlaylistsSnapshot? cachedSnapshot;
     private int disposed;
@@ -51,6 +56,9 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_close(IntPtr db);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int sqlite3_busy_timeout(IntPtr db, int ms);
 
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, out IntPtr tail);
@@ -101,6 +109,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
         long ticks;
         long length;
+        long walTicks = 0;
+        long walLength = 0;
         try
         {
             var info = new FileInfo(dbPath);
@@ -111,6 +121,13 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
             ticks = info.LastWriteTimeUtc.Ticks;
             length = info.Length;
+
+            var walInfo = new FileInfo(dbPath + "-wal");
+            if (walInfo.Exists)
+            {
+                walTicks = walInfo.LastWriteTimeUtc.Ticks;
+                walLength = walInfo.Length;
+            }
         }
         catch
         {
@@ -124,7 +141,9 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                 && string.Equals(cachedDbPath, dbPath, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(cachedUid, uid, StringComparison.Ordinal)
                 && cachedDbTicks == ticks
-                && cachedDbLength == length)
+                && cachedDbLength == length
+                && cachedWalTicks == walTicks
+                && cachedWalLength == walLength)
             {
                 baseSnapshot = cachedSnapshot;
             }
@@ -144,6 +163,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                 cachedUid = uid;
                 cachedDbTicks = ticks;
                 cachedDbLength = length;
+                cachedWalTicks = walTicks;
+                cachedWalLength = walLength;
                 cachedSnapshot = baseSnapshot;
             }
         }
@@ -159,7 +180,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     {
         if (Volatile.Read(ref disposed) != 0
             || string.IsNullOrWhiteSpace(playlistId)
-            || playlistId.Any(c => !char.IsDigit(c)))
+            || playlistId.Any(c => !char.IsAsciiDigit(c)))
         {
             return null;
         }
@@ -216,7 +237,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                         foreach (var idObj in idsArr.EnumerateArray())
                         {
                             var tid = ReadIdString(idObj, "id");
-                            if (!string.IsNullOrEmpty(tid) && tid.All(char.IsDigit))
+                            if (!string.IsNullOrEmpty(tid) && tid.All(char.IsAsciiDigit))
                             {
                                 apiTrackIds.Add(tid);
                             }
@@ -312,7 +333,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     {
         if (Volatile.Read(ref disposed) != 0
             || string.IsNullOrEmpty(playlistId)
-            || playlistId.Any(c => !char.IsDigit(c)))
+            || playlistId.Any(c => !char.IsAsciiDigit(c)))
         {
             return null;
         }
@@ -325,8 +346,16 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
         try
         {
-            var sql = $"SELECT jsonStr FROM playlistTrackIds WHERE id = '{playlistId}' OR id LIKE '%{playlistId}%' LIMIT 1;";
-            var raw = QuerySingleText(dbPath, sql);
+            var raw = QuerySingleText(
+                dbPath,
+                $"SELECT jsonStr FROM playlistTrackIds WHERE id = '{playlistId}' LIMIT 1;");
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                raw = QuerySingleText(
+                    dbPath,
+                    $"SELECT jsonStr FROM playlistTrackIds WHERE id LIKE '%{playlistId}%' AND id NOT GLOB '*[0-9]{playlistId}*' AND id NOT GLOB '*{playlistId}[0-9]*' LIMIT 1;");
+            }
+
             if (string.IsNullOrWhiteSpace(raw))
             {
                 return null;
@@ -342,7 +371,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             foreach (var item in arr.EnumerateArray())
             {
                 var idText = ReadIdString(item, "id");
-                if (!string.IsNullOrWhiteSpace(idText) && idText.All(char.IsDigit))
+                if (!string.IsNullOrWhiteSpace(idText) && idText.All(char.IsAsciiDigit))
                 {
                     ids.Add(idText);
                 }
@@ -367,7 +396,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         const int batchSize = 200;
         for (var offset = 0; offset < trackIds.Count; offset += batchSize)
         {
-            var chunk = trackIds.Skip(offset).Take(batchSize).Where(id => id.All(char.IsDigit)).ToList();
+            var chunk = trackIds.Skip(offset).Take(batchSize).Where(id => id.All(char.IsAsciiDigit)).ToList();
             if (chunk.Count == 0)
             {
                 continue;
@@ -375,7 +404,13 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
             var inClause = string.Join(",", chunk.Select(id => $"'{id}'"));
             var sql = $"SELECT jsonStr FROM dbTrack WHERE id IN ({inClause});";
-            foreach (var raw in QueryColumnTexts(dbPath, sql))
+            var rows = QueryColumnTexts(dbPath, sql);
+            if (rows is null)
+            {
+                continue;
+            }
+
+            foreach (var raw in rows)
             {
                 try
                 {
@@ -513,8 +548,9 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             }
 
             if (artistNorm.Length == 0
-                || items[i].Artist.Contains(artistNorm, StringComparison.OrdinalIgnoreCase)
-                || artistNorm.Contains(items[i].Artist, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(items[i].Artist)
+                    && (items[i].Artist.Contains(artistNorm, StringComparison.OrdinalIgnoreCase)
+                        || artistNorm.Contains(items[i].Artist.Trim(), StringComparison.OrdinalIgnoreCase))))
             {
                 return i;
             }
@@ -528,11 +564,11 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         try
         {
             string? raw = null;
-            if (!string.IsNullOrEmpty(uid) && uid.All(char.IsDigit))
+            if (!string.IsNullOrEmpty(uid) && uid.All(char.IsAsciiDigit))
             {
                 raw = QuerySingleText(
                     dbPath,
-                    $"SELECT jsonStr FROM requestCache WHERE id LIKE '%/eapi/user/playlist%' AND id LIKE '%{uid}%' ORDER BY rowid DESC LIMIT 1;");
+                    $"SELECT jsonStr FROM requestCache WHERE id LIKE '%/eapi/user/playlist%' AND id LIKE '%{uid}%' AND id NOT GLOB '*[0-9]{uid}*' AND id NOT GLOB '*{uid}[0-9]*' ORDER BY rowid DESC LIMIT 1;");
             }
 
             if (string.IsNullOrWhiteSpace(raw))
@@ -690,6 +726,11 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         if (!IsSupportedImageFile(localPath))
         {
             TryDelete(localPath);
+            if (failedCoversUntil.TryGetValue(localPath, out var retryAt) && Environment.TickCount64 < retryAt)
+            {
+                return entry;
+            }
+
             QueueCoverDownload(thumbUrl, localPath);
         }
 
@@ -709,12 +750,14 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         _ = Task.Run(async () =>
         {
             var acquired = false;
+            var succeeded = false;
             try
             {
                 await downloadSlots.WaitAsync(token).ConfigureAwait(false);
                 acquired = true;
-                if (File.Exists(destinationPath))
+                if (IsSupportedImageFile(destinationPath))
                 {
+                    succeeded = true;
                     return;
                 }
 
@@ -736,6 +779,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                 {
                     await File.WriteAllBytesAsync(tmp, bytes, token).ConfigureAwait(false);
                     File.Move(tmp, destinationPath, overwrite: true);
+                    succeeded = true;
                 }
                 catch
                 {
@@ -767,6 +811,20 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                     catch
                     {
                     }
+                }
+
+                if (succeeded)
+                {
+                    failedCoversUntil.TryRemove(destinationPath, out _);
+                }
+                else if (Volatile.Read(ref disposed) == 0)
+                {
+                    if (failedCoversUntil.Count > 512)
+                    {
+                        failedCoversUntil.Clear();
+                    }
+
+                    failedCoversUntil[destinationPath] = Environment.TickCount64 + CoverFailureCooldownMs;
                 }
 
                 inflightDownloads.TryRemove(destinationPath, out _);
@@ -936,7 +994,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             }
 
             var candidate = key[idx..end];
-            return candidate.All(char.IsDigit) ? candidate : string.Empty;
+            return candidate.All(char.IsAsciiDigit) ? candidate : string.Empty;
         }
         catch
         {
@@ -1019,7 +1077,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                 try
                 {
                     var text = File.ReadAllText(infoPath, Encoding.UTF8).Trim();
-                    if (text.Length > 0 && text.All(char.IsDigit))
+                    if (text.Length > 0 && text.All(char.IsAsciiDigit))
                     {
                         uid = text;
                     }
@@ -1037,43 +1095,52 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
 
     private static string? QuerySingleText(string dbPath, string sql)
     {
-        foreach (var text in QueryColumnTexts(dbPath, sql))
-        {
-            return text;
-        }
-
-        return null;
+        var rows = QueryColumnTexts(dbPath, sql);
+        return rows is { Count: > 0 } ? rows[0] : null;
     }
 
-    private static List<string> QueryColumnTexts(string dbPath, string sql)
+    private static List<string>? QueryColumnTexts(string dbPath, string sql)
     {
-        var results = new List<string>();
-        // Build a real file URI so usernames or installation paths containing
-        // '#', '?' or spaces cannot change the SQLite URI semantics.
-        var uri = new Uri(dbPath, UriKind.Absolute).AbsoluteUri + "?immutable=1";
-        var rc = sqlite3_open_v2(ToUtf8Z(uri), out var db, SqliteOpenReadOnly | SqliteOpenUri, IntPtr.Zero);
+        // Prefer standard read-only mode with a short busy timeout so live WAL
+        // transactions in webdb.dat-wal are visible and properly read-locked;
+        // fall back to an immutable URI only if the folder is read-only.
+        var rc = sqlite3_open_v2(ToUtf8Z(dbPath), out var db, SqliteOpenReadOnly, IntPtr.Zero);
         if (rc != 0 || db == IntPtr.Zero)
         {
             if (db != IntPtr.Zero)
             {
                 sqlite3_close(db);
+                db = IntPtr.Zero;
             }
 
-            return results;
+            var uri = WindowsSqlite.BuildImmutableSqliteUri(dbPath);
+            rc = sqlite3_open_v2(ToUtf8Z(uri), out db, SqliteOpenReadOnly | SqliteOpenUri, IntPtr.Zero);
+            if (rc != 0 || db == IntPtr.Zero)
+            {
+                if (db != IntPtr.Zero)
+                {
+                    sqlite3_close(db);
+                }
+
+                return null;
+            }
         }
 
         try
         {
+            sqlite3_busy_timeout(db, 80);
             var sqlBytes = ToUtf8Z(sql);
             rc = sqlite3_prepare_v2(db, sqlBytes, sqlBytes.Length - 1, out var stmt, out _);
             if (rc != 0 || stmt == IntPtr.Zero)
             {
-                return results;
+                return null;
             }
 
             try
             {
-                while (sqlite3_step(stmt) == SqliteRow)
+                var results = new List<string>();
+                int stepRc;
+                while ((stepRc = sqlite3_step(stmt)) == SqliteRow)
                 {
                     var ptr = sqlite3_column_text(stmt, 0);
                     var len = sqlite3_column_bytes(stmt, 0);
@@ -1086,6 +1153,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
                     Marshal.Copy(ptr, buf, 0, len);
                     results.Add(Encoding.UTF8.GetString(buf));
                 }
+
+                return stepRc == SqliteDone ? results : null;
             }
             finally
             {
@@ -1096,8 +1165,6 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         {
             sqlite3_close(db);
         }
-
-        return results;
     }
 
     private static byte[] ToUtf8Z(string value)

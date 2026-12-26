@@ -87,6 +87,9 @@ internal readonly record struct QqMusicModuleLayout(
             var codeHeader = headers.SectionHeaders.FirstOrDefault(section => section.Name == ".text");
             var data = headers.SectionHeaders.FirstOrDefault(section => section.Name == ".data");
             if ((codeHeader.SectionCharacteristics & SectionCharacteristics.MemExecute) == 0
+                || codeHeader.VirtualAddress <= 0
+                || codeHeader.VirtualSize <= 0
+                || (long)codeHeader.VirtualAddress + codeHeader.VirtualSize > pe.SizeOfImage
                 || (data.SectionCharacteristics & SectionCharacteristics.MemWrite) == 0
                 || data.VirtualAddress <= 0
                 || data.VirtualSize <= 0
@@ -114,7 +117,7 @@ internal readonly record struct QqMusicModuleLayout(
                 ? new QqMusicModuleLayout(playing, restored, low, version)
                 : null;
         }
-        catch (BadImageFormatException)
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
         {
             return null;
         }
@@ -256,6 +259,7 @@ internal readonly record struct KugouPlayerModuleLayout(
     int RootRva,
     int PlayerVtableRva,
     int SongVtableRva,
+    int SeekRootRva,
     NativeModuleFingerprint Version)
 {
     internal const int SongPointerOffset = 0x30;
@@ -263,6 +267,13 @@ internal readonly record struct KugouPlayerModuleLayout(
     internal const int DurationOffset = 0x118;
     internal const int PositionOffset = 0x120;
     internal const int MixSongIdOffset = 0x128;
+
+    private static readonly string[] SeekAnchorStrings =
+    [
+        "UploadKGPlayerDump",
+        "EnableUseCostomPresenter",
+        "[PlaybackControl::MultimediaCore",
+    ];
 
     private static ReadOnlySpan<short> Singleton =>
     [
@@ -343,9 +354,15 @@ internal readonly record struct KugouPlayerModuleLayout(
                 }
             }
 
-            return resolved;
+            if (resolved is not { } found)
+            {
+                return null;
+            }
+
+            var seekRootRva = ResolveSeekRootRva(image, sections, cancellationToken);
+            return found with { SeekRootRva = seekRootRva };
         }
-        catch (BadImageFormatException)
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
         {
             return null;
         }
@@ -399,8 +416,353 @@ internal readonly record struct KugouPlayerModuleLayout(
 
         var songVtable = FindSongVtable(image, sections, songRva);
         return songVtable is { } song && playerVtable != song
-            ? new((int)slot, (int)playerVtable, song, default)
+            ? new((int)slot, (int)playerVtable, song, 0, default)
             : null;
+    }
+
+    /// <summary>
+    /// Dynamically locates the x64 kugou.dll MultimediaCore seek service
+    /// singleton slot across client versions without hardcoding PE timestamps
+    /// or image sizes.
+    /// Tier 1 walks from MultimediaCore's unique diagnostic strings in .rdata
+    /// to its .pdata RUNTIME_FUNCTION and extracts the unique thread-safe
+    /// singleton getter called inside it.
+    /// Tier 2 falls back to scanning singleton getters whose constructor sets
+    /// the dual vtable + +0x10/+0x18 audio sub-object layout.
+    /// </summary>
+    private static int ResolveSeekRootRva(
+        ReadOnlySpan<byte> image,
+        ImmutableArray<SectionHeader> sections,
+        CancellationToken cancellationToken)
+    {
+        var byAnchor = ResolveSeekRootByMultimediaCoreAnchor(image, sections, cancellationToken);
+        if (byAnchor > 0)
+        {
+            return byAnchor;
+        }
+
+        return ResolveSeekRootBySingletonConstructor(image, sections, cancellationToken);
+    }
+
+    private static int ResolveSeekRootByMultimediaCoreAnchor(
+        ReadOnlySpan<byte> image,
+        ImmutableArray<SectionHeader> sections,
+        CancellationToken cancellationToken)
+    {
+        var pdata = sections.FirstOrDefault(section => section.Name == ".pdata");
+        if (pdata.PointerToRawData <= 0
+            || pdata.SizeOfRawData < 12
+            || pdata.PointerToRawData > image.Length - pdata.SizeOfRawData)
+        {
+            return 0;
+        }
+
+        var pdataBytes = image.Slice(pdata.PointerToRawData, pdata.SizeOfRawData);
+        var resolvedSlots = new HashSet<int>();
+
+        foreach (var anchor in SeekAnchorStrings)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var needle = System.Text.Encoding.Unicode.GetBytes(anchor);
+            foreach (var roSection in sections)
+            {
+                if (!HasAnyFlag(roSection, SectionCharacteristics.MemRead)
+                    || HasAnyFlag(roSection, SectionCharacteristics.MemExecute)
+                    || roSection.PointerToRawData <= 0
+                    || roSection.SizeOfRawData <= needle.Length
+                    || roSection.PointerToRawData > image.Length - roSection.SizeOfRawData)
+                {
+                    continue;
+                }
+
+                var dataSpan = image.Slice(roSection.PointerToRawData, roSection.SizeOfRawData);
+                var searchOffset = 0;
+                while (searchOffset < dataSpan.Length)
+                {
+                    var idx = dataSpan[searchOffset..].IndexOf(needle);
+                    if (idx < 0)
+                    {
+                        break;
+                    }
+
+                    var stringRva = roSection.VirtualAddress + searchOffset + idx;
+                    searchOffset += idx + 2;
+
+                    foreach (var execSection in sections)
+                    {
+                        var code = GetExecutableSection(image, execSection);
+                        if (code.Length < 16)
+                        {
+                            continue;
+                        }
+
+                        for (var i = 2; i <= code.Length - 4; i++)
+                        {
+                            // RIP-relative ModRM byte (mod=00, rm=101 -> (b & 0xC7) == 0x05)
+                            // preceded by REX.W + LEA/MOV (48/4C 8D/8B).
+                            if ((code[i - 1] & 0xC7) != 0x05
+                                || (code[i - 2] is not (0x8D or 0x8B)))
+                            {
+                                continue;
+                            }
+
+                            var disp = BinaryPrimitives.ReadInt32LittleEndian(code.Slice(i, 4));
+                            if ((long)execSection.VirtualAddress + i + 4 + disp != stringRva)
+                            {
+                                continue;
+                            }
+
+                            var refRva = execSection.VirtualAddress + i - 2;
+                            if (!TryFindRuntimeFunction(pdataBytes, refRva, out var fnBegin, out var fnEnd))
+                            {
+                                continue;
+                            }
+
+                            var fnLength = fnEnd - fnBegin;
+                            if (fnLength is < 32 or > 0x10000)
+                            {
+                                continue;
+                            }
+
+                            var fnCode = GetCode(image, sections, fnBegin, fnLength);
+                            if (fnCode.Length != fnLength)
+                            {
+                                continue;
+                            }
+
+                            var fnSlots = new HashSet<int>();
+                            for (var callOff = 0; callOff <= fnCode.Length - 5; callOff++)
+                            {
+                                if (fnCode[callOff] != 0xE8)
+                                {
+                                    continue;
+                                }
+
+                                var callDisp = BinaryPrimitives.ReadInt32LittleEndian(fnCode.Slice(callOff + 1, 4));
+                                var calleeRva = (long)fnBegin + callOff + 5 + callDisp;
+                                if (TryExtractThreadSafeSingleton(image, sections, calleeRva, out var slotRva, out _))
+                                {
+                                    fnSlots.Add(slotRva);
+                                }
+                            }
+
+                            if (fnSlots.Count == 1)
+                            {
+                                resolvedSlots.Add(fnSlots.First());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return resolvedSlots.Count == 1 ? resolvedSlots.First() : 0;
+    }
+
+    private static int ResolveSeekRootBySingletonConstructor(
+        ReadOnlySpan<byte> image,
+        ImmutableArray<SectionHeader> sections,
+        CancellationToken cancellationToken)
+    {
+        ReadOnlySpan<byte> movRaxRip = [0x48, 0x8B, 0x05];
+        var resolved = 0;
+        foreach (var section in sections)
+        {
+            var code = GetExecutableSection(image, section);
+            var scanned = 0;
+            while (code.Length - scanned >= 0x50)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var match = code[scanned..].IndexOf(movRaxRip);
+                if (match < 0)
+                {
+                    break;
+                }
+
+                var offset = scanned + match;
+                scanned = offset + 1;
+
+                var candidateRva = (long)section.VirtualAddress + offset;
+                if (!TryExtractThreadSafeSingleton(image, sections, candidateRva, out var slotRva, out var ctorRva)
+                    || ctorRva <= 0)
+                {
+                    continue;
+                }
+
+                if (!MatchesSeekServiceConstructor(image, sections, ctorRva))
+                {
+                    continue;
+                }
+
+                if (resolved != 0 && resolved != slotRva)
+                {
+                    return 0;
+                }
+
+                resolved = slotRva;
+            }
+        }
+
+        return resolved;
+    }
+
+    private static bool TryExtractThreadSafeSingleton(
+        ReadOnlySpan<byte> image,
+        ImmutableArray<SectionHeader> sections,
+        long fnRva,
+        out int slotRva,
+        out long ctorRva)
+    {
+        slotRva = 0;
+        ctorRva = 0;
+        var fn = GetCode(image, sections, fnRva, 0x90);
+        if (fn.Length < 0x48)
+        {
+            return false;
+        }
+
+        var maxStart = Math.Min(24, fn.Length - 0x40);
+        for (var p = 0; p <= maxStart; p++)
+        {
+            if (fn[p] != 0x48 || fn[p + 1] != 0x8B || fn[p + 2] != 0x05)
+            {
+                continue;
+            }
+
+            var s1 = ReadRipTarget(fn, fnRva, p + 3);
+            if (!sections.Any(section => HasAnyFlag(section, SectionCharacteristics.MemWrite)
+                                         && ContainsVirtualRange(section, s1, sizeof(long))))
+            {
+                continue;
+            }
+
+            var casEnd = -1;
+            var casLimit = Math.Min(fn.Length - 9, p + 34);
+            for (var q = p + 7; q <= casLimit; q++)
+            {
+                if (fn[q] == 0xF0
+                    && fn[q + 1] == 0x48
+                    && fn[q + 2] == 0x0F
+                    && fn[q + 3] == 0xB1
+                    && (fn[q + 4] & 0xC7) == 0x05
+                    && ReadRipTarget(fn, fnRva, q + 5) == s1)
+                {
+                    casEnd = q + 9;
+                    break;
+                }
+            }
+
+            if (casEnd < 0)
+            {
+                continue;
+            }
+
+            var storeLimit = Math.Min(fn.Length - 7, casEnd + 76);
+            for (var r = casEnd; r <= storeLimit; r++)
+            {
+                if (fn[r] == 0x48
+                    && fn[r + 1] == 0x89
+                    && (fn[r + 2] & 0xC7) == 0x05
+                    && ReadRipTarget(fn, fnRva, r + 3) == s1)
+                {
+                    // Last relative call before the singleton pointer store is the constructor.
+                    for (var k = r - 5; k >= casEnd; k--)
+                    {
+                        if (fn[k] == 0xE8)
+                        {
+                            ctorRva = ReadRipTarget(fn, fnRva, k + 1);
+                            break;
+                        }
+                    }
+
+                    slotRva = (int)s1;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesSeekServiceConstructor(
+        ReadOnlySpan<byte> image,
+        ImmutableArray<SectionHeader> sections,
+        long ctorRva)
+    {
+        var ctor = GetCode(image, sections, ctorRva, 0xD8);
+        if (ctor.Length < 0xB8)
+        {
+            return false;
+        }
+
+        // Verify dual vtable writes [rcx] / [rcx+0x08] from .rdata and sub-object
+        // allocations of 0x38 (stored at [rbx+0x10]) and 0x20 (stored at [rbx+0x18]).
+        var vtableWrites = 0;
+        var hasAlloc38 = false;
+        var hasAlloc20 = false;
+        var hasStore10 = false;
+        var hasStore18 = false;
+        for (var i = 0; i <= ctor.Length - 10; i++)
+        {
+            if (ctor[i] == 0x48 && ctor[i + 1] == 0x8D && (ctor[i + 2] & 0xC7) == 0x05)
+            {
+                var target = ReadRipTarget(ctor, ctorRva, i + 3);
+                if (IsVtable(sections, target))
+                {
+                    vtableWrites++;
+                }
+            }
+
+            if (ctor[i] == 0xB9 && ctor[i + 2] == 0x00 && ctor[i + 3] == 0x00 && ctor[i + 4] == 0x00)
+            {
+                if (ctor[i + 1] == 0x38) hasAlloc38 = true;
+                if (ctor[i + 1] == 0x20) hasAlloc20 = true;
+            }
+
+            if (ctor[i] == 0x48 && ctor[i + 1] == 0x89 && (ctor[i + 2] & 0xC0) == 0x40)
+            {
+                if (ctor[i + 3] == 0x10) hasStore10 = true;
+                if (ctor[i + 3] == 0x18) hasStore18 = true;
+            }
+        }
+
+        return vtableWrites >= 6 && hasAlloc38 && hasAlloc20 && hasStore10 && hasStore18;
+    }
+
+    private static bool TryFindRuntimeFunction(
+        ReadOnlySpan<byte> pdataBytes,
+        int rva,
+        out int beginAddress,
+        out int endAddress)
+    {
+        var count = pdataBytes.Length / 12;
+        var low = 0;
+        var high = count - 1;
+        while (low <= high)
+        {
+            var mid = (low + high) >>> 1;
+            var off = mid * 12;
+            var begin = BinaryPrimitives.ReadInt32LittleEndian(pdataBytes.Slice(off, 4));
+            var end = BinaryPrimitives.ReadInt32LittleEndian(pdataBytes.Slice(off + 4, 4));
+            if (rva < begin)
+            {
+                high = mid - 1;
+            }
+            else if (rva >= end)
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                beginAddress = begin;
+                endAddress = end;
+                return true;
+            }
+        }
+
+        beginAddress = 0;
+        endAddress = 0;
+        return false;
     }
 
     private static int? FindSongVtable(

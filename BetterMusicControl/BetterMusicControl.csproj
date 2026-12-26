@@ -11,9 +11,9 @@
         <SatelliteResourceLanguages>xxx</SatelliteResourceLanguages>
         <AssemblyName>BetterMusicControl</AssemblyName>
         <RootNamespace>BetterMusicControl</RootNamespace>
-        <Version>1.4.0.0</Version>
+        <Version>1.4.1.0</Version>
         <Authors>xiaozi</Authors>
-        <Description>精致的 FFXIV 游戏内迷你音乐控制悬浮窗，原生适配网易云音乐、QQ 音乐与酷狗音乐：支持内存读取酷狗进度与 QQ 曲目 ID、进度跳转、播放模式切换、真实播放队列、账号歌单侧栏与实时桌面歌词。</Description>
+        <Description>FFXIV 游戏内迷你音乐播放器与实时歌词悬浮窗，支持网易云音乐、QQ 音乐、酷狗音乐与 Spotify。</Description>
         <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
         <DebugType Condition="'$(Configuration)' != 'Release'">embedded</DebugType>
         <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
@@ -100,6 +100,18 @@
         </EmbeddedResource>
         <EmbeddedResource Include="images\deepseek_lounge.png">
             <LogicalName>BetterMusicControl.Embedded.deepseek_lounge.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\gpt_chibi_main.png">
+            <LogicalName>BetterMusicControl.Embedded.gpt_chibi_main.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\gpt_chibi_playlist.png">
+            <LogicalName>BetterMusicControl.Embedded.gpt_chibi_playlist.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\gpt_chibi_mini.png">
+            <LogicalName>BetterMusicControl.Embedded.gpt_chibi_mini.png</LogicalName>
             <WithCulture>false</WithCulture>
         </EmbeddedResource>
     </ItemGroup>

@@ -4,290 +4,67 @@ using System.Runtime.InteropServices;
 namespace BetterMusicControl.Services;
 
 /// <summary>
-/// Minimal Core Audio interop for the current player's per-application volume.
-/// Falls back to the default multimedia endpoint volume when a process session
-/// cannot be matched (for example package-hosted players).
+/// Per-application Core Audio volume controller using raw COM vtable calls
+/// (CoCreateInstance + IUnknown::QueryInterface/Release) with zero CLR
+/// [ComImport] RCWs.
+///
+/// MMDeviceEnumerator is an in-process COM singleton in MMDevApi.dll. Using
+/// [ComImport] classes inside a collectible AssemblyLoadContext collides in the
+/// CLR's process-wide RCW cache whenever any other plugin, host component, or
+/// reloaded instance holds an MMDeviceEnumerator RCW, causing
+/// InvalidCastException ("Unable to cast object of type 'MMDeviceEnumerator' to
+/// type 'MMDeviceEnumerator'") and locking the volume slider at 0%. Calling
+/// raw COM vtables directly bypasses the RCW table completely and guarantees
+/// deterministic native Release() isolation across reloads and coexisting plugins.
 /// </summary>
-internal sealed class AudioVolumeController
+internal sealed unsafe class AudioVolumeController
 {
-    private enum EDataFlow
-    {
-        eRender,
-        eCapture,
-        eAll,
-    }
-
-    private enum ERole
-    {
-        eConsole,
-        eMultimedia,
-        eCommunications,
-    }
-
-    [Flags]
-    private enum CLSCTX : uint
-    {
-        CLSCTX_ALL = 0x17,
-    }
-
+    private const int DataFlowRender = 0;
+    private const int RoleMultimedia = 1;
     private const uint DeviceStateActive = 0x00000001u;
+    private const uint ClsCtxAll = 0x17u;
+    private const uint CoInitMultithreaded = 0x0u;
+    private const int CoENotInitialized = unchecked((int)0x800401F0);
+    private const int SessionStateInactive = 0;
+    private const int SessionStateActive = 1;
+    private const int SessionStateExpired = 2;
 
-    [ComImport]
-    [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumerator
-    {
-    }
+    private static readonly Guid ClsidMMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
+    private static readonly Guid IidMMDeviceEnumerator = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
+    private static readonly Guid IidAudioSessionManager2 = new("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
+    private static readonly Guid IidAudioSessionControl2 = new("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D");
+    private static readonly Guid IidSimpleAudioVolume = new("87CE5498-68D6-44E5-9215-6DA47EF883D8");
+    private static readonly Guid IidAudioMeterInformation = new("C02216F6-8C67-4B5B-9D00-D008E73E0064");
+    private static readonly Guid IidAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
 
-    [ComImport]
-    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceCollection
-    {
-        [PreserveSig]
-        int GetCount(out uint pcDevices);
+    private volatile bool systemMutedByFallback;
 
-        [PreserveSig]
-        int Item(uint nDevice, out IMMDevice ppDevice);
-    }
+    [DllImport("ole32.dll")]
+    private static extern int CoCreateInstance(
+        in Guid rclsid,
+        nint pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        out nint ppv);
 
-    [ComImport]
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
-    {
-        [PreserveSig]
-        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(nint pvReserved, uint dwCoInit);
 
-        [PreserveSig]
-        int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
-
-        [PreserveSig]
-        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
-
-        [PreserveSig]
-        int RegisterEndpointNotificationCallback(nint pClient);
-
-        [PreserveSig]
-        int UnregisterEndpointNotificationCallback(nint pClient);
-    }
-
-    [ComImport]
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
-    {
-        [PreserveSig]
-        int Activate(ref Guid iid, CLSCTX dwClsCtx, nint pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-
-        [PreserveSig]
-        int OpenPropertyStore(uint stgmAccess, out nint ppProperties);
-
-        [PreserveSig]
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-
-        [PreserveSig]
-        int GetState(out uint pdwState);
-    }
-
-    [ComImport]
-    [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionManager2
-    {
-        [PreserveSig]
-        int GetAudioSessionControl(nint audioSessionGuid, uint streamFlags, out nint sessionControl);
-
-        [PreserveSig]
-        int GetSimpleAudioVolume(nint audioSessionGuid, uint streamFlags, out ISimpleAudioVolume audioVolume);
-
-        [PreserveSig]
-        int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
-
-        [PreserveSig]
-        int RegisterSessionNotification(nint sessionNotification);
-
-        [PreserveSig]
-        int UnregisterSessionNotification(nint sessionNotification);
-
-        [PreserveSig]
-        int RegisterDuckNotification([MarshalAs(UnmanagedType.LPWStr)] string sessionId, nint duckNotification);
-
-        [PreserveSig]
-        int UnregisterDuckNotification(nint duckNotification);
-    }
-
-    [ComImport]
-    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionEnumerator
-    {
-        [PreserveSig]
-        int GetCount(out int sessionCount);
-
-        [PreserveSig]
-        int GetSession(int sessionCount, out IAudioSessionControl2 session);
-    }
-
-    [ComImport]
-    [Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionControl2
-    {
-        [PreserveSig]
-        int GetState(out int state);
-
-        [PreserveSig]
-        int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string displayName);
-
-        [PreserveSig]
-        int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string displayName, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string iconPath);
-
-        [PreserveSig]
-        int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string iconPath, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetGroupingParam(out Guid groupingId);
-
-        [PreserveSig]
-        int SetGroupingParam(ref Guid groupingId, ref Guid eventContext);
-
-        [PreserveSig]
-        int RegisterAudioSessionNotification(nint newNotifications);
-
-        [PreserveSig]
-        int UnregisterAudioSessionNotification(nint newNotifications);
-
-        [PreserveSig]
-        int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string retVal);
-
-        [PreserveSig]
-        int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string retVal);
-
-        [PreserveSig]
-        int GetProcessId(out uint retVal);
-
-        [PreserveSig]
-        int IsSystemSoundsSession();
-
-        [PreserveSig]
-        int SetDuckingPreference(bool optOut);
-    }
-
-    [ComImport]
-    [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISimpleAudioVolume
-    {
-        [PreserveSig]
-        int SetMasterVolume(float level, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetMasterVolume(out float level);
-
-        [PreserveSig]
-        int SetMute([MarshalAs(UnmanagedType.Bool)] bool isMuted, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetMute([MarshalAs(UnmanagedType.Bool)] out bool isMuted);
-    }
-
-    [ComImport]
-    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioEndpointVolume
-    {
-        [PreserveSig]
-        int RegisterControlChangeNotify(nint notify);
-
-        [PreserveSig]
-        int UnregisterControlChangeNotify(nint notify);
-
-        [PreserveSig]
-        int GetChannelCount(out uint channelCount);
-
-        [PreserveSig]
-        int SetMasterVolumeLevel(float levelDb, ref Guid eventContext);
-
-        [PreserveSig]
-        int SetMasterVolumeLevelScalar(float level, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetMasterVolumeLevel(out float levelDb);
-
-        [PreserveSig]
-        int GetMasterVolumeLevelScalar(out float level);
-
-        [PreserveSig]
-        int SetChannelVolumeLevel(uint channelNumber, float levelDb, ref Guid eventContext);
-
-        [PreserveSig]
-        int SetChannelVolumeLevelScalar(uint channelNumber, float level, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetChannelVolumeLevel(uint channelNumber, out float levelDb);
-
-        [PreserveSig]
-        int GetChannelVolumeLevelScalar(uint channelNumber, out float level);
-
-        [PreserveSig]
-        int SetMute([MarshalAs(UnmanagedType.Bool)] bool isMuted, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetMute([MarshalAs(UnmanagedType.Bool)] out bool isMuted);
-
-        [PreserveSig]
-        int GetVolumeStepInfo(out uint step, out uint stepCount);
-
-        [PreserveSig]
-        int VolumeStepUp(ref Guid eventContext);
-
-        [PreserveSig]
-        int VolumeStepDown(ref Guid eventContext);
-
-        [PreserveSig]
-        int QueryHardwareSupport(out uint hardwareSupportMask);
-
-        [PreserveSig]
-        int GetVolumeRange(out float volumeMinDb, out float volumeMaxDb, out float volumeIncrementDb);
-    }
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
 
     public (float Percent, bool IsMuted)? GetVolume(string? sourceAppUserModelId)
     {
         try
         {
-            var observedVolume = 0f;
-            var observedMute = false;
-            if (TryWithApplicationSession(sourceAppUserModelId, volume =>
-                {
-                    if (volume.GetMasterVolume(out var level) < 0)
-                    {
-                        return false;
-                    }
-
-                    observedMute = volume.GetMute(out var muted) >= 0 && muted;
-                    observedVolume = Math.Clamp(level, 0f, 1f) * 100f;
-                    return true;
-                }))
+            if (TryReadApplicationVolume(sourceAppUserModelId, out var appPercent, out var appMuted))
             {
-                return (observedVolume, observedMute);
+                return (appPercent, appMuted);
             }
 
-            if (TryWithSystemVolume(volume =>
-                {
-                    if (volume.GetMasterVolumeLevelScalar(out var level) < 0)
-                    {
-                        return false;
-                    }
-
-                    observedMute = volume.GetMute(out var muted) >= 0 && muted;
-                    observedVolume = Math.Clamp(level, 0f, 1f) * 100f;
-                    return true;
-                }))
+            if (TryReadSystemVolume(out var sysPercent, out var sysMuted))
             {
-                return (observedVolume, observedMute);
+                return (sysPercent, sysMuted);
             }
         }
         catch
@@ -302,10 +79,10 @@ internal sealed class AudioVolumeController
         var scalar = Math.Clamp(volumePercent, 0f, 100f) / 100f;
         try
         {
-            if (TryWithApplicationSession(sourceAppUserModelId, volume =>
+            if (TryUpdateApplicationSessions(sourceAppUserModelId, simpleVolume =>
                 {
                     var context = Guid.Empty;
-                    if (volume.SetMasterVolume(scalar, ref context) < 0)
+                    if (SimpleAudioVolumeSetMasterVolume(simpleVolume, scalar, &context) < 0)
                     {
                         return false;
                     }
@@ -313,25 +90,41 @@ internal sealed class AudioVolumeController
                     // Changing the Windows volume also lifts a mute, matching
                     // the behaviour of the normal Windows volume flyout.
                     var unmuteContext = Guid.Empty;
-                    volume.SetMute(false, ref unmuteContext);
+                    SimpleAudioVolumeSetMute(simpleVolume, 0, &unmuteContext);
                     return true;
                 }))
             {
+                if (systemMutedByFallback)
+                {
+                    systemMutedByFallback = false;
+                    _ = TryWithSystemVolume(endpointVolume =>
+                    {
+                        var unmuteContext = Guid.Empty;
+                        return EndpointVolumeSetMute(endpointVolume, 0, &unmuteContext) >= 0;
+                    });
+                }
+
                 return true;
             }
 
-            return TryWithSystemVolume(volume =>
+            var ok = TryWithSystemVolume(endpointVolume =>
             {
                 var context = Guid.Empty;
-                if (volume.SetMasterVolumeLevelScalar(scalar, ref context) < 0)
+                if (EndpointVolumeSetMasterVolumeLevelScalar(endpointVolume, scalar, &context) < 0)
                 {
                     return false;
                 }
 
                 var unmuteContext = Guid.Empty;
-                volume.SetMute(false, ref unmuteContext);
+                EndpointVolumeSetMute(endpointVolume, 0, &unmuteContext);
                 return true;
             });
+            if (ok)
+            {
+                systemMutedByFallback = false;
+            }
+
+            return ok;
         }
         catch
         {
@@ -341,22 +134,39 @@ internal sealed class AudioVolumeController
 
     public bool SetMuted(string? sourceAppUserModelId, bool muted)
     {
+        var muteFlag = muted ? 1 : 0;
         try
         {
-            if (TryWithApplicationSession(sourceAppUserModelId, volume =>
+            if (TryUpdateApplicationSessions(sourceAppUserModelId, simpleVolume =>
                 {
                     var context = Guid.Empty;
-                    return volume.SetMute(muted, ref context) >= 0;
+                    return SimpleAudioVolumeSetMute(simpleVolume, muteFlag, &context) >= 0;
                 }))
             {
+                if (systemMutedByFallback && !muted)
+                {
+                    systemMutedByFallback = false;
+                    _ = TryWithSystemVolume(endpointVolume =>
+                    {
+                        var context = Guid.Empty;
+                        return EndpointVolumeSetMute(endpointVolume, 0, &context) >= 0;
+                    });
+                }
+
                 return true;
             }
 
-            return TryWithSystemVolume(volume =>
+            var ok = TryWithSystemVolume(endpointVolume =>
             {
                 var context = Guid.Empty;
-                return volume.SetMute(muted, ref context) >= 0;
+                return EndpointVolumeSetMute(endpointVolume, muteFlag, &context) >= 0;
             });
+            if (ok)
+            {
+                systemMutedByFallback = muted;
+            }
+
+            return ok;
         }
         catch
         {
@@ -364,122 +174,57 @@ internal sealed class AudioVolumeController
         }
     }
 
-    private static bool TryWithApplicationSession(string? sourceAppUserModelId, Func<ISimpleAudioVolume, bool> action)
+    private readonly record struct SessionCandidate(nint SimpleVolume, int State, float Peak);
+
+    private static bool TryReadApplicationVolume(
+        string? sourceAppUserModelId,
+        out float percent,
+        out bool muted)
     {
-        var owned = new List<object>();
+        percent = 0f;
+        muted = false;
+        var owned = new List<nint>();
+        var comInitialized = false;
         try
         {
-            var enumeratorObject = new MMDeviceEnumerator();
-            owned.Add(enumeratorObject);
-            var enumerator = (IMMDeviceEnumerator)enumeratorObject;
-
-            var endpoints = new List<IMMDevice>();
-            string? defaultId = null;
-            if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out var defaultDevice) >= 0
-                && defaultDevice is not null)
+            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized);
+            if (candidates.Count == 0)
             {
-                owned.Add(defaultDevice);
-                endpoints.Add(defaultDevice);
-                if (defaultDevice.GetId(out var id) >= 0)
+                return false;
+            }
+
+            // Pick the best non-expired matching session:
+            // 1. Active session with highest audio peak (so a live stream beats a silent helper).
+            // 2. Any other Active session.
+            // 3. Inactive session (e.g. paused track).
+            var bestIndex = -1;
+            var bestState = -1;
+            var bestPeak = -1f;
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                var c = candidates[i];
+                var isBetter = bestIndex < 0
+                    || (c.State == SessionStateActive && bestState != SessionStateActive)
+                    || (c.State == bestState && c.Peak > bestPeak + 0.0001f);
+                if (isBetter)
                 {
-                    defaultId = id;
+                    bestIndex = i;
+                    bestState = c.State;
+                    bestPeak = c.Peak;
                 }
             }
 
-            // Also inspect secondary active render devices in case the player is routed
-            // to headphones/virtual cable in Windows per-app audio settings.
-            if (enumerator.EnumAudioEndpoints(EDataFlow.eRender, DeviceStateActive, out var collection) >= 0
-                && collection is not null)
+            if (bestIndex >= 0 && TryReadSimpleVolume(candidates[bestIndex].SimpleVolume, out percent, out muted))
             {
-                owned.Add(collection);
-                if (collection.GetCount(out var deviceCount) >= 0)
-                {
-                    for (uint d = 0; d < deviceCount; d++)
-                    {
-                        if (collection.Item(d, out var extraDevice) < 0 || extraDevice is null)
-                        {
-                            continue;
-                        }
-
-                        owned.Add(extraDevice);
-                        if (defaultId is not null
-                            && extraDevice.GetId(out var extraId) >= 0
-                            && string.Equals(defaultId, extraId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        endpoints.Add(extraDevice);
-                    }
-                }
+                return true;
             }
 
-            var candidates = new List<IAudioSessionControl2>();
-            foreach (var device in endpoints)
+            // Fall back to any remaining candidate if the top one failed to read.
+            for (var i = 0; i < candidates.Count; i++)
             {
-                var iid = typeof(IAudioSessionManager2).GUID;
-                if (device.Activate(ref iid, CLSCTX.CLSCTX_ALL, 0, out var managerObject) < 0
-                    || managerObject is not IAudioSessionManager2 manager)
+                if (i != bestIndex && TryReadSimpleVolume(candidates[i].SimpleVolume, out percent, out muted))
                 {
-                    continue;
-                }
-
-                owned.Add(managerObject);
-                if (manager.GetSessionEnumerator(out var sessions) < 0
-                    || sessions is null)
-                {
-                    continue;
-                }
-
-                owned.Add(sessions);
-                if (sessions.GetCount(out var count) < 0 || count <= 0)
-                {
-                    continue;
-                }
-
-                for (var i = 0; i < count; i++)
-                {
-                    if (sessions.GetSession(i, out var session) < 0 || session is null)
-                    {
-                        continue;
-                    }
-
-                    owned.Add(session);
-                    if (session.GetProcessId(out var processId) < 0
-                        || processId == 0
-                        || !MatchesProcess(processId, sourceAppUserModelId))
-                    {
-                        continue;
-                    }
-
-                    candidates.Add(session);
-                }
-            }
-
-            // Prefer an active audio session; fall back to any matching one.
-            for (var pass = 0; pass < 2; pass++)
-            {
-                foreach (var session in candidates)
-                {
-                    if (session.GetState(out var state) < 0)
-                    {
-                        state = -1;
-                    }
-
-                    if ((pass == 0 && state != 1) || (pass == 1 && state == 1))
-                    {
-                        continue;
-                    }
-
-                    if (session is not ISimpleAudioVolume volume)
-                    {
-                        continue;
-                    }
-
-                    if (action(volume))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
 
@@ -491,36 +236,245 @@ internal sealed class AudioVolumeController
         }
         finally
         {
-            ReleaseOwned(owned);
+            ReleaseAll(owned);
+            if (comInitialized)
+            {
+                CoUninitialize();
+            }
         }
     }
 
-    private static bool TryWithSystemVolume(Func<IAudioEndpointVolume, bool> action)
+    private static bool TryUpdateApplicationSessions(
+        string? sourceAppUserModelId,
+        Func<nint, bool> updateAction)
     {
-        var owned = new List<object>();
+        var owned = new List<nint>();
+        var comInitialized = false;
         try
         {
-            var enumerator = new MMDeviceEnumerator();
+            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized);
+            if (candidates.Count == 0)
+            {
+                return false;
+            }
+
+            // Update ALL matching non-expired sessions for the player so if the
+            // player creates a secondary/replacement stream on track switch,
+            // every stream stays synchronized to the requested volume/mute.
+            var updatedAny = false;
+            foreach (var candidate in candidates)
+            {
+                if (updateAction(candidate.SimpleVolume))
+                {
+                    updatedAny = true;
+                }
+            }
+
+            return updatedAny;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ReleaseAll(owned);
+            if (comInitialized)
+            {
+                CoUninitialize();
+            }
+        }
+    }
+
+    private static List<SessionCandidate> CollectMatchingSessions(
+        string? sourceAppUserModelId,
+        List<nint> owned,
+        ref bool comInitialized)
+    {
+        var candidates = new List<SessionCandidate>();
+        var enumerator = CreateDeviceEnumerator(ref comInitialized);
+        if (enumerator == nint.Zero)
+        {
+            return candidates;
+        }
+
+        owned.Add(enumerator);
+
+        var endpoints = new List<nint>();
+        string? defaultId = null;
+        if (EnumeratorGetDefaultAudioEndpoint(enumerator, DataFlowRender, RoleMultimedia, out var defaultDevice) >= 0
+            && defaultDevice != nint.Zero)
+        {
+            owned.Add(defaultDevice);
+            endpoints.Add(defaultDevice);
+            defaultId = TryGetDeviceId(defaultDevice);
+        }
+
+        // Also inspect secondary active render devices in case the player is routed
+        // to headphones/virtual cable in Windows per-app audio settings.
+        if (EnumeratorEnumAudioEndpoints(enumerator, DataFlowRender, DeviceStateActive, out var collection) >= 0
+            && collection != nint.Zero)
+        {
+            owned.Add(collection);
+            if (CollectionGetCount(collection, out var deviceCount) >= 0)
+            {
+                for (uint d = 0; d < deviceCount; d++)
+                {
+                    if (CollectionItem(collection, d, out var extraDevice) < 0 || extraDevice == nint.Zero)
+                    {
+                        continue;
+                    }
+
+                    owned.Add(extraDevice);
+                    if (defaultId is not null)
+                    {
+                        var extraId = TryGetDeviceId(extraDevice);
+                        if (string.Equals(defaultId, extraId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+
+                    endpoints.Add(extraDevice);
+                }
+            }
+        }
+
+        foreach (var device in endpoints)
+        {
+            var mgrIid = IidAudioSessionManager2;
+            if (DeviceActivate(device, &mgrIid, ClsCtxAll, nint.Zero, out var sessionManager) < 0
+                || sessionManager == nint.Zero)
+            {
+                continue;
+            }
+
+            owned.Add(sessionManager);
+            if (SessionManagerGetSessionEnumerator(sessionManager, out var sessionEnum) < 0
+                || sessionEnum == nint.Zero)
+            {
+                continue;
+            }
+
+            owned.Add(sessionEnum);
+            if (SessionEnumeratorGetCount(sessionEnum, out var count) < 0 || count <= 0)
+            {
+                continue;
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                if (SessionEnumeratorGetSession(sessionEnum, i, out var sessionControl) < 0
+                    || sessionControl == nint.Zero)
+                {
+                    continue;
+                }
+
+                owned.Add(sessionControl);
+
+                var ctrl2Iid = IidAudioSessionControl2;
+                if (UnknownQueryInterface(sessionControl, &ctrl2Iid, out var sessionControl2) < 0
+                    || sessionControl2 == nint.Zero)
+                {
+                    continue;
+                }
+
+                owned.Add(sessionControl2);
+
+                if (SessionControl2GetState(sessionControl2, out var state) < 0
+                    || state == SessionStateExpired)
+                {
+                    continue;
+                }
+
+                if (SessionControl2GetProcessId(sessionControl2, out var processId) < 0
+                    || processId == 0
+                    || !MatchesProcess(processId, sourceAppUserModelId))
+                {
+                    continue;
+                }
+
+                var volIid = IidSimpleAudioVolume;
+                if (UnknownQueryInterface(sessionControl, &volIid, out var simpleVolume) < 0
+                    || simpleVolume == nint.Zero)
+                {
+                    continue;
+                }
+
+                owned.Add(simpleVolume);
+
+                var peak = 0f;
+                if (state == SessionStateActive)
+                {
+                    var meterIid = IidAudioMeterInformation;
+                    if (UnknownQueryInterface(sessionControl, &meterIid, out var meter) >= 0
+                        && meter != nint.Zero)
+                    {
+                        owned.Add(meter);
+                        if (AudioMeterGetPeakValue(meter, out var measuredPeak) >= 0)
+                        {
+                            peak = measuredPeak;
+                        }
+                    }
+                }
+
+                candidates.Add(new SessionCandidate(simpleVolume, state, peak));
+            }
+        }
+
+        return candidates;
+    }
+
+    private static bool TryReadSystemVolume(out float percent, out bool muted)
+    {
+        var readPercent = 0f;
+        var readMuted = false;
+        var ok = TryWithSystemVolume(endpointVolume =>
+        {
+            if (EndpointVolumeGetMasterVolumeLevelScalar(endpointVolume, out var level) < 0)
+            {
+                return false;
+            }
+
+            readMuted = EndpointVolumeGetMute(endpointVolume, out var muteFlag) >= 0 && muteFlag != 0;
+            readPercent = Math.Clamp(level, 0f, 1f) * 100f;
+            return true;
+        });
+
+        percent = readPercent;
+        muted = readMuted;
+        return ok;
+    }
+
+    private static bool TryWithSystemVolume(Func<nint, bool> action)
+    {
+        var owned = new List<nint>();
+        var comInitialized = false;
+        try
+        {
+            var enumerator = CreateDeviceEnumerator(ref comInitialized);
+            if (enumerator == nint.Zero)
+            {
+                return false;
+            }
+
             owned.Add(enumerator);
-            if (((IMMDeviceEnumerator)enumerator).GetDefaultAudioEndpoint(
-                    EDataFlow.eRender,
-                    ERole.eMultimedia,
-                    out var device) < 0
-                || device is null)
+            if (EnumeratorGetDefaultAudioEndpoint(enumerator, DataFlowRender, RoleMultimedia, out var device) < 0
+                || device == nint.Zero)
             {
                 return false;
             }
 
             owned.Add(device);
-            var iid = typeof(IAudioEndpointVolume).GUID;
-            if (device.Activate(ref iid, CLSCTX.CLSCTX_ALL, 0, out var volumeObject) < 0
-                || volumeObject is not IAudioEndpointVolume volume)
+            var iid = IidAudioEndpointVolume;
+            if (DeviceActivate(device, &iid, ClsCtxAll, nint.Zero, out var endpointVolume) < 0
+                || endpointVolume == nint.Zero)
             {
                 return false;
             }
 
-            owned.Add(volumeObject);
-            return action(volume);
+            owned.Add(endpointVolume);
+            return action(endpointVolume);
         }
         catch
         {
@@ -528,13 +482,250 @@ internal sealed class AudioVolumeController
         }
         finally
         {
-            ReleaseOwned(owned);
+            ReleaseAll(owned);
+            if (comInitialized)
+            {
+                CoUninitialize();
+            }
         }
+    }
+
+    private static nint CreateDeviceEnumerator(ref bool comInitialized)
+    {
+        var hr = CoCreateInstance(
+            in ClsidMMDeviceEnumerator,
+            nint.Zero,
+            ClsCtxAll,
+            in IidMMDeviceEnumerator,
+            out var enumerator);
+        if (hr == CoENotInitialized)
+        {
+            var initHr = CoInitializeEx(nint.Zero, CoInitMultithreaded);
+            if (initHr >= 0)
+            {
+                comInitialized = true;
+            }
+
+            hr = CoCreateInstance(
+                in ClsidMMDeviceEnumerator,
+                nint.Zero,
+                ClsCtxAll,
+                in IidMMDeviceEnumerator,
+                out enumerator);
+        }
+
+        return hr >= 0 ? enumerator : nint.Zero;
+    }
+
+    private static bool TryReadSimpleVolume(nint simpleVolume, out float percent, out bool muted)
+    {
+        if (SimpleAudioVolumeGetMasterVolume(simpleVolume, out var level) < 0)
+        {
+            percent = 0f;
+            muted = false;
+            return false;
+        }
+
+        muted = SimpleAudioVolumeGetMute(simpleVolume, out var muteFlag) >= 0 && muteFlag != 0;
+        percent = Math.Clamp(level, 0f, 1f) * 100f;
+        return true;
+    }
+
+    private static string? TryGetDeviceId(nint device)
+    {
+        if (DeviceGetId(device, out var ptr) < 0 || ptr == nint.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Marshal.PtrToStringUni(ptr);
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(ptr);
+        }
+    }
+
+    private static void ReleaseAll(List<nint> owned)
+    {
+        for (var i = owned.Count - 1; i >= 0; i--)
+        {
+            var ptr = owned[i];
+            if (ptr != nint.Zero)
+            {
+                try
+                {
+                    UnknownRelease(ptr);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    // --- Raw COM vtable dispatch helpers (Windows CoreAudio SDK ABI) ---
+
+    private static nint VTableSlot(nint comPtr, int index) =>
+        (*(nint**)comPtr)[index];
+
+    private static int UnknownQueryInterface(nint ptr, Guid* riid, out nint ppv)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)VTableSlot(ptr, 0))(ptr, riid, &result);
+        ppv = result;
+        return hr;
+    }
+
+    private static uint UnknownRelease(nint ptr) =>
+        ((delegate* unmanaged[Stdcall]<nint, uint>)VTableSlot(ptr, 2))(ptr);
+
+    private static int EnumeratorEnumAudioEndpoints(nint ptr, int dataFlow, uint stateMask, out nint collection)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int, uint, nint*, int>)VTableSlot(ptr, 3))(ptr, dataFlow, stateMask, &result);
+        collection = result;
+        return hr;
+    }
+
+    private static int EnumeratorGetDefaultAudioEndpoint(nint ptr, int dataFlow, int role, out nint device)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int, int, nint*, int>)VTableSlot(ptr, 4))(ptr, dataFlow, role, &result);
+        device = result;
+        return hr;
+    }
+
+    private static int CollectionGetCount(nint ptr, out uint count)
+    {
+        uint result = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, uint*, int>)VTableSlot(ptr, 3))(ptr, &result);
+        count = result;
+        return hr;
+    }
+
+    private static int CollectionItem(nint ptr, uint index, out nint device)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)VTableSlot(ptr, 4))(ptr, index, &result);
+        device = result;
+        return hr;
+    }
+
+    private static int DeviceActivate(nint ptr, Guid* iid, uint clsCtx, nint activationParams, out nint iface)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, uint, nint, nint*, int>)VTableSlot(ptr, 3))(ptr, iid, clsCtx, activationParams, &result);
+        iface = result;
+        return hr;
+    }
+
+    private static int DeviceGetId(nint ptr, out nint idPtr)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, nint*, int>)VTableSlot(ptr, 5))(ptr, &result);
+        idPtr = result;
+        return hr;
+    }
+
+    private static int SessionManagerGetSessionEnumerator(nint ptr, out nint sessionEnum)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, nint*, int>)VTableSlot(ptr, 5))(ptr, &result);
+        sessionEnum = result;
+        return hr;
+    }
+
+    private static int SessionEnumeratorGetCount(nint ptr, out int count)
+    {
+        int result = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int*, int>)VTableSlot(ptr, 3))(ptr, &result);
+        count = result;
+        return hr;
+    }
+
+    private static int SessionEnumeratorGetSession(nint ptr, int index, out nint sessionControl)
+    {
+        nint result = nint.Zero;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int, nint*, int>)VTableSlot(ptr, 4))(ptr, index, &result);
+        sessionControl = result;
+        return hr;
+    }
+
+    private static int SessionControl2GetState(nint ptr, out int state)
+    {
+        int result = -1;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int*, int>)VTableSlot(ptr, 3))(ptr, &result);
+        state = result;
+        return hr;
+    }
+
+    private static int SessionControl2GetProcessId(nint ptr, out uint processId)
+    {
+        uint result = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, uint*, int>)VTableSlot(ptr, 14))(ptr, &result);
+        processId = result;
+        return hr;
+    }
+
+    private static int SimpleAudioVolumeSetMasterVolume(nint ptr, float level, Guid* eventContext) =>
+        ((delegate* unmanaged[Stdcall]<nint, float, Guid*, int>)VTableSlot(ptr, 3))(ptr, level, eventContext);
+
+    private static int SimpleAudioVolumeGetMasterVolume(nint ptr, out float level)
+    {
+        float result = 0f;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, float*, int>)VTableSlot(ptr, 4))(ptr, &result);
+        level = result;
+        return hr;
+    }
+
+    private static int SimpleAudioVolumeSetMute(nint ptr, int muted, Guid* eventContext) =>
+        ((delegate* unmanaged[Stdcall]<nint, int, Guid*, int>)VTableSlot(ptr, 5))(ptr, muted, eventContext);
+
+    private static int SimpleAudioVolumeGetMute(nint ptr, out int muted)
+    {
+        int result = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int*, int>)VTableSlot(ptr, 6))(ptr, &result);
+        muted = result;
+        return hr;
+    }
+
+    private static int AudioMeterGetPeakValue(nint ptr, out float peak)
+    {
+        float result = 0f;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, float*, int>)VTableSlot(ptr, 3))(ptr, &result);
+        peak = result;
+        return hr;
+    }
+
+    private static int EndpointVolumeSetMasterVolumeLevelScalar(nint ptr, float level, Guid* eventContext) =>
+        ((delegate* unmanaged[Stdcall]<nint, float, Guid*, int>)VTableSlot(ptr, 7))(ptr, level, eventContext);
+
+    private static int EndpointVolumeGetMasterVolumeLevelScalar(nint ptr, out float level)
+    {
+        float result = 0f;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, float*, int>)VTableSlot(ptr, 9))(ptr, &result);
+        level = result;
+        return hr;
+    }
+
+    private static int EndpointVolumeSetMute(nint ptr, int muted, Guid* eventContext) =>
+        ((delegate* unmanaged[Stdcall]<nint, int, Guid*, int>)VTableSlot(ptr, 14))(ptr, muted, eventContext);
+
+    private static int EndpointVolumeGetMute(nint ptr, out int muted)
+    {
+        int result = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, int*, int>)VTableSlot(ptr, 15))(ptr, &result);
+        muted = result;
+        return hr;
     }
 
     private static readonly HashSet<string> GenericAumidTokens = new(StringComparer.Ordinal)
     {
         "app", "exe", "com", "org", "net", "inc", "corp", "ltd", "microsoft", "windows", "client", "desktop",
+        "win", "gui", "x64", "x86",
     };
 
     private static bool MatchesProcess(uint processId, string? sourceAppUserModelId)
@@ -599,7 +790,7 @@ internal sealed class AudioVolumeController
 
             foreach (var rawToken in (packagePart + "." + appTail).Split(['.', '/', '\\', '-'], StringSplitOptions.RemoveEmptyEntries))
             {
-                if (rawToken.Length < 4 || GenericAumidTokens.Contains(rawToken))
+                if (rawToken.Length < 3 || GenericAumidTokens.Contains(rawToken))
                 {
                     continue;
                 }
@@ -615,27 +806,6 @@ internal sealed class AudioVolumeController
         catch
         {
             return false;
-        }
-    }
-
-    private static void ReleaseOwned(List<object> owned)
-    {
-        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        for (var i = owned.Count - 1; i >= 0; i--)
-        {
-            var item = owned[i];
-            if (!seen.Add(item) || !Marshal.IsComObject(item))
-            {
-                continue;
-            }
-
-            try
-            {
-                Marshal.ReleaseComObject(item);
-            }
-            catch
-            {
-            }
         }
     }
 }

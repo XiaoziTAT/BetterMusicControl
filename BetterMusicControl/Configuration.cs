@@ -14,6 +14,7 @@ public enum OverlayThemeStyle
     TransparentLyric = 5,
     NetEaseRed = 6,
     ClaudeOjousama = 7,
+    GptDragon = 8,
 }
 
 public enum OverlayLyricMode
@@ -186,14 +187,18 @@ public sealed class Configuration : IPluginConfiguration
         {
             QuickLaunchPlayerPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
-        else if (QuickLaunchPlayerPaths.Comparer != StringComparer.OrdinalIgnoreCase)
+        else
         {
             var normalizedPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in QuickLaunchPlayerPaths)
             {
-                if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
+                if (!string.IsNullOrWhiteSpace(pair.Key))
                 {
-                    normalizedPaths[pair.Key.Trim()] = PlayerLauncher.NormalizeExecutablePath(pair.Value);
+                    var normalizedValue = PlayerLauncher.NormalizeExecutablePath(pair.Value);
+                    if (!string.IsNullOrWhiteSpace(normalizedValue))
+                    {
+                        normalizedPaths[pair.Key.Trim()] = normalizedValue;
+                    }
                 }
             }
 
@@ -370,6 +375,20 @@ public sealed class Configuration : IPluginConfiguration
         BorderOpacity = 1.0f;
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.910f, 0.502f, 0.227f, 1f);
+        TextShadow = false;
+        TextOutlineThickness = 0.0f;
+    }
+
+    public void ApplyGptDragonPreset()
+    {
+        ThemeStyle = OverlayThemeStyle.GptDragon;
+        BackgroundOpacity = 0.88f;
+        ShowCoverBackdrop = true;
+        CoverBackdropOpacity = 0.14f;
+        CornerRadius = 18f;
+        BorderOpacity = 1.0f;
+        UseCustomAccentInPreset = false;
+        CustomAccentColor = new Vector4(0.847f, 0.906f, 0.988f, 1f);
         TextShadow = false;
         TextOutlineThickness = 0.0f;
     }

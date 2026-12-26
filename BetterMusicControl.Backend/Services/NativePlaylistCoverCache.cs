@@ -16,18 +16,73 @@ internal static class NativePlaylistCoverCache
 {
     private const int MaximumCoverBytes = 2 * 1024 * 1024;
     private const long FailureCooldownMs = 5 * 60 * 1000;
-    private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly object LifecycleGate = new();
     private static readonly SemaphoreSlim DownloadSlots = new(6, 6);
     private static readonly ConcurrentDictionary<string, byte> Inflight = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, long> FailedUntil = new(StringComparer.OrdinalIgnoreCase);
+    private static HttpClient? httpClient = CreateHttpClient();
+    private static CancellationTokenSource? shutdownCts = new();
+    private static volatile bool isShutDown;
+
+    public static void Reset()
+    {
+        lock (LifecycleGate)
+        {
+            isShutDown = false;
+            httpClient ??= CreateHttpClient();
+            if (shutdownCts is null || shutdownCts.IsCancellationRequested)
+            {
+                shutdownCts = new CancellationTokenSource();
+            }
+        }
+    }
+
+    public static void Shutdown()
+    {
+        HttpClient? clientToDispose;
+        CancellationTokenSource? ctsToCancel;
+        lock (LifecycleGate)
+        {
+            isShutDown = true;
+            clientToDispose = httpClient;
+            httpClient = null;
+            ctsToCancel = shutdownCts;
+            shutdownCts = null;
+        }
+
+        try
+        {
+            ctsToCancel?.Cancel();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            clientToDispose?.Dispose();
+        }
+        catch
+        {
+        }
+
+        FailedUntil.Clear();
+    }
 
     public static UserPlaylistEntry Resolve(UserPlaylistEntry entry, string cacheDirectory)
     {
-        if (string.IsNullOrWhiteSpace(entry.CoverUrl)
-            || !Uri.TryCreate(entry.CoverUrl.Trim(), UriKind.Absolute, out var uri)
+        var path = ResolveUrl(entry.CoverUrl, cacheDirectory);
+        return string.IsNullOrEmpty(path) ? entry : entry with { LocalCoverPath = path };
+    }
+
+    public static string ResolveUrl(string? rawUrl, string cacheDirectory)
+    {
+        if (isShutDown
+            || string.IsNullOrWhiteSpace(rawUrl)
+            || !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
-            return entry;
+            return string.Empty;
         }
 
         string directory;
@@ -40,7 +95,7 @@ internal static class NativePlaylistCoverCache
         }
         catch
         {
-            return entry;
+            return string.Empty;
         }
 
         if (!File.Exists(path))
@@ -48,7 +103,7 @@ internal static class NativePlaylistCoverCache
             var now = Environment.TickCount64;
             if (FailedUntil.TryGetValue(path, out var retryAt) && now < retryAt)
             {
-                return entry;
+                return string.Empty;
             }
 
             if (Inflight.TryAdd(path, 0))
@@ -57,7 +112,7 @@ internal static class NativePlaylistCoverCache
             }
         }
 
-        return entry with { LocalCoverPath = path };
+        return path;
     }
 
     private static async Task DownloadAsync(Uri uri, string directory, string destination)
@@ -66,11 +121,25 @@ internal static class NativePlaylistCoverCache
         var slotTaken = false;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            HttpClient? client;
+            CancellationToken shutdownToken;
+            lock (LifecycleGate)
+            {
+                if (isShutDown || httpClient is null || shutdownCts is null)
+                {
+                    return;
+                }
+
+                client = httpClient;
+                shutdownToken = shutdownCts.Token;
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
             await DownloadSlots.WaitAsync(timeout.Token).ConfigureAwait(false);
             slotTaken = true;
 
-            using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+            using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode
                 || response.Content.Headers.ContentLength is > MaximumCoverBytes)
@@ -141,7 +210,7 @@ internal static class NativePlaylistCoverCache
             {
                 FailedUntil.TryRemove(destination, out _);
             }
-            else
+            else if (!isShutDown)
             {
                 if (FailedUntil.Count > 512)
                 {

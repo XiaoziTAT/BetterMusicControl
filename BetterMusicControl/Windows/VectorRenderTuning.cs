@@ -22,7 +22,7 @@ internal static class VectorRenderTuning
 {
     public static bool IsDarkThemeSurface(Configuration config) => config.ThemeStyle switch
     {
-        OverlayThemeStyle.Dark or OverlayThemeStyle.DeepSeekWhale => true,
+        OverlayThemeStyle.Dark or OverlayThemeStyle.DeepSeekWhale or OverlayThemeStyle.GptDragon => true,
         OverlayThemeStyle.Light or OverlayThemeStyle.GeminiAnime or OverlayThemeStyle.ClaudeOjousama => false,
         OverlayThemeStyle.Custom or OverlayThemeStyle.TransparentLyric or OverlayThemeStyle.NetEaseRed =>
             (config.CustomBackgroundColor.X * 0.2126f
@@ -106,7 +106,7 @@ internal static class VectorRenderTuning
         var iconSharpness = Math.Clamp(MathF.Round(iconBaseSharp + iconResDelta, 2), 1.05f, 1.42f);
         var supersampling = ChooseSupersampling(fontSizePx, viewportHeight, config.FontWeight, autoTune: true);
 
-        var summary = $"当前自动适配：{resLabel} · {sceneLabel} · 文字锐度 {textSharpness:F2} · 描边 {outlinePx:F2} px · 图标锐度 {iconSharpness:F2} · 字重 {Math.Clamp(config.FontWeight, 0f, 1f) * 100f:F0}%";
+        var summary = $"{resLabel} · {sceneLabel} · 锐度 {textSharpness:F2} · 描边 {outlinePx:F2} px";
         return new ResolvedVectorTuning(
             textSharpness,
             outlinePx,

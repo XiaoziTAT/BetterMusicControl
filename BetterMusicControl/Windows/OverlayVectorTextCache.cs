@@ -47,6 +47,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
 {
     private const int MaxCacheEntries = 256;
     private const int MaxOversizedEntries = 64;
+    private const int MaxFailedEntries = 64;
     private const int MaxConcurrentJobs = 4;
     private const int DisposeDelayFrames = 3;
     private const int MaxOutputWidth = 4096;
@@ -57,6 +58,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
     private readonly Dictionary<VectorTextSpec, VectorTextEntry> cache = [];
     private readonly HashSet<VectorTextSpec> inFlight = [];
     private readonly HashSet<VectorTextSpec> oversizedSpecs = [];
+    private readonly HashSet<VectorTextSpec> failedSpecs = [];
     private readonly ConcurrentQueue<CompletedRaster> completedQueue = new();
     private readonly List<(IDalamudTextureWrap Wrap, long DisposeAtFrame)> deferredDisposals = [];
     private readonly object fontLock = new();
@@ -66,6 +68,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
     private Graphics? measureGraphics;
     private StringFormat? measureFormat;
     private FontFamily? cachedDefaultSystemFamily;
+    private bool defaultSystemFamilyIsGeneric;
     private FontFamily? cachedDefaultCjkRegularFamily;
     private PrivateFontCollection? cachedDefaultCjkRegularCollection;
     private FontFamily? cachedDefaultCjkMediumFamily;
@@ -79,6 +82,8 @@ internal sealed class OverlayVectorTextCache : IDisposable
     private long frameCounter;
     private int activeJobs;
     private int fontUsers = 1;
+    private int cacheGeneration;
+    private bool pendingFontReload;
     private volatile bool disposed;
 
     public OverlayVectorTextCache(ITextureProvider textureProvider, string dalamudAssetDirectory)
@@ -97,6 +102,15 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         frameCounter++;
+        if (pendingFontReload && Volatile.Read(ref activeJobs) == 0)
+        {
+            pendingFontReload = false;
+            lock (fontLock)
+            {
+                DisposeLoadedFontsLocked();
+            }
+        }
+
         DrainCompletedOnUiThread();
         DrainDeferredDisposals(forceAll: false);
     }
@@ -113,7 +127,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
             return false;
         }
 
-        if (oversizedSpecs.Contains(spec))
+        if (oversizedSpecs.Contains(spec) || failedSpecs.Contains(spec))
         {
             return false;
         }
@@ -132,9 +146,10 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 return false;
             }
 
+            var generation = Volatile.Read(ref cacheGeneration);
             inFlight.Add(spec);
             Interlocked.Increment(ref activeJobs);
-            _ = Task.Run(() => RasterizeWorker(spec));
+            _ = Task.Run(() => RasterizeWorker(spec, generation));
         }
 
         return false;
@@ -171,14 +186,6 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 preferMediumCjk: fontSource == OverlayFontSource.NotoSansCjkMedium || bold || clampedWeight >= 0.62f);
             var wantsBold = (bold && fontSource != OverlayFontSource.NotoSansCjkMedium)
                 || clampedWeight >= 0.72f;
-            var fontStyle = wantsBold && fontFamily.IsStyleAvailable(FontStyle.Bold)
-                ? FontStyle.Bold
-                : fontFamily.IsStyleAvailable(FontStyle.Regular)
-                    ? FontStyle.Regular
-                    : FontStyle.Bold;
-            var fauxBoldOffsetPx = fontStyle == FontStyle.Bold
-                ? 0f
-                : Math.Clamp((clampedWeight - 0.45f) * 0.70f, 0f, 0.38f);
 
             const int probeSs = 3;
             lock (fontLock)
@@ -187,6 +194,11 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 {
                     return 0f;
                 }
+
+                var fontStyle = ResolveAvailableFontStyle(fontFamily, wantsBold);
+                var fauxBoldOffsetPx = fontStyle.HasFlag(FontStyle.Bold)
+                    ? 0f
+                    : Math.Clamp((clampedWeight - 0.45f) * 0.70f, 0f, 0.38f);
 
                 measureBitmap ??= new Bitmap(1, 1, PixelFormat.Format32bppArgb);
                 measureGraphics ??= Graphics.FromImage(measureBitmap);
@@ -217,7 +229,12 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
     public void Clear(bool reloadFonts = false)
     {
+        Interlocked.Increment(ref cacheGeneration);
         hasCachedResolvedPath = false;
+        while (completedQueue.TryDequeue(out _))
+        {
+        }
+
         foreach (var item in cache.Values)
         {
             deferredDisposals.Add((item.Texture, frameCounter + DisposeDelayFrames));
@@ -226,12 +243,21 @@ internal sealed class OverlayVectorTextCache : IDisposable
         cache.Clear();
         inFlight.Clear();
         oversizedSpecs.Clear();
+        failedSpecs.Clear();
 
-        if (reloadFonts && Volatile.Read(ref activeJobs) == 0)
+        if (reloadFonts)
         {
-            lock (fontLock)
+            if (Volatile.Read(ref activeJobs) == 0)
             {
-                DisposeLoadedFontsLocked();
+                pendingFontReload = false;
+                lock (fontLock)
+                {
+                    DisposeLoadedFontsLocked();
+                }
+            }
+            else
+            {
+                pendingFontReload = true;
             }
         }
     }
@@ -244,6 +270,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         disposed = true;
+        Interlocked.Increment(ref cacheGeneration);
         while (completedQueue.TryDequeue(out _))
         {
         }
@@ -256,6 +283,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         cache.Clear();
         inFlight.Clear();
         oversizedSpecs.Clear();
+        failedSpecs.Clear();
         DrainDeferredDisposals(forceAll: true);
 
         // Wait briefly for in-flight rasterize tasks; atomic ref-counting ensures
@@ -306,8 +334,13 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         loadedFonts.Clear();
-        DisposeFontFamilySafe(cachedDefaultSystemFamily);
+        if (!defaultSystemFamilyIsGeneric)
+        {
+            DisposeFontFamilySafe(cachedDefaultSystemFamily);
+        }
+
         cachedDefaultSystemFamily = null;
+        defaultSystemFamilyIsGeneric = false;
         DisposeFontFamilySafe(cachedDefaultCjkRegularFamily);
         cachedDefaultCjkRegularFamily = null;
         cachedDefaultCjkRegularCollection?.Dispose();
@@ -326,7 +359,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
     private static void DisposeFontFamilySafe(FontFamily? family)
     {
-        if (family is null || ReferenceEquals(family, FontFamily.GenericSansSerif))
+        if (family is null)
         {
             return;
         }
@@ -338,6 +371,29 @@ internal sealed class OverlayVectorTextCache : IDisposable
         catch
         {
         }
+    }
+
+    private static FontStyle ResolveAvailableFontStyle(FontFamily family, bool wantsBold)
+    {
+        ReadOnlySpan<FontStyle> candidates = wantsBold
+            ? [FontStyle.Bold, FontStyle.Regular, FontStyle.Bold | FontStyle.Italic, FontStyle.Italic, FontStyle.Underline, FontStyle.Strikeout]
+            : [FontStyle.Regular, FontStyle.Bold, FontStyle.Italic, FontStyle.Bold | FontStyle.Italic, FontStyle.Underline, FontStyle.Strikeout];
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                if (family.IsStyleAvailable(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return wantsBold ? FontStyle.Bold : FontStyle.Regular;
     }
 
     public string ResolveFontPath(Configuration config)
@@ -392,9 +448,15 @@ internal sealed class OverlayVectorTextCache : IDisposable
     {
         // Upload up to 12 newly rasterized lines per frame so playlist & sidebar rows
         // snap into supersampled clarity within a few frames while keeping frame time smooth.
+        var currentGen = Volatile.Read(ref cacheGeneration);
         var uploaded = 0;
         while (uploaded < 12 && completedQueue.TryDequeue(out var result))
         {
+            if (result.Generation != currentGen)
+            {
+                continue;
+            }
+
             inFlight.Remove(result.Spec);
             if (disposed)
             {
@@ -409,6 +471,17 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 }
 
                 oversizedSpecs.Add(result.Spec);
+                continue;
+            }
+
+            if (result.Failed)
+            {
+                if (failedSpecs.Count >= MaxFailedEntries)
+                {
+                    failedSpecs.Clear();
+                }
+
+                failedSpecs.Add(result.Spec);
                 continue;
             }
 
@@ -491,26 +564,26 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
     }
 
-    private void RasterizeWorker(VectorTextSpec spec)
+    private void RasterizeWorker(VectorTextSpec spec, int generation)
     {
         try
         {
-            if (disposed)
+            if (disposed || generation != Volatile.Read(ref cacheGeneration))
             {
                 return;
             }
 
-            var rendered = RasterizeLine(spec);
-            if (!disposed)
+            var rendered = RasterizeLine(spec, generation);
+            if (!disposed && generation == Volatile.Read(ref cacheGeneration))
             {
                 completedQueue.Enqueue(rendered);
             }
         }
         catch
         {
-            if (!disposed)
+            if (!disposed && generation == Volatile.Read(ref cacheGeneration))
             {
-                completedQueue.Enqueue(new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f));
+                completedQueue.Enqueue(new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f, Generation: generation, Failed: true));
             }
         }
         finally
@@ -520,7 +593,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
     }
 
-    private CompletedRaster RasterizeLine(VectorTextSpec spec)
+    private CompletedRaster RasterizeLine(VectorTextSpec spec, int generation)
     {
         var fontSizePx = Math.Clamp(spec.SizePx, 8, 96);
         var outlinePx = Math.Clamp(spec.OutlinePxHundredths / 100f, 0f, 3.0f);
@@ -546,14 +619,6 @@ internal sealed class OverlayVectorTextCache : IDisposable
             preferMediumCjk: spec.FontSource == OverlayFontSource.NotoSansCjkMedium || spec.Bold || fontWeight >= 0.62f);
         var wantsBold = (spec.Bold && spec.FontSource != OverlayFontSource.NotoSansCjkMedium)
             || fontWeight >= 0.72f;
-        var fontStyle = wantsBold && fontFamily.IsStyleAvailable(FontStyle.Bold)
-            ? FontStyle.Bold
-            : fontFamily.IsStyleAvailable(FontStyle.Regular)
-                ? FontStyle.Regular
-                : FontStyle.Bold;
-        var fauxBoldOffsetPx = fontStyle == FontStyle.Bold
-            ? 0f
-            : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);
 
         using var format = new StringFormat(StringFormat.GenericTypographic)
         {
@@ -561,16 +626,27 @@ internal sealed class OverlayVectorTextCache : IDisposable
             Trimming = StringTrimming.None,
         };
 
+        FontStyle fontStyle;
+        float fauxBoldOffsetPx;
         float measuredW1x;
         float measuredH1x;
-        using (var probeBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
-        using (var probeG = Graphics.FromImage(probeBmp))
-        using (var probeFont = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel))
+        int emHeight;
+        int cellAscent;
+        lock (fontLock)
         {
+            fontStyle = ResolveAvailableFontStyle(fontFamily, wantsBold);
+            fauxBoldOffsetPx = fontStyle.HasFlag(FontStyle.Bold)
+                ? 0f
+                : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);
+            using var probeBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb);
+            using var probeG = Graphics.FromImage(probeBmp);
+            using var probeFont = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel);
             probeG.TextRenderingHint = TextRenderingHint.AntiAlias;
             var sz = probeG.MeasureString(spec.Text, probeFont, int.MaxValue, format);
             measuredW1x = MathF.Ceiling(sz.Width / ss);
             measuredH1x = MathF.Ceiling(sz.Height / ss);
+            emHeight = Math.Max(1, fontFamily.GetEmHeight(fontStyle));
+            cellAscent = fontFamily.GetCellAscent(fontStyle);
         }
 
         // Step down supersampling for long marquee lines so working buffers stay compact,
@@ -579,7 +655,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         var requiredOutW = (int)MathF.Ceiling(measuredW1x + fauxBoldOffsetPx) + padPx * 2 + 2;
         if (requiredOutW > MaxOutputWidth)
         {
-            return new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f, Oversized: true);
+            return new CompletedRaster(spec, null, 0, 0, 0, 0f, 0f, Generation: generation, Oversized: true);
         }
 
         if (measuredW1x > 2000f)
@@ -604,30 +680,32 @@ internal sealed class OverlayVectorTextCache : IDisposable
         var padSS = padPx * ss;
 
         // Compute top leading trim so rendered text aligns naturally with ImGui's [y, y + fontSize] box.
-        var emHeight = Math.Max(1, fontFamily.GetEmHeight(fontStyle));
-        var ascentPx = fontSizePx * (fontFamily.GetCellAscent(fontStyle) / (float)emHeight);
+        var ascentPx = fontSizePx * (cellAscent / (float)emHeight);
         var topTrimPx = MathF.Max(0f, (measuredH1x - fontSizePx) * 0.32f + MathF.Max(0f, ascentPx - fontSizePx) * 0.25f);
 
         var alphaSS = new float[wSS * hSS];
         using (var bmp = new Bitmap(wSS, hSS, PixelFormat.Format32bppArgb))
         {
             using (var g = Graphics.FromImage(bmp))
-            using (var font = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel))
             {
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.HighQuality;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.CompositingQuality = CompositingQuality.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAlias;
-                g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
-                if (fauxBoldOffsetPx > 0.01f)
+                lock (fontLock)
                 {
-                    g.DrawString(
-                        spec.Text,
-                        font,
-                        Brushes.White,
-                        new PointF(padSS + fauxBoldOffsetPx * ss, padSS),
-                        format);
+                    using var font = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel);
+                    g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
+                    if (fauxBoldOffsetPx > 0.01f)
+                    {
+                        g.DrawString(
+                            spec.Text,
+                            font,
+                            Brushes.White,
+                            new PointF(padSS + fauxBoldOffsetPx * ss, padSS),
+                            format);
+                    }
                 }
             }
 
@@ -746,7 +824,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         var advanceWidth = MathF.Min(measuredW1x + fauxBoldOffsetPx, MaxOutputWidth - padPx * 2);
-        return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx);
+        return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx, Generation: generation);
     }
 
     private static unsafe void ExtractAlphaChannel(Bitmap bmp, float[] alphaOut)
@@ -1125,12 +1203,13 @@ internal sealed class OverlayVectorTextCache : IDisposable
         return false;
     }
 
-    private static FontFamily GetDefaultSystemFamily()
+    private FontFamily GetDefaultSystemFamily()
     {
         foreach (var name in new[] { "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI" })
         {
             try
             {
+                defaultSystemFamilyIsGeneric = false;
                 return new FontFamily(name);
             }
             catch
@@ -1138,6 +1217,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
             }
         }
 
+        defaultSystemFamilyIsGeneric = true;
         return FontFamily.GenericSansSerif;
     }
 
@@ -1151,5 +1231,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         int PadPx,
         float AdvanceWidth,
         float TopTrimPx,
-        bool Oversized = false);
+        int Generation = 0,
+        bool Oversized = false,
+        bool Failed = false);
 }
