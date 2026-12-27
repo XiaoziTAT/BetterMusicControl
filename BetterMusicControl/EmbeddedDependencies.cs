@@ -1109,7 +1109,7 @@ internal static class EmbeddedDependencies
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("BetterMusicControl/1.4.1.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("BetterMusicControl/1.4.1.1");
         return client;
     }
 

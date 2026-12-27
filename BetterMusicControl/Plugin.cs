@@ -734,7 +734,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         try
         {
             var resolved = PlayerLauncher.ResolveTarget(Config, overrideTargetKey);
-            Volatile.Write(ref quickLaunchStatus, $"正在后台启动 {resolved.DisplayName}…");
+            Volatile.Write(ref quickLaunchStatus, $"正在启动 {resolved.DisplayName}…");
             Volatile.Write(ref quickLaunchStatusUntilTick, Environment.TickCount64 + 14_000);
 
             var result = await PlayerLauncher.LaunchInBackgroundAsync(

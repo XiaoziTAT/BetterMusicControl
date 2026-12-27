@@ -2474,7 +2474,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 if (plugin.QuickLaunchInProgress)
                 {
                     SetPaddedTooltip(string.IsNullOrWhiteSpace(plugin.QuickLaunchStatus)
-                        ? $"正在后台启动 {target.DisplayName}…"
+                        ? $"正在启动 {target.DisplayName}…"
                         : plugin.QuickLaunchStatus);
                 }
                 else if (target.IsAvailable)
@@ -3808,7 +3808,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     hideSize,
                     scale,
                     true,
-                    "隐藏悬浮窗（可用 /music 恢复）",
+                    "隐藏悬浮窗",
                     interactive: interactive,
                     deltaTime: deltaTime))
             {
@@ -5074,7 +5074,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var launchingStatus = plugin.QuickLaunchStatus;
         if (!string.IsNullOrWhiteSpace(launchingStatus))
         {
-            return (launchingStatus, "后台静默启动中，不打断游戏画面");
+            return (launchingStatus, "后台静默启动中");
         }
 
         var error = state.Error ?? string.Empty;
