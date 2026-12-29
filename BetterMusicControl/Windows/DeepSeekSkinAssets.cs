@@ -110,10 +110,10 @@ internal sealed class DeepSeekSkinAssets
         var p3 = center - right + down;
 
         var shadowOffset = new Vector2(0f, MathF.Max(1.5f, height * 0.028f));
-        var shadowCol = ImGui.GetColorU32(new Vector4(0.02f, 0.07f, 0.20f, 0.34f * alpha));
+        var shadowCol = ColorPack.Rgba(0.02f, 0.07f, 0.20f, 0.34f * alpha);
         draw.AddImageQuad(handle, p0 + shadowOffset, p1 + shadowOffset, p2 + shadowOffset, p3 + shadowOffset, uv0, uv1, uv2, uv3, shadowCol);
 
-        var tint = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f)));
+        var tint = ColorPack.Rgba(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f));
         draw.AddImageQuad(handle, p0, p1, p2, p3, uv0, uv1, uv2, uv3, tint);
     }
 
@@ -147,7 +147,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddRectFilled(
                 pos - new Vector2(3.5f * scale, 2.5f * scale),
                 end + new Vector2(3.5f * scale, 5.5f * scale),
-                ImGui.GetColorU32(new Vector4(0.12f, 0.52f, 0.92f, glowAlpha)),
+                ColorPack.Rgba(0.12f, 0.52f, 0.92f, glowAlpha),
                 radius + 4f * scale);
         }
 
@@ -155,7 +155,7 @@ internal sealed class DeepSeekSkinAssets
         if (bgOpacity > 0.004f)
         {
             var fillAlpha = Math.Clamp(bgOpacity, 0f, 1f);
-            draw.AddRectFilled(pos, end, ImGui.GetColorU32(new Vector4(0.052f, 0.118f, 0.268f, fillAlpha)), radius);
+            draw.AddRectFilled(pos, end, ColorPack.Rgba(0.052f, 0.118f, 0.268f, fillAlpha), radius);
 
             // Luminous lower ocean depth wash (subtle cyan-sapphire water scatter near bottom)
             var inset = 1.2f * scale;
@@ -163,7 +163,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddRectFilled(
                 new Vector2(pos.X + inset, lowerStart),
                 new Vector2(end.X - inset, end.Y - inset),
-                ImGui.GetColorU32(new Vector4(0.11f, 0.34f, 0.68f, 0.28f * fillAlpha)),
+                ColorPack.Rgba(0.11f, 0.34f, 0.68f, 0.28f * fillAlpha),
                 MathF.Max(0f, radius - inset),
                 ImDrawFlags.RoundCornersBottom);
 
@@ -179,7 +179,7 @@ internal sealed class DeepSeekSkinAssets
                     var topX = pos.X + size.X * (0.16f + r * 0.28f) + sway;
                     var rayW = (28f + r * 10f) * scale;
                     var slant = 42f * scale;
-                    var colTop = ImGui.GetColorU32(new Vector4(0.58f, 0.92f, 1.00f, rayAlphaBase * (1f - r * 0.15f)));
+                    var colTop = ColorPack.Rgba(0.58f, 0.92f, 1.00f, rayAlphaBase * (1f - r * 0.15f));
                     draw.AddQuadFilled(
                         new Vector2(topX, pos.Y),
                         new Vector2(topX + rayW, pos.Y),
@@ -203,8 +203,8 @@ internal sealed class DeepSeekSkinAssets
                     waveAmp * 0.95f,
                     freq: 0.017f / MathF.Max(0.5f, scale),
                     phase: time * waveSpeed * 0.85f,
-                    fillColor: ImGui.GetColorU32(new Vector4(0.18f, 0.46f, 0.86f, 0.22f * fillAlpha)),
-                    crestColor: ImGui.GetColorU32(new Vector4(0.55f, 0.86f, 1.00f, 0.20f * fillAlpha)),
+                    fillColor: ColorPack.Rgba(0.18f, 0.46f, 0.86f, 0.22f * fillAlpha),
+                    crestColor: ColorPack.Rgba(0.55f, 0.86f, 1.00f, 0.20f * fillAlpha),
                     crestThickness: 1.0f * scale);
 
                 DrawWaveFillBand(
@@ -216,8 +216,8 @@ internal sealed class DeepSeekSkinAssets
                     waveAmp * 0.72f,
                     freq: 0.023f / MathF.Max(0.5f, scale),
                     phase: -time * waveSpeed * 1.15f + 1.8f,
-                    fillColor: ImGui.GetColorU32(new Vector4(0.28f, 0.78f, 0.98f, 0.16f * fillAlpha)),
-                    crestColor: ImGui.GetColorU32(new Vector4(0.75f, 0.96f, 1.00f, 0.34f * fillAlpha)),
+                    fillColor: ColorPack.Rgba(0.28f, 0.78f, 0.98f, 0.16f * fillAlpha),
+                    crestColor: ColorPack.Rgba(0.75f, 0.96f, 1.00f, 0.34f * fillAlpha),
                     crestThickness: 1.15f * scale);
 
                 // 2c. Continuously rising translucent ocean bubbles
@@ -245,7 +245,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddRectFilled(
                 pos + new Vector2(2.5f * scale, 1.5f * scale),
                 new Vector2(end.X - 2.5f * scale, pos.Y + glossH),
-                ImGui.GetColorU32(new Vector4(0.76f, 0.94f, 1.00f, (0.11f + hoverEased * 0.05f) * fillAlpha)),
+                ColorPack.Rgba(0.76f, 0.94f, 1.00f, (0.11f + hoverEased * 0.05f) * fillAlpha),
                 MathF.Max(0f, radius - 2f * scale),
                 ImDrawFlags.RoundCornersTop);
         }
@@ -260,7 +260,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddRect(
                 pos + new Vector2(0.75f * scale),
                 end - new Vector2(0.75f * scale),
-                ImGui.GetColorU32(rimCol),
+                ColorPack.Rgba(rimCol),
                 radius,
                 ImDrawFlags.None,
                 1.65f * scale);
@@ -269,7 +269,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddRect(
                 pos + new Vector2(2.6f * scale),
                 end - new Vector2(2.6f * scale),
-                ImGui.GetColorU32(new Vector4(0.86f, 0.97f, 1.00f, (0.14f + hoverEased * 0.08f) * borderOpacity)),
+                ColorPack.Rgba(0.86f, 0.97f, 1.00f, (0.14f + hoverEased * 0.08f) * borderOpacity),
                 MathF.Max(0f, radius - 2.2f * scale),
                 ImDrawFlags.None,
                 0.9f * scale);
@@ -279,7 +279,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddLine(
                 new Vector2(pos.X + sheenInset, pos.Y + 1.3f * scale),
                 new Vector2(end.X - sheenInset, pos.Y + 1.3f * scale),
-                ImGui.GetColorU32(new Vector4(0.92f, 0.99f, 1.00f, (0.48f + hoverEased * 0.22f) * borderOpacity)),
+                ColorPack.Rgba(0.92f, 0.99f, 1.00f, (0.48f + hoverEased * 0.22f) * borderOpacity),
                 1.4f * scale);
         }
     }
@@ -310,50 +310,45 @@ internal sealed class DeepSeekSkinAssets
         draw.AddRectFilled(
             new Vector2(start.X, start.Y - trackHalf),
             new Vector2(start.X + totalWidth, start.Y + trackHalf),
-            ImGui.GetColorU32(new Vector4(0.46f, 0.84f, 1.00f, 0.18f * alpha)),
+            ColorPack.Rgba(0.46f, 0.84f, 1.00f, 0.18f * alpha),
             thickness);
 
         var fillWidth = totalWidth * Math.Clamp(progress, 0f, 1f);
         if (fillWidth > 1.5f)
         {
             var amp = (0.55f + 1.25f * activity) * scale;
-            var step = MathF.Max(2.5f * scale, 2.5f);
-            var steps = Math.Clamp((int)MathF.Ceiling(fillWidth / step), 4, 140);
+            var step = MathF.Max(4.0f * scale, 4.0f);
+            var steps = Math.Clamp((int)MathF.Ceiling(fillWidth / step), 4, 72);
             var waveFreq = 0.22f / MathF.Max(0.5f, scale);
             var phase = time * (2.6f + activity * 2.8f);
 
-            // Soft glowing aqua aura behind the wave line
-            draw.PathClear();
+            // Compute wave points once on the stack and reuse for both aura and core strokes.
+            Span<Vector2> pts = stackalloc Vector2[steps + 1];
+            var invSteps = 1f / steps;
             for (var i = 0; i <= steps; i++)
             {
-                var t = (float)i / steps;
+                var t = i * invSteps;
                 var x = start.X + fillWidth * t;
                 // Taper wave gently at the exact start and end points so endpoints stay anchored neatly
                 var env = MathF.Sin(Math.Clamp(t * 5f, 0f, 1f) * MathF.PI * 0.5f)
                     * MathF.Sin(Math.Clamp((1f - t) * 5f, 0f, 1f) * MathF.PI * 0.5f);
                 var y = start.Y + MathF.Sin((x - start.X) * waveFreq - phase) * amp * env;
-                draw.PathLineTo(new Vector2(x, y));
+                pts[i] = new Vector2(x, y);
             }
 
-            draw.PathStroke(
-                ImGui.GetColorU32(new Vector4(GlacierAqua.X, GlacierAqua.Y, GlacierAqua.Z, 0.28f * alpha)),
+            // Soft glowing aqua aura behind the wave line (single AddPolyline P/Invoke vs N PathLineTo)
+            draw.AddPolyline(
+                ref pts[0],
+                pts.Length,
+                ColorPack.Rgba(GlacierAqua, 0.28f * alpha),
                 ImDrawFlags.None,
                 thickness + 3.4f * scale);
 
             // Crisp luminous core tide wave
-            draw.PathClear();
-            for (var i = 0; i <= steps; i++)
-            {
-                var t = (float)i / steps;
-                var x = start.X + fillWidth * t;
-                var env = MathF.Sin(Math.Clamp(t * 5f, 0f, 1f) * MathF.PI * 0.5f)
-                    * MathF.Sin(Math.Clamp((1f - t) * 5f, 0f, 1f) * MathF.PI * 0.5f);
-                var y = start.Y + MathF.Sin((x - start.X) * waveFreq - phase) * amp * env;
-                draw.PathLineTo(new Vector2(x, y));
-            }
-
-            draw.PathStroke(
-                ImGui.GetColorU32(new Vector4(SkyPulse.X, SkyPulse.Y, SkyPulse.Z, 0.96f * alpha)),
+            draw.AddPolyline(
+                ref pts[0],
+                pts.Length,
+                ColorPack.Rgba(SkyPulse, 0.96f * alpha),
                 ImDrawFlags.None,
                 MathF.Max(2.2f * scale, thickness * 0.85f));
         }
@@ -361,10 +356,12 @@ internal sealed class DeepSeekSkinAssets
         if (drawBubbleTip && bubbleRadius > 1f)
         {
             var tip = new Vector2(start.X + fillWidth, start.Y);
-            draw.AddCircleFilled(tip, bubbleRadius * 1.42f, ImGui.GetColorU32(new Vector4(GlacierAqua.X, GlacierAqua.Y, GlacierAqua.Z, 0.28f * alpha)), 24);
+            draw.AddCircleFilled(tip, bubbleRadius * 1.42f, ColorPack.Rgba(GlacierAqua, 0.28f * alpha), 14);
             DrawOceanBubble(draw, tip, bubbleRadius, alpha, filledCore: true);
         }
     }
+
+    private static readonly Dictionary<(string Label, float FontSize, float CurrentSize, nint FontPtr), Vector2> BadgeTextSizeCache = [];
 
     /// <summary>
     /// Draws a frosted deep-sea glass pill tag ("DEEPSEEK") with a tiny wave-droplet emblem straddling the card rim.
@@ -385,8 +382,20 @@ internal sealed class DeepSeekSkinAssets
 
         var font = ImGui.GetFont();
         var fontSize = MathF.Round(10.0f * scale);
-        var textScale = fontSize / MathF.Max(1f, ImGui.GetFontSize());
-        var textSize = ImGui.CalcTextSize(label) * textScale;
+        var currentSize = MathF.Max(1f, ImGui.GetFontSize());
+        nint fontPtr;
+        unsafe { fontPtr = (nint)font.Handle; }
+        var cacheKey = (label, fontSize, currentSize, fontPtr);
+        if (!BadgeTextSizeCache.TryGetValue(cacheKey, out var textSize))
+        {
+            if (BadgeTextSizeCache.Count > 32)
+            {
+                BadgeTextSizeCache.Clear();
+            }
+
+            textSize = ImGui.CalcTextSize(label) * (fontSize / currentSize);
+            BadgeTextSizeCache[cacheKey] = textSize;
+        }
         var iconZone = 14f * scale;
         var padX = 8f * scale;
         var pillW = padX + iconZone + textSize.X + padX;
@@ -396,11 +405,11 @@ internal sealed class DeepSeekSkinAssets
         var rounding = pillH * 0.5f;
 
         // Soft cyan outer glow
-        draw.AddRectFilled(min - new Vector2(1.5f * scale), max + new Vector2(1.5f * scale), ImGui.GetColorU32(new Vector4(0.32f, 0.82f, 1.00f, 0.34f * alpha)), rounding + 1.5f * scale);
+        draw.AddRectFilled(min - new Vector2(1.5f * scale), max + new Vector2(1.5f * scale), ColorPack.Rgba(0.32f, 0.82f, 1.00f, 0.34f * alpha), rounding + 1.5f * scale);
         // Deep sapphire glass pill body
-        draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.065f, 0.165f, 0.375f, 0.95f * alpha)), rounding);
+        draw.AddRectFilled(min, max, ColorPack.Rgba(0.065f, 0.165f, 0.375f, 0.95f * alpha), rounding);
         // Crisp ice-aqua glass border
-        draw.AddRect(min + new Vector2(0.5f * scale), max - new Vector2(0.5f * scale), ImGui.GetColorU32(new Vector4(0.54f, 0.90f, 1.00f, 0.88f * alpha)), rounding, ImDrawFlags.None, 1.1f * scale);
+        draw.AddRect(min + new Vector2(0.5f * scale), max - new Vector2(0.5f * scale), ColorPack.Rgba(0.54f, 0.90f, 1.00f, 0.88f * alpha), rounding, ImDrawFlags.None, 1.1f * scale);
 
         // Mini glossy glowing bubble-droplet icon on left side of pill
         var pulse = playing ? (0.90f + 0.15f * MathF.Sin(time * 3.8f)) : 1f;
@@ -408,7 +417,7 @@ internal sealed class DeepSeekSkinAssets
         DrawOceanBubble(draw, iconCenter, 4.4f * scale * pulse, alpha, filledCore: true);
 
         var textPos = new Vector2(MathF.Round(min.X + padX + iconZone), MathF.Round(anchorCenter.Y - textSize.Y * 0.5f));
-        draw.AddText(font, fontSize, textPos, ImGui.GetColorU32(new Vector4(FoamWhite.X, FoamWhite.Y, FoamWhite.Z, alpha)), label);
+        draw.AddText(font, fontSize, textPos, ColorPack.Rgba(FoamWhite, alpha), label);
     }
 
     /// <summary>
@@ -424,14 +433,14 @@ internal sealed class DeepSeekSkinAssets
         float activity,
         float extraIntensity)
     {
-        var segs = Math.Clamp((int)MathF.Ceiling(outerRadius * 2.4f), 72, 220);
+        var segs = Math.Clamp((int)MathF.Ceiling(outerRadius * 1.15f), 36, 84);
 
         // Soft glowing ocean porthole outer bezel
         var bezelR = outerRadius + (3.2f + extraIntensity * 1.8f) * scale * strokeBoost;
         draw.AddCircle(
             center,
             bezelR,
-            ImGui.GetColorU32(new Vector4(GlacierAqua.X, GlacierAqua.Y, GlacierAqua.Z, 0.50f + 0.22f * activity + 0.15f * extraIntensity)),
+            ColorPack.Rgba(GlacierAqua, 0.50f + 0.22f * activity + 0.15f * extraIntensity),
             segs,
             1.55f * scale * strokeBoost);
 
@@ -444,7 +453,7 @@ internal sealed class DeepSeekSkinAssets
             draw.AddCircle(
                 center,
                 rippleR,
-                ImGui.GetColorU32(new Vector4(SkyPulse.X, SkyPulse.Y, SkyPulse.Z, rippleAlpha)),
+                ColorPack.Rgba(SkyPulse, rippleAlpha),
                 segs,
                 1.2f * scale * strokeBoost);
         }
@@ -467,15 +476,27 @@ internal sealed class DeepSeekSkinAssets
             return;
         }
 
+        var segs = radius < 3.6f ? 10 : 14;
         var fillCol = filledCore
-            ? new Vector4(0.52f, 0.90f, 1.00f, 0.88f * alpha)
-            : new Vector4(0.62f, 0.93f, 1.00f, 0.22f * alpha);
-        draw.AddCircleFilled(center, radius, ImGui.GetColorU32(fillCol), 20);
-        draw.AddCircle(center, radius, ImGui.GetColorU32(new Vector4(0.88f, 0.98f, 1.00f, 0.88f * alpha)), 20, MathF.Max(0.8f, radius * 0.22f));
+            ? ColorPack.Rgba(0.52f, 0.90f, 1.00f, 0.88f * alpha)
+            : ColorPack.Rgba(0.62f, 0.93f, 1.00f, 0.22f * alpha);
+        draw.AddCircleFilled(center, radius, fillCol, segs);
+        draw.AddCircle(center, radius, ColorPack.Rgba(0.88f, 0.98f, 1.00f, 0.88f * alpha), segs, MathF.Max(0.8f, radius * 0.22f));
 
         // Crisp tiny upper-left specular reflection dot
         var glint = center + new Vector2(-radius * 0.34f, -radius * 0.34f);
-        draw.AddCircleFilled(glint, MathF.Max(0.75f, radius * 0.24f), ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.95f * alpha)), 10);
+        var gr = MathF.Max(0.75f, radius * 0.24f);
+        if (radius < 3.6f)
+        {
+            draw.AddRectFilled(
+                new Vector2(glint.X - gr, glint.Y - gr),
+                new Vector2(glint.X + gr, glint.Y + gr),
+                ColorPack.Rgba(1f, 1f, 1f, 0.95f * alpha));
+        }
+        else
+        {
+            draw.AddCircleFilled(glint, gr, ColorPack.Rgba(1f, 1f, 1f, 0.95f * alpha), 6);
+        }
     }
 
     private static void DrawWaveFillBand(
@@ -497,35 +518,30 @@ internal sealed class DeepSeekSkinAssets
             return;
         }
 
-        const int segments = 28;
+        const int segments = 16;
         var dx = width / segments;
-
-        // Fill as adjacent convex quads from wave crest down to bottom so concavity never artifacts
-        var prevX = left;
-        var prevY = baseY + MathF.Sin(phase) * amp;
-        for (var i = 1; i <= segments; i++)
-        {
-            var curX = (i == segments) ? right : (left + i * dx);
-            var curY = baseY + MathF.Sin((curX - left) * freq + phase) * amp;
-            draw.AddQuadFilled(
-                new Vector2(prevX, prevY),
-                new Vector2(curX, curY),
-                new Vector2(curX, bottom),
-                new Vector2(prevX, bottom),
-                fillColor);
-            prevX = curX;
-            prevY = curY;
-        }
-
-        // Luminous crest curve along top of wave
-        draw.PathClear();
+        Span<Vector2> pts = stackalloc Vector2[segments + 1];
         for (var i = 0; i <= segments; i++)
         {
             var x = (i == segments) ? right : (left + i * dx);
             var y = baseY + MathF.Sin((x - left) * freq + phase) * amp;
-            draw.PathLineTo(new Vector2(x, y));
+            pts[i] = new Vector2(x, y);
         }
 
-        draw.PathStroke(crestColor, ImDrawFlags.None, crestThickness);
+        // Fill as adjacent convex quads from wave crest down to bottom so concavity never artifacts
+        for (var i = 1; i <= segments; i++)
+        {
+            var prev = pts[i - 1];
+            var cur = pts[i];
+            draw.AddQuadFilled(
+                prev,
+                cur,
+                new Vector2(cur.X, bottom),
+                new Vector2(prev.X, bottom),
+                fillColor);
+        }
+
+        // Luminous crest curve along top of wave (single AddPolyline P/Invoke)
+        draw.AddPolyline(ref pts[0], pts.Length, crestColor, ImDrawFlags.None, crestThickness);
     }
 }

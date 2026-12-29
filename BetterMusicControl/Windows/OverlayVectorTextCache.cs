@@ -1,9 +1,12 @@
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using BetterMusicControl.Core;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -64,11 +67,16 @@ internal sealed class OverlayVectorTextCache : IDisposable
     private readonly object fontLock = new();
     private readonly Dictionary<string, LoadedFontFamily> loadedFonts = new(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly int[] SimplifiedChineseLanguageIds = [0x409, 0x804, 0x4, 0];
+    private static readonly int[] CjkCheckLanguageIds = [0x409, 0x804, 0x404, 0x411, 0];
+    private static readonly string[] DefaultSystemFontNames = ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"];
+
     private Bitmap? measureBitmap;
     private Graphics? measureGraphics;
     private StringFormat? measureFormat;
     private FontFamily? cachedDefaultSystemFamily;
     private bool defaultSystemFamilyIsGeneric;
+    private bool cachedDefaultSystemCjkCapable;
     private FontFamily? cachedDefaultCjkRegularFamily;
     private PrivateFontCollection? cachedDefaultCjkRegularCollection;
     private FontFamily? cachedDefaultCjkMediumFamily;
@@ -127,7 +135,8 @@ internal sealed class OverlayVectorTextCache : IDisposable
             return false;
         }
 
-        if (oversizedSpecs.Contains(spec) || failedSpecs.Contains(spec))
+        if ((oversizedSpecs.Count > 0 && oversizedSpecs.Contains(spec))
+            || (failedSpecs.Count > 0 && failedSpecs.Contains(spec)))
         {
             return false;
         }
@@ -139,20 +148,32 @@ internal sealed class OverlayVectorTextCache : IDisposable
             return true;
         }
 
-        if (!inFlight.Contains(spec) && Volatile.Read(ref activeJobs) < MaxConcurrentJobs)
-        {
-            if (!TryAcquireFontUser())
-            {
-                return false;
-            }
+        // Keep cache-miss queueing in a separate non-inlined method so the lambda's
+        // display-class closure is never hoisted onto the hot cache-hit path (0 B/hit).
+        QueueRasterize(spec);
+        return false;
+    }
 
-            var generation = Volatile.Read(ref cacheGeneration);
-            inFlight.Add(spec);
-            Interlocked.Increment(ref activeJobs);
-            _ = Task.Run(() => RasterizeWorker(spec, generation));
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void QueueRasterize(VectorTextSpec spec)
+    {
+        // Hold new jobs while a font reload is waiting for activeJobs to drain so
+        // PrivateFontCollection reload is never starved and stale-font textures are
+        // never cached under the new generation.
+        if (pendingFontReload || inFlight.Contains(spec) || Volatile.Read(ref activeJobs) >= MaxConcurrentJobs)
+        {
+            return;
         }
 
-        return false;
+        if (!TryAcquireFontUser())
+        {
+            return;
+        }
+
+        var generation = Volatile.Read(ref cacheGeneration);
+        inFlight.Add(spec);
+        Interlocked.Increment(ref activeJobs);
+        _ = Task.Run(() => RasterizeWorker(spec, generation));
     }
 
     public float MeasureLineWidthPx(
@@ -446,11 +467,18 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
     private void DrainCompletedOnUiThread()
     {
-        // Upload up to 12 newly rasterized lines per frame so playlist & sidebar rows
-        // snap into supersampled clarity within a few frames while keeping frame time smooth.
+        // Cap per-frame GPU texture uploads to at most 4 textures AND a 1.2ms budget
+        // so switching skins or opening large playlists never causes single-frame DX11 spikes.
+        if (completedQueue.IsEmpty)
+        {
+            return;
+        }
+
         var currentGen = Volatile.Read(ref cacheGeneration);
         var uploaded = 0;
-        while (uploaded < 12 && completedQueue.TryDequeue(out var result))
+        var startTicks = Stopwatch.GetTimestamp();
+        var budgetTicks = (long)(Stopwatch.Frequency * 0.0012);
+        while (uploaded < 4 && (uploaded == 0 || Stopwatch.GetTimestamp() - startTicks < budgetTicks) && completedQueue.TryDequeue(out var result))
         {
             if (result.Generation != currentGen)
             {
@@ -514,6 +542,12 @@ internal sealed class OverlayVectorTextCache : IDisposable
             }
             catch
             {
+                if (failedSpecs.Count >= MaxFailedEntries)
+                {
+                    failedSpecs.Clear();
+                }
+
+                failedSpecs.Add(result.Spec);
             }
         }
     }
@@ -683,151 +717,184 @@ internal sealed class OverlayVectorTextCache : IDisposable
         var ascentPx = fontSizePx * (cellAscent / (float)emHeight);
         var topTrimPx = MathF.Max(0f, (measuredH1x - fontSizePx) * 0.32f + MathF.Max(0f, ascentPx - fontSizePx) * 0.25f);
 
-        var alphaSS = new float[wSS * hSS];
-        using (var bmp = new Bitmap(wSS, hSS, PixelFormat.Format32bppArgb))
-        {
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.HighQuality;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.CompositingQuality = CompositingQuality.HighQuality;
-                g.TextRenderingHint = TextRenderingHint.AntiAlias;
-                lock (fontLock)
-                {
-                    using var font = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel);
-                    g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
-                    if (fauxBoldOffsetPx > 0.01f)
-                    {
-                        g.DrawString(
-                            spec.Text,
-                            font,
-                            Brushes.White,
-                            new PointF(padSS + fauxBoldOffsetPx * ss, padSS),
-                            format);
-                    }
-                }
-            }
-
-            ExtractAlphaChannel(bmp, alphaSS);
-        }
-
+        var pixelCount = wSS * hSS;
+        var alphaSS = ArrayPool<byte>.Shared.Rent(pixelCount);
         float[]? distSq = null;
-        if (outlinePx > 0.01f || shadowOpacity > 0.01f)
+        try
         {
-            distSq = ComputeEuclideanDistanceSquared(alphaSS, wSS, hSS);
-        }
-
-        var fillR = ((spec.FillColorRgb >> 16) & 0xFFu) / 255f;
-        var fillG = ((spec.FillColorRgb >> 8) & 0xFFu) / 255f;
-        var fillB = (spec.FillColorRgb & 0xFFu) / 255f;
-
-        var outlineR = ((spec.OutlineColorRgba >> 16) & 0xFFu) / 255f;
-        var outlineG = ((spec.OutlineColorRgba >> 8) & 0xFFu) / 255f;
-        var outlineB = (spec.OutlineColorRgba & 0xFFu) / 255f;
-        var outlineMaxA = ((spec.OutlineColorRgba >> 24) & 0xFFu) / 255f;
-
-        var outlineRadiusSS = outlinePx * ss;
-        var shadowRadiusSS = MathF.Max(1f, shadowRadius * ss);
-        var shadowOffXSS = (int)MathF.Round(shadowOffX * ss);
-        var shadowOffYSS = (int)MathF.Round(shadowOffY * ss);
-        var invGamma = 1f / sharpness;
-        var ssArea = (float)(ss * ss);
-
-        var rgba = new byte[outW * outH * 4];
-        for (var oy = 0; oy < outH; oy++)
-        {
-            var baseSy = oy * ss;
-            var rowDst = oy * outW * 4;
-            for (var ox = 0; ox < outW; ox++)
+            using (var bmp = new Bitmap(wSS, hSS, PixelFormat.Format32bppArgb))
             {
-                var baseSx = ox * ss;
-                float sumPr = 0f, sumPg = 0f, sumPb = 0f, sumPa = 0f;
-
-                for (var dy = 0; dy < ss; dy++)
+                using (var g = Graphics.FromImage(bmp))
                 {
-                    var sy = baseSy + dy;
-                    var rowSrc = sy * wSS;
-                    for (var dx = 0; dx < ss; dx++)
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    lock (fontLock)
                     {
-                        var sx = baseSx + dx;
-                        var idx = rowSrc + sx;
-                        var rawA = alphaSS[idx];
-                        var fillCov = rawA <= 0f ? 0f : (rawA >= 1f ? 1f : MathF.Pow(rawA, invGamma));
-
-                        float pr = 0f, pg = 0f, pb = 0f, pa = 0f;
-
-                        if (shadowOpacity > 0.01f && distSq is not null)
+                        using var font = new Font(fontFamily, fontSizePx * ss, fontStyle, GraphicsUnit.Pixel);
+                        g.DrawString(spec.Text, font, Brushes.White, new PointF(padSS, padSS), format);
+                        if (fauxBoldOffsetPx > 0.01f)
                         {
-                            var shX = sx - shadowOffXSS;
-                            var shY = sy - shadowOffYSS;
-                            if ((uint)shX < (uint)wSS && (uint)shY < (uint)hSS)
-                            {
-                                var dSqSh = distSq[shY * wSS + shX];
-                                if (dSqSh < shadowRadiusSS * shadowRadiusSS)
-                                {
-                                    var dSh = MathF.Sqrt(dSqSh);
-                                    var u = Math.Clamp(1f - dSh / shadowRadiusSS, 0f, 1f);
-                                    var shA = u * u * (3f - 2f * u) * shadowOpacity;
-                                    // Pure soft dark shadow
-                                    pa = shA;
-                                }
-                            }
+                            g.DrawString(
+                                spec.Text,
+                                font,
+                                Brushes.White,
+                                new PointF(padSS + fauxBoldOffsetPx * ss, padSS),
+                                format);
                         }
-
-                        if (outlinePx > 0.01f && distSq is not null)
-                        {
-                            var dSq = distSq[idx];
-                            var maxR = outlineRadiusSS + 0.85f;
-                            if (dSq < maxR * maxR)
-                            {
-                                var d = MathF.Sqrt(dSq);
-                                var outA = Math.Clamp(outlineRadiusSS + 0.55f - d, 0f, 1f) * outlineMaxA;
-                                if (outA > 0f)
-                                {
-                                    var inv = 1f - outA;
-                                    pr = outlineR * outA + pr * inv;
-                                    pg = outlineG * outA + pg * inv;
-                                    pb = outlineB * outA + pb * inv;
-                                    pa = outA + pa * inv;
-                                }
-                            }
-                        }
-
-                        if (fillCov > 0f)
-                        {
-                            var inv = 1f - fillCov;
-                            pr = fillR * fillCov + pr * inv;
-                            pg = fillG * fillCov + pg * inv;
-                            pb = fillB * fillCov + pb * inv;
-                            pa = fillCov + pa * inv;
-                        }
-
-                        sumPr += pr;
-                        sumPg += pg;
-                        sumPb += pb;
-                        sumPa += pa;
                     }
                 }
 
-                var avgA = sumPa / ssArea;
-                var dstIdx = rowDst + ox * 4;
-                if (avgA > 1e-4f)
+                ExtractAlphaChannel(bmp, alphaSS);
+            }
+
+            var hasOutline = outlinePx > 0.01f;
+            var hasShadow = shadowOpacity > 0.01f;
+            if (hasOutline || hasShadow)
+            {
+                distSq = ComputeEuclideanDistanceSquared(alphaSS, wSS, hSS);
+            }
+
+            var fillR = ((spec.FillColorRgb >> 16) & 0xFFu) / 255f;
+            var fillG = ((spec.FillColorRgb >> 8) & 0xFFu) / 255f;
+            var fillB = ((spec.FillColorRgb) & 0xFFu) / 255f;
+
+            var outlineR = ((spec.OutlineColorRgba >> 16) & 0xFFu) / 255f;
+            var outlineG = ((spec.OutlineColorRgba >> 8) & 0xFFu) / 255f;
+            var outlineB = ((spec.OutlineColorRgba) & 0xFFu) / 255f;
+            var outlineMaxA = ((spec.OutlineColorRgba >> 24) & 0xFFu) / 255f;
+
+            var outlineRadiusSS = outlinePx * ss;
+            var maxOutlineR = outlineRadiusSS + 0.85f;
+            var maxOutlineRSq = maxOutlineR * maxOutlineR;
+            var outlineEdge = outlineRadiusSS + 0.55f;
+
+            var shadowRadiusSS = MathF.Max(1f, shadowRadius * ss);
+            var shadowRadiusSSSq = shadowRadiusSS * shadowRadiusSS;
+            var invShadowRadiusSS = 1f / shadowRadiusSS;
+            var shadowOffXSS = (int)MathF.Round(shadowOffX * ss);
+            var shadowOffYSS = (int)MathF.Round(shadowOffY * ss);
+            var invGamma = 1f / sharpness;
+            var ssArea = (float)(ss * ss);
+
+            // Precompute 256-entry gamma transfer LUT once per line instead of calling MathF.Pow per subpixel.
+            Span<float> gammaLut = stackalloc float[256];
+            gammaLut[0] = 0f;
+            gammaLut[255] = 1f;
+            for (var i = 1; i < 255; i++)
+            {
+                gammaLut[i] = MathF.Pow(i * (1f / 255f), invGamma);
+            }
+
+            var rgba = new byte[outW * outH * 4];
+            for (var oy = 0; oy < outH; oy++)
+            {
+                var baseSy = oy * ss;
+                var rowDst = oy * outW * 4;
+                for (var ox = 0; ox < outW; ox++)
                 {
-                    var invPa = 1f / sumPa;
-                    rgba[dstIdx] = (byte)Math.Clamp((int)MathF.Round(sumPr * invPa * 255f), 0, 255);
-                    rgba[dstIdx + 1] = (byte)Math.Clamp((int)MathF.Round(sumPg * invPa * 255f), 0, 255);
-                    rgba[dstIdx + 2] = (byte)Math.Clamp((int)MathF.Round(sumPb * invPa * 255f), 0, 255);
-                    rgba[dstIdx + 3] = (byte)Math.Clamp((int)MathF.Round(avgA * 255f), 0, 255);
+                    var baseSx = ox * ss;
+                    float sumPr = 0f, sumPg = 0f, sumPb = 0f, sumPa = 0f;
+
+                    for (var dy = 0; dy < ss; dy++)
+                    {
+                        var sy = baseSy + dy;
+                        var rowSrc = sy * wSS;
+                        var shY = sy - shadowOffYSS;
+                        var shYValid = hasShadow && (uint)shY < (uint)hSS;
+                        var shRow = shYValid ? shY * wSS : 0;
+
+                        for (var dx = 0; dx < ss; dx++)
+                        {
+                            var sx = baseSx + dx;
+                            var idx = rowSrc + sx;
+                            var rawByte = alphaSS[idx];
+                            if (rawByte == 0 && distSq is null)
+                            {
+                                continue;
+                            }
+
+                            var fillCov = gammaLut[rawByte];
+                            float pr = 0f, pg = 0f, pb = 0f, pa = 0f;
+
+                            if (shYValid && distSq is not null)
+                            {
+                                var shX = sx - shadowOffXSS;
+                                if ((uint)shX < (uint)wSS)
+                                {
+                                    var dSqSh = distSq[shRow + shX];
+                                    if (dSqSh < shadowRadiusSSSq)
+                                    {
+                                        var dSh = MathF.Sqrt(dSqSh);
+                                        var u = Math.Clamp(1f - dSh * invShadowRadiusSS, 0f, 1f);
+                                        pa = u * u * (3f - 2f * u) * shadowOpacity;
+                                    }
+                                }
+                            }
+
+                            if (hasOutline && distSq is not null)
+                            {
+                                var dSq = distSq[idx];
+                                if (dSq < maxOutlineRSq)
+                                {
+                                    var d = MathF.Sqrt(dSq);
+                                    var outA = Math.Clamp(outlineEdge - d, 0f, 1f) * outlineMaxA;
+                                    if (outA > 0f)
+                                    {
+                                        var inv = 1f - outA;
+                                        pr = outlineR * outA + pr * inv;
+                                        pg = outlineG * outA + pg * inv;
+                                        pb = outlineB * outA + pb * inv;
+                                        pa = outA + pa * inv;
+                                    }
+                                }
+                            }
+
+                            if (fillCov > 0f)
+                            {
+                                var inv = 1f - fillCov;
+                                pr = fillR * fillCov + pr * inv;
+                                pg = fillG * fillCov + pg * inv;
+                                pb = fillB * fillCov + pb * inv;
+                                pa = fillCov + pa * inv;
+                            }
+
+                            sumPr += pr;
+                            sumPg += pg;
+                            sumPb += pb;
+                            sumPa += pa;
+                        }
+                    }
+
+                    var avgA = sumPa / ssArea;
+                    var dstIdx = rowDst + ox * 4;
+                    if (avgA > 1e-4f)
+                    {
+                        var invPa = 1f / sumPa;
+                        rgba[dstIdx] = (byte)Math.Clamp((int)MathF.Round(sumPr * invPa * 255f), 0, 255);
+                        rgba[dstIdx + 1] = (byte)Math.Clamp((int)MathF.Round(sumPg * invPa * 255f), 0, 255);
+                        rgba[dstIdx + 2] = (byte)Math.Clamp((int)MathF.Round(sumPb * invPa * 255f), 0, 255);
+                        rgba[dstIdx + 3] = (byte)Math.Clamp((int)MathF.Round(avgA * 255f), 0, 255);
+                    }
                 }
             }
-        }
 
-        var advanceWidth = MathF.Min(measuredW1x + fauxBoldOffsetPx, MaxOutputWidth - padPx * 2);
-        return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx, Generation: generation);
+            var advanceWidth = MathF.Min(measuredW1x + fauxBoldOffsetPx, MaxOutputWidth - padPx * 2);
+            return new CompletedRaster(spec, rgba, outW, outH, padPx, advanceWidth, topTrimPx, Generation: generation);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(alphaSS);
+            if (distSq is not null)
+            {
+                ArrayPool<float>.Shared.Return(distSq);
+            }
+        }
     }
 
-    private static unsafe void ExtractAlphaChannel(Bitmap bmp, float[] alphaOut)
+    private static unsafe void ExtractAlphaChannel(Bitmap bmp, byte[] alphaOut)
     {
         var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -844,7 +911,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 for (var x = 0; x < w; x++)
                 {
                     // Format32bppArgb stores bytes in B, G, R, A order in memory.
-                    alphaOut[dstRow + x] = row[x * 4 + 3] * (1f / 255f);
+                    alphaOut[dstRow + x] = row[x * 4 + 3];
                 }
             }
         }
@@ -857,21 +924,22 @@ internal sealed class OverlayVectorTextCache : IDisposable
     /// <summary>
     /// Exact O(W * H) separable Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform
     /// with subpixel boundary seeding from the anti-aliased glyph alpha mask.
+    /// Returns a pooled float[] buffer that callers MUST return to ArrayPool&lt;float&gt;.Shared.
     /// </summary>
-    private static float[] ComputeEuclideanDistanceSquared(float[] alpha, int width, int height)
+    private static float[] ComputeEuclideanDistanceSquared(byte[] alpha, int width, int height)
     {
         var n = width * height;
-        var grid = new float[n];
+        var grid = ArrayPool<float>.Shared.Rent(n);
         for (var i = 0; i < n; i++)
         {
-            var a = alpha[i];
-            if (a >= 0.5f)
+            var b = alpha[i];
+            if (b >= 128)
             {
                 grid[i] = 0f;
             }
-            else if (a > 0.02f)
+            else if (b > 5)
             {
-                var d0 = 0.5f - a;
+                var d0 = 0.5f - b * (1f / 255f);
                 grid[i] = d0 * d0;
             }
             else
@@ -881,33 +949,42 @@ internal sealed class OverlayVectorTextCache : IDisposable
         }
 
         var maxDim = Math.Max(width, height);
-        var f = new float[maxDim];
-        var d = new float[maxDim];
-        var v = new int[maxDim];
-        var z = new float[maxDim + 1];
-
-        // Pass 1: Horizontal
-        for (var y = 0; y < height; y++)
+        var f = ArrayPool<float>.Shared.Rent(maxDim);
+        var d = ArrayPool<float>.Shared.Rent(maxDim);
+        var v = ArrayPool<int>.Shared.Rent(maxDim);
+        var z = ArrayPool<float>.Shared.Rent(maxDim + 1);
+        try
         {
-            var row = y * width;
-            Array.Copy(grid, row, f, 0, width);
-            Transform1D(f, d, width, v, z);
-            Array.Copy(d, 0, grid, row, width);
+            // Pass 1: Horizontal
+            for (var y = 0; y < height; y++)
+            {
+                var row = y * width;
+                Array.Copy(grid, row, f, 0, width);
+                Transform1D(f, d, width, v, z);
+                Array.Copy(d, 0, grid, row, width);
+            }
+
+            // Pass 2: Vertical
+            for (var x = 0; x < width; x++)
+            {
+                for (var y = 0; y < height; y++)
+                {
+                    f[y] = grid[y * width + x];
+                }
+
+                Transform1D(f, d, height, v, z);
+                for (var y = 0; y < height; y++)
+                {
+                    grid[y * width + x] = d[y];
+                }
+            }
         }
-
-        // Pass 2: Vertical
-        for (var x = 0; x < width; x++)
+        finally
         {
-            for (var y = 0; y < height; y++)
-            {
-                f[y] = grid[y * width + x];
-            }
-
-            Transform1D(f, d, height, v, z);
-            for (var y = 0; y < height; y++)
-            {
-                grid[y * width + x] = d[y];
-            }
+            ArrayPool<float>.Shared.Return(f);
+            ArrayPool<float>.Shared.Return(d);
+            ArrayPool<int>.Shared.Return(v);
+            ArrayPool<float>.Shared.Return(z);
         }
 
         return grid;
@@ -963,26 +1040,33 @@ internal sealed class OverlayVectorTextCache : IDisposable
         OverlayFontSource fontSource,
         bool preferMediumCjk)
     {
+        var isBundledCjk = fontSource is OverlayFontSource.NotoSansCjkMedium or OverlayFontSource.NotoSansCjkRegular;
+        var needsCjk = !isBundledCjk && ContainsCjk(text);
+
+        // Fast path: check in-memory loadedFonts BEFORE touching the filesystem (no File.Exists on cache hit).
         lock (fontLock)
         {
-            var isBundledCjk = fontSource is OverlayFontSource.NotoSansCjkMedium or OverlayFontSource.NotoSansCjkRegular;
-            FontFamily family;
-            if (string.IsNullOrWhiteSpace(fontPath) || !File.Exists(fontPath))
+            if (string.IsNullOrWhiteSpace(fontPath))
             {
-                family = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
-                return ContainsCjk(text) && !LooksCjkCapable(family)
+                var defFamily = GetOrInitDefaultSystemFamilyLocked();
+                return needsCjk && !cachedDefaultSystemCjkCapable
                     ? GetDefaultCjkFamily(preferMediumCjk)
-                    : family;
+                    : defFamily;
             }
 
             if (loadedFonts.TryGetValue(fontPath, out var existing))
             {
-                family = existing.Family;
-                return !isBundledCjk && ContainsCjk(text) && !LooksCjkCapable(family)
+                return needsCjk && !existing.IsCjkCapable
                     ? GetDefaultCjkFamily(preferMediumCjk)
-                    : family;
+                    : existing.Family;
             }
+        }
 
+        // Cache miss: perform filesystem check + PrivateFontCollection.AddFontFile OUTSIDE fontLock
+        // so UI-thread MeasureLineWidthPx never stalls on a 20MB CJK TTC load.
+        LoadedFontFamily? newlyLoaded = null;
+        if (File.Exists(fontPath))
+        {
             try
             {
                 var pfc = new PrivateFontCollection();
@@ -990,10 +1074,6 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 var families = pfc.Families;
                 if (families.Length > 0)
                 {
-                    // Prefer the same Simplified Chinese face used by Dalamud's FontNo = 2.
-                    // PrivateFontCollection.Name may be a localized name, so checking only
-                    // f.Name misses "Source Han Sans SC" on Chinese Windows and selects the
-                    // first Japanese face in the TTC instead.
                     var picked = families.FirstOrDefault(IsSimplifiedChineseFace)
                         ?? families.FirstOrDefault(f => !f.Name.StartsWith("@", StringComparison.Ordinal))
                         ?? families[0];
@@ -1006,23 +1086,62 @@ internal sealed class OverlayVectorTextCache : IDisposable
                         }
                     }
 
-                    loadedFonts[fontPath] = new LoadedFontFamily(pfc, picked);
-                    return !isBundledCjk && ContainsCjk(text) && !LooksCjkCapable(picked)
-                        ? GetDefaultCjkFamily(preferMediumCjk)
-                        : picked;
+                    var cjkCapable = isBundledCjk || LooksCjkCapable(picked);
+                    newlyLoaded = new LoadedFontFamily(pfc, picked, cjkCapable);
                 }
-
-                pfc.Dispose();
+                else
+                {
+                    pfc.Dispose();
+                }
             }
             catch
             {
             }
-
-            family = cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
-            return ContainsCjk(text) && !LooksCjkCapable(family)
-                ? GetDefaultCjkFamily(preferMediumCjk)
-                : family;
         }
+
+        lock (fontLock)
+        {
+            if (newlyLoaded is not null)
+            {
+                if (disposed)
+                {
+                    DisposeFontFamilySafe(newlyLoaded.Family);
+                    newlyLoaded.Collection?.Dispose();
+                }
+                else if (loadedFonts.TryGetValue(fontPath, out var raced))
+                {
+                    DisposeFontFamilySafe(newlyLoaded.Family);
+                    newlyLoaded.Collection?.Dispose();
+                    return needsCjk && !raced.IsCjkCapable
+                        ? GetDefaultCjkFamily(preferMediumCjk)
+                        : raced.Family;
+                }
+                else
+                {
+                    loadedFonts[fontPath] = newlyLoaded;
+                    return needsCjk && !newlyLoaded.IsCjkCapable
+                        ? GetDefaultCjkFamily(preferMediumCjk)
+                        : newlyLoaded.Family;
+                }
+            }
+
+            var fallback = GetOrInitDefaultSystemFamilyLocked();
+            return needsCjk && !cachedDefaultSystemCjkCapable
+                ? GetDefaultCjkFamily(preferMediumCjk)
+                : fallback;
+        }
+    }
+
+    private FontFamily GetOrInitDefaultSystemFamilyLocked()
+    {
+        if (cachedDefaultSystemFamily is not null)
+        {
+            return cachedDefaultSystemFamily;
+        }
+
+        cachedDefaultSystemFamily = GetDefaultSystemFamily();
+        cachedDefaultSystemCjkCapable = LooksCjkCapable(cachedDefaultSystemFamily);
+        return cachedDefaultSystemFamily;
     }
 
     private FontFamily GetDefaultCjkFamily(bool preferMedium)
@@ -1050,7 +1169,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
         if (!File.Exists(path))
         {
-            return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+            return GetOrInitDefaultSystemFamilyLocked();
         }
 
         try
@@ -1091,7 +1210,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         {
         }
 
-        return cachedDefaultSystemFamily ??= GetDefaultSystemFamily();
+        return GetOrInitDefaultSystemFamilyLocked();
     }
 
     private static bool ContainsCjk(string text)
@@ -1100,7 +1219,11 @@ internal sealed class OverlayVectorTextCache : IDisposable
         {
             if (character is >= '\u3400' and <= '\u9FFF'
                 or >= '\uF900' and <= '\uFAFF'
-                or >= '\u3000' and <= '\u30FF')
+                or >= '\u3000' and <= '\u30FF'
+                or >= '\uAC00' and <= '\uD7AF'
+                or >= '\u1100' and <= '\u11FF'
+                or >= '\u3130' and <= '\u318F'
+                or >= '\uFF00' and <= '\uFFEF')
             {
                 return true;
             }
@@ -1114,7 +1237,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         // 0x409 is en-US and exposes the stable Source Han Sans SC family name even
         // when FontFamily.Name returns the current Windows UI-language name. The
         // additional LCIDs cover systems whose font name table is localized.
-        foreach (var languageId in new[] { 0x409, 0x804, 0x4, 0 })
+        foreach (var languageId in SimplifiedChineseLanguageIds)
         {
             string name;
             try
@@ -1146,7 +1269,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         // English name ("Source Han Sans SC" / "Microsoft YaHei"). Check both
         // en-US (0x409) and localized names so CJK-capable fonts are never
         // erroneously downgraded to the Regular CJK fallback.
-        foreach (var languageId in new[] { 0x409, 0x804, 0x404, 0x411, 0 })
+        foreach (var languageId in CjkCheckLanguageIds)
         {
             string name;
             try
@@ -1205,7 +1328,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
 
     private FontFamily GetDefaultSystemFamily()
     {
-        foreach (var name in new[] { "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI" })
+        foreach (var name in DefaultSystemFontNames)
         {
             try
             {
@@ -1221,7 +1344,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
         return FontFamily.GenericSansSerif;
     }
 
-    private sealed record LoadedFontFamily(PrivateFontCollection? Collection, FontFamily Family);
+    private sealed record LoadedFontFamily(PrivateFontCollection? Collection, FontFamily Family, bool IsCjkCapable);
 
     private sealed record CompletedRaster(
         VectorTextSpec Spec,

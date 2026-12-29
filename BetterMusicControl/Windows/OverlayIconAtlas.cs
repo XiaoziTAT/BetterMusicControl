@@ -57,6 +57,7 @@ internal sealed class OverlayIconAtlas : IDisposable
     private readonly byte[][]? masterMasks96;
 
     private readonly Dictionary<DynamicIconKey, DynamicIconEntry> dynamicCache = [];
+    private readonly HashSet<DynamicIconKey> failedDynamicIcons = [];
     private readonly List<(IDalamudTextureWrap Wrap, long DisposeAtFrame)> deferredDisposals = [];
 
     private long frameCounter;
@@ -127,7 +128,7 @@ internal sealed class OverlayIconAtlas : IDisposable
             return true;
         }
 
-        var tint = ImGui.GetColorU32(color);
+        var tint = ColorPack.Rgba(color);
         var snappedSize = Math.Clamp((int)MathF.Round(drawSize), 6, 96);
         var isRotated = MathF.Abs(rotationRadians) >= 0.001f;
         var isSqueezed = MathF.Abs(scaleX - 1f) >= 0.005f;
@@ -137,12 +138,15 @@ internal sealed class OverlayIconAtlas : IDisposable
         // During smooth hover/press/spring animations, reuse the button's stable rest-size
         // texture and sample at continuous sub-pixel coordinates (zero per-frame texture churn
         // and silky 60/120/144+ FPS fluid scaling instead of choppy 1px integer steps).
-        var targetTexPx = baseDrawSize > 1f
-            ? Math.Clamp((int)MathF.Round(baseDrawSize), 6, 72)
-            : Math.Clamp(snappedSize, 6, 72);
-        if ((useCrispVector || (int)icon >= AtlasIconCount)
+        var rawTargetPx = baseDrawSize > 1f
+            ? (int)MathF.Round(baseDrawSize)
+            : snappedSize;
+        var isProceduralIcon = (int)icon >= AtlasIconCount;
+        var useDynamic = (useCrispVector || isProceduralIcon)
             && masterMasks96 is not null
-            && targetTexPx <= 72
+            && (rawTargetPx <= 72 || isProceduralIcon);
+        var targetTexPx = Math.Clamp(rawTargetPx, 6, isProceduralIcon ? LargeCellIconPx : 72);
+        if (useDynamic
             && TryGetOrBuildDynamicIcon(icon, targetTexPx, sharpness, out var dynamicTex)
             && dynamicTex is not null)
         {
@@ -211,7 +215,7 @@ internal sealed class OverlayIconAtlas : IDisposable
         var v0 = PadPx / totalHeight;
         var v1 = (PadPx + iconPx) / totalHeight;
 
-        if (!isRotated)
+        if (!isRotated && !isSqueezed)
         {
             if (isSmoothMotion)
             {
@@ -232,8 +236,8 @@ internal sealed class OverlayIconAtlas : IDisposable
         {
             var cos = MathF.Cos(rotationRadians);
             var sin = MathF.Sin(rotationRadians);
-            var right = new Vector2(cos, sin) * (drawSize * 0.5f);
-            var down = new Vector2(-sin, cos) * (drawSize * 0.5f);
+            var right = new Vector2(cos * scaleX, sin) * (drawSize * 0.5f);
+            var down = new Vector2(-sin * scaleX, cos) * (drawSize * 0.5f);
             draw.AddImageQuad(
                 texture.Handle,
                 center - right - down,
@@ -267,6 +271,11 @@ internal sealed class OverlayIconAtlas : IDisposable
         // Quantize sharpness to 0.05 steps so cache stays tiny and hits nearly 100% of the time.
         var sharpBucket = (int)MathF.Round(Math.Clamp(sharpness, 0.85f, 1.55f) * 20f);
         var key = new DynamicIconKey(icon, targetPx, sharpBucket);
+        if (failedDynamicIcons.Contains(key))
+        {
+            return false;
+        }
+
         if (dynamicCache.TryGetValue(key, out var existing))
         {
             existing.LastUsedFrame = frameCounter;
@@ -289,6 +298,12 @@ internal sealed class OverlayIconAtlas : IDisposable
         }
         catch
         {
+            if (failedDynamicIcons.Count >= MaxDynamicCacheEntries)
+            {
+                failedDynamicIcons.Clear();
+            }
+
+            failedDynamicIcons.Add(key);
             return false;
         }
     }

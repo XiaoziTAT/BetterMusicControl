@@ -113,6 +113,11 @@ internal static class QqMusicWindow
             }
 
             var title = GetWindowTitle(window);
+            if (title.Contains("桌面歌词", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
             if (title.Contains("QQ音乐", StringComparison.OrdinalIgnoreCase))
             {
                 preferred = window;

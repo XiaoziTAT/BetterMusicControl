@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using BetterMusicControl.Core;
@@ -32,7 +34,9 @@ internal readonly record struct LaunchPlayerResult(
     bool Success,
     string Message,
     int? LaunchedProcessId = null,
-    string? TargetDisplayName = null);
+    string? TargetDisplayName = null,
+    string? TargetKey = null,
+    string? TargetProcessName = null);
 
 /// <summary>
 /// Discovers installed desktop music players (NetEase Cloud Music, QQ Music,
@@ -124,9 +128,10 @@ internal static class PlayerLauncher
     ];
 
     private static readonly object CacheGate = new();
-    private static long cacheUpdatedTick;
     private static int discoveryInFlight;
-    private static readonly Dictionary<string, (string? ExePath, string? ProtocolUri)> DiscoveryCache =
+    private static int discoveryRescanPending;
+    private static int cacheGeneration;
+    private static readonly Dictionary<string, (string? ExePath, string? ProtocolUri, long UpdatedTick)> DiscoveryCache =
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -136,20 +141,25 @@ internal static class PlayerLauncher
     /// </summary>
     public static void WarmupCacheSynchronously()
     {
+        var scanGen = Volatile.Read(ref cacheGeneration);
         var results = new Dictionary<string, (string? ExePath, string? ProtocolUri)>(StringComparer.OrdinalIgnoreCase);
         foreach (var preset in BuiltInPresets)
         {
             results[preset.Key] = DiscoverBuiltInUncached(preset);
         }
 
+        var now = Environment.TickCount64;
         lock (CacheGate)
         {
-            foreach (var pair in results)
+            if (scanGen != Volatile.Read(ref cacheGeneration))
             {
-                DiscoveryCache[pair.Key] = pair.Value;
+                return;
             }
 
-            cacheUpdatedTick = Environment.TickCount64;
+            foreach (var pair in results)
+            {
+                DiscoveryCache[pair.Key] = (pair.Value.ExePath, pair.Value.ProtocolUri, now);
+            }
         }
     }
 
@@ -157,6 +167,7 @@ internal static class PlayerLauncher
     {
         if (Interlocked.CompareExchange(ref discoveryInFlight, 1, 0) != 0)
         {
+            Volatile.Write(ref discoveryRescanPending, 1);
             return;
         }
 
@@ -164,7 +175,12 @@ internal static class PlayerLauncher
         {
             try
             {
-                WarmupCacheSynchronously();
+                do
+                {
+                    Volatile.Write(ref discoveryRescanPending, 0);
+                    WarmupCacheSynchronously();
+                }
+                while (Interlocked.Exchange(ref discoveryRescanPending, 0) != 0);
             }
             catch
             {
@@ -172,6 +188,10 @@ internal static class PlayerLauncher
             finally
             {
                 Volatile.Write(ref discoveryInFlight, 0);
+                if (Interlocked.Exchange(ref discoveryRescanPending, 0) != 0)
+                {
+                    RequestBackgroundRefresh();
+                }
             }
         });
     }
@@ -218,10 +238,15 @@ internal static class PlayerLauncher
 
     public static void InvalidateCache()
     {
+        Interlocked.Increment(ref cacheGeneration);
         lock (CacheGate)
         {
-            cacheUpdatedTick = 0;
             DiscoveryCache.Clear();
+        }
+
+        lock (FileExistsCacheGate)
+        {
+            FileExistsCache.Clear();
         }
 
         RequestBackgroundRefresh();
@@ -327,85 +352,142 @@ internal static class PlayerLauncher
         Action? onRefreshHint = null,
         CancellationToken cancellationToken = default)
     {
-        var target = ResolveTarget(config, overrideTargetKey, allowSyncScan: true);
-        if (!target.IsAvailable)
-        {
-            return new LaunchPlayerResult(
-                false,
-                $"未找到「{target.DisplayName}」的安装路径，请在「设置 → 播放器与状态」中手动指定 .exe 程序路径。",
-                TargetDisplayName: target.DisplayName);
-        }
-
-        if (IsTargetPlayerRunning(target))
-        {
-            onRefreshHint?.Invoke();
-            return new LaunchPlayerResult(
-                true,
-                $"{target.DisplayName} 已在后台运行，正在刷新连接（若仍未连接，请在播放器中播放歌曲并确认已开启系统媒体控制 SMTC）。",
-                TargetDisplayName: target.DisplayName);
-        }
-
+        // Snapshot the foreground window and launch config fields on the caller thread,
+        // then offload all Registry scans, process/window enumeration, TCP probing, and
+        // process creation off the FFXIV Framework/ImGui render thread.
         var prevForeground = GetForegroundWindow();
         var gameProcessId = Environment.ProcessId;
-        var existingWindows = SnapshotVisibleTopLevelWindows(target.ProcessName);
-
-        int? launchedPid = null;
-        try
+        var configSnapshot = new Configuration
         {
-            if (!string.IsNullOrWhiteSpace(target.ExecutablePath) && File.Exists(target.ExecutablePath))
-            {
-                logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} in background: {target.ExecutablePath}");
-                launchedPid = StartProcessMinimizedNoActivate(
-                    target.ExecutablePath,
-                    target.Arguments,
-                    logWarn);
-            }
-            else if (!string.IsNullOrWhiteSpace(target.ProtocolUri))
-            {
-                logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} via URI: {target.ProtocolUri}");
-                using var proc = Process.Start(new ProcessStartInfo
-                {
-                    FileName = target.ProtocolUri,
-                    UseShellExecute = true,
-                    WindowStyle = ProcessWindowStyle.Minimized,
-                });
-                launchedPid = proc?.Id;
-            }
-            else
+            PreferredPlayer = config.PreferredPlayer,
+            QuickLaunchPlayer = config.QuickLaunchPlayer,
+            QuickLaunchCustomPath = config.QuickLaunchCustomPath,
+            QuickLaunchCustomArgs = config.QuickLaunchCustomArgs,
+            QuickLaunchPlayerPaths = config.QuickLaunchPlayerPaths is not null
+                ? new Dictionary<string, string>(config.QuickLaunchPlayerPaths, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+        };
+
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var target = ResolveTarget(configSnapshot, overrideTargetKey, allowSyncScan: true);
+            if (!target.IsAvailable)
             {
                 return new LaunchPlayerResult(
                     false,
-                    $"无法启动「{target.DisplayName}」：程序文件不存在。",
-                    TargetDisplayName: target.DisplayName);
+                    $"未找到「{target.DisplayName}」的安装路径，请在「设置 → 播放器与状态」中手动指定 .exe 程序路径。",
+                    TargetDisplayName: target.DisplayName,
+                    TargetKey: target.Key,
+                    TargetProcessName: target.ProcessName);
+            }
+
+            if (IsTargetPlayerRunning(target))
+            {
+                onRefreshHint?.Invoke();
+                return new LaunchPlayerResult(
+                    true,
+                    $"{target.DisplayName} 已在后台运行，正在刷新连接（若仍未连接，请在播放器中播放歌曲并确认已开启系统媒体控制 SMTC）。",
+                    TargetDisplayName: target.DisplayName,
+                    TargetKey: target.Key,
+                    TargetProcessName: target.ProcessName);
+            }
+
+            var existingWindows = SnapshotVisibleTopLevelWindows(target.ProcessName);
+
+            int? launchedPid = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(target.ExecutablePath) && File.Exists(target.ExecutablePath))
+                {
+                    var launchArgs = BuildEffectiveLaunchArguments(target);
+                    logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} in background: {target.ExecutablePath}");
+                    launchedPid = StartProcessMinimizedNoActivate(
+                        target.ExecutablePath,
+                        launchArgs,
+                        logWarn);
+                }
+                else if (!string.IsNullOrWhiteSpace(target.ProtocolUri))
+                {
+                    logInfo?.Invoke($"[QuickLaunch] Launching {target.DisplayName} via URI: {target.ProtocolUri}");
+                    using var proc = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = target.ProtocolUri,
+                        UseShellExecute = true,
+                        WindowStyle = ProcessWindowStyle.Minimized,
+                    });
+                    launchedPid = proc?.Id;
+                }
+                else
+                {
+                    return new LaunchPlayerResult(
+                        false,
+                        $"无法启动「{target.DisplayName}」：程序文件不存在。",
+                        TargetDisplayName: target.DisplayName,
+                        TargetKey: target.Key,
+                        TargetProcessName: target.ProcessName);
+                }
+            }
+            catch (Exception ex)
+            {
+                logWarn?.Invoke($"[QuickLaunch] Failed to launch {target.DisplayName}: {ex.Message}");
+                return new LaunchPlayerResult(
+                    false,
+                    $"启动「{target.DisplayName}」失败：{ex.Message}",
+                    TargetDisplayName: target.DisplayName,
+                    TargetKey: target.Key,
+                    TargetProcessName: target.ProcessName);
+            }
+
+            // Start a strictly time-bounded background window monitor so Electron/CEF/custom-skin
+            // music players that ignore STARTUPINFO.SW_SHOWMINNOACTIVE are minimized cleanly on
+            // their first appearance without stealing focus from FFXIV.
+            _ = TameNewlyLaunchedWindowAsync(
+                launchedPid,
+                target.ProcessName,
+                existingWindows,
+                prevForeground,
+                gameProcessId,
+                onRefreshHint,
+                cancellationToken);
+
+            return new LaunchPlayerResult(
+                true,
+                $"已在后台启动 {target.DisplayName}，正在等待媒体会话连接…",
+                launchedPid,
+                target.DisplayName,
+                target.Key,
+                target.ProcessName);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static readonly object FileExistsCacheGate = new();
+    private static readonly Dictionary<string, (bool Exists, long ExpireTick)> FileExistsCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static bool CachedFileExists(string path)
+    {
+        var now = Environment.TickCount64;
+        lock (FileExistsCacheGate)
+        {
+            if (FileExistsCache.TryGetValue(path, out var entry) && now < entry.ExpireTick)
+            {
+                return entry.Exists;
             }
         }
-        catch (Exception ex)
+
+        var exists = File.Exists(path);
+        lock (FileExistsCacheGate)
         {
-            logWarn?.Invoke($"[QuickLaunch] Failed to launch {target.DisplayName}: {ex.Message}");
-            return new LaunchPlayerResult(
-                false,
-                $"启动「{target.DisplayName}」失败：{ex.Message}",
-                TargetDisplayName: target.DisplayName);
+            if (FileExistsCache.Count > 64)
+            {
+                FileExistsCache.Clear();
+            }
+
+            FileExistsCache[path] = (exists, now + 15_000);
         }
 
-        // Start a strictly time-bounded background window monitor so Electron/CEF/custom-skin
-        // music players that ignore STARTUPINFO.SW_SHOWMINNOACTIVE are minimized cleanly on
-        // their first appearance without stealing focus from FFXIV.
-        _ = TameNewlyLaunchedWindowAsync(
-            launchedPid,
-            target.ProcessName,
-            existingWindows,
-            prevForeground,
-            gameProcessId,
-            onRefreshHint,
-            cancellationToken);
-
-        await Task.Yield();
-        return new LaunchPlayerResult(
-            true,
-            $"已在后台启动 {target.DisplayName}，正在等待媒体会话连接…",
-            launchedPid,
-            target.DisplayName);
+        return exists;
     }
 
     private static ResolvedLaunchTarget? ResolveBuiltInTarget(string key, Configuration config, bool allowSyncScan)
@@ -422,7 +504,7 @@ internal static class PlayerLauncher
             && !string.IsNullOrWhiteSpace(manualPath))
         {
             var cleaned = NormalizeExecutablePath(manualPath);
-            if (!string.IsNullOrWhiteSpace(cleaned) && File.Exists(cleaned))
+            if (!string.IsNullOrWhiteSpace(cleaned) && CachedFileExists(cleaned))
             {
                 var procName = Path.GetFileNameWithoutExtension(cleaned);
                 return new ResolvedLaunchTarget(
@@ -452,7 +534,7 @@ internal static class PlayerLauncher
         var cleaned = NormalizeExecutablePath(config.QuickLaunchCustomPath);
         var valid = !string.IsNullOrWhiteSpace(cleaned)
             && cleaned.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-            && File.Exists(cleaned);
+            && CachedFileExists(cleaned);
         var name = valid ? Path.GetFileNameWithoutExtension(cleaned) : string.Empty;
         var displayName = string.IsNullOrWhiteSpace(name) ? "自定义播放器" : name;
         return new ResolvedLaunchTarget(
@@ -468,31 +550,37 @@ internal static class PlayerLauncher
     private static (string? ExePath, string? ProtocolUri) GetOrDiscoverBuiltIn(QuickLaunchPreset preset, bool allowSyncScan)
     {
         var now = Environment.TickCount64;
-        (string? ExePath, string? ProtocolUri) cached = default;
+        (string? ExePath, string? ProtocolUri, long UpdatedTick) cached = default;
         var hasCached = false;
         var isFresh = false;
         lock (CacheGate)
         {
             hasCached = DiscoveryCache.TryGetValue(preset.Key, out cached);
-            isFresh = hasCached && cacheUpdatedTick != 0 && now - cacheUpdatedTick < 30_000;
+            // Installed music players rarely change during a game session;
+            // keep discovery cached for 10 minutes instead of rescanning the full Uninstall registry every 30s.
+            isFresh = hasCached && cached.UpdatedTick != 0 && now - cached.UpdatedTick < 600_000;
         }
 
         if (isFresh)
         {
-            return cached;
+            return (cached.ExePath, cached.ProtocolUri);
         }
 
         if (!allowSyncScan)
         {
             RequestBackgroundRefresh();
-            return hasCached ? cached : (null, null);
+            return hasCached ? (cached.ExePath, cached.ProtocolUri) : (null, null);
         }
 
+        var scanGen = Volatile.Read(ref cacheGeneration);
         var discovered = DiscoverBuiltInUncached(preset);
+        var completedAt = Environment.TickCount64;
         lock (CacheGate)
         {
-            DiscoveryCache[preset.Key] = discovered;
-            cacheUpdatedTick = now;
+            if (scanGen == Volatile.Read(ref cacheGeneration))
+            {
+                DiscoveryCache[preset.Key] = (discovered.ExePath, discovered.ProtocolUri, completedAt);
+            }
         }
 
         return discovered;
@@ -514,21 +602,27 @@ internal static class PlayerLauncher
             return (fromAppPaths, null);
         }
 
-        // 3. Registered URI scheme shell\open\command (e.g. orpheus://, kugou://, qqmusic://, spotify:).
+        // 3. Registered URI scheme shell\open\command or Store URL Protocol registration
+        // (e.g. orpheus://, kugou://, qqmusic://, spotify:, music:).
         string? registeredScheme = null;
         foreach (var scheme in preset.UriSchemes)
         {
             var command = TryReadProtocolCommand(scheme);
-            if (string.IsNullOrWhiteSpace(command))
+            if (!string.IsNullOrWhiteSpace(command))
             {
-                continue;
+                registeredScheme ??= scheme + ":";
+                var parsedExe = ExtractExecutablePathFromCommand(command);
+                if (!string.IsNullOrWhiteSpace(parsedExe)
+                    && string.Equals(Path.GetFileName(parsedExe), preset.ExeName, StringComparison.OrdinalIgnoreCase)
+                    && !parsedExe.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(parsedExe))
+                {
+                    return (parsedExe, null);
+                }
             }
-
-            registeredScheme ??= scheme + ":";
-            var parsedExe = ExtractExecutablePathFromCommand(command);
-            if (!string.IsNullOrWhiteSpace(parsedExe) && File.Exists(parsedExe))
+            else if (registeredScheme is null && IsProtocolSchemeRegistered(scheme))
             {
-                return (parsedExe, null);
+                registeredScheme = scheme + ":";
             }
         }
 
@@ -697,6 +791,44 @@ internal static class PlayerLauncher
         }
 
         return null;
+    }
+
+    private static bool IsProtocolSchemeRegistered(string scheme)
+    {
+        var subKey = $@"SOFTWARE\Classes\{scheme}";
+        foreach (var (hive, view) in new[]
+        {
+            (RegistryHive.CurrentUser, RegistryView.Default),
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+        })
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var key = baseKey.OpenSubKey(subKey);
+                if (key is null)
+                {
+                    continue;
+                }
+
+                if (key.GetValue("URL Protocol") is not null)
+                {
+                    return true;
+                }
+
+                using var openCmd = key.OpenSubKey(@"shell\open\command");
+                if (openCmd?.GetValue("DelegateExecute") is string de && !string.IsNullOrWhiteSpace(de))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return false;
     }
 
     private static string? TryFindFromUninstallRegistry(QuickLaunchPreset preset)
@@ -1051,6 +1183,65 @@ internal static class PlayerLauncher
     {
         var sb = new StringBuilder(256);
         return GetWindowTextW(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
+    }
+
+    private static readonly int[] NetEaseCdpCandidatePorts = [29223, 29224, 29225, 29226, 29227];
+
+    /// <summary>
+    /// Automatically attaches local-only Chromium DevTools arguments when
+    /// launching NetEase Cloud Music so BetterMusicControl's built-in CDP
+    /// fast-path activates seamlessly with zero user configuration.
+    /// </summary>
+    private static string BuildEffectiveLaunchArguments(ResolvedLaunchTarget target)
+    {
+        var baseArgs = target.Arguments?.Trim() ?? string.Empty;
+        var isNetEase = string.Equals(target.Key, "netease", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(target.ProcessName, "cloudmusic", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(target.ExecutablePath)
+                && string.Equals(Path.GetFileName(target.ExecutablePath), "cloudmusic.exe", StringComparison.OrdinalIgnoreCase));
+
+        if (!isNetEase || baseArgs.Contains("--remote-debugging-port", StringComparison.OrdinalIgnoreCase))
+        {
+            return baseArgs;
+        }
+
+        var port = PickAvailableLoopbackPort(NetEaseCdpCandidatePorts);
+        if (port <= 0)
+        {
+            return baseArgs;
+        }
+
+        var cdpArgs = $"--remote-debugging-address=127.0.0.1 --remote-debugging-port={port}";
+        return string.IsNullOrEmpty(baseArgs) ? cdpArgs : $"{baseArgs} {cdpArgs}";
+    }
+
+    private static int PickAvailableLoopbackPort(int[] candidates)
+    {
+        foreach (var port in candidates)
+        {
+            TcpListener? listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, port);
+                listener.Start();
+                return port;
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try
+                {
+                    listener?.Stop();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return 0;
     }
 
     private static int? StartProcessMinimizedNoActivate(string exePath, string arguments, Action<string>? logWarn)

@@ -130,6 +130,14 @@ public static class CoverCachePolicy
                         continue;
                     }
 
+                    // Never evict an active in-progress .tmp file written by concurrent downloads;
+                    // only sweep stale orphaned .tmp files older than 5 minutes.
+                    if (path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+                        && utcNow - info.LastWriteTimeUtc < TimeSpan.FromMinutes(5))
+                    {
+                        continue;
+                    }
+
                     entries.Add((path, info.Length, info.LastWriteTimeUtc));
                 }
                 catch

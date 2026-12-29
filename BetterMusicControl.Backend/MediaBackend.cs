@@ -16,6 +16,11 @@ public sealed class MediaBackend : IDisposable
     };
 
     private readonly MediaSessionController controller;
+    private readonly object jsonCacheGate = new();
+    private PlaylistSnapshot? lastPlaylistSnapshot;
+    private string lastPlaylistJson = string.Empty;
+    private UserPlaylistsSnapshot? lastUserPlaylistsSnapshot;
+    private string lastUserPlaylistsJson = string.Empty;
 
     public MediaBackend(string cacheDirectory)
     {
@@ -24,6 +29,8 @@ public sealed class MediaBackend : IDisposable
         var artwork = new ArtworkCache(cacheDirectory);
         controller = new MediaSessionController(artwork);
     }
+
+    public void SetSessionChangedCallback(Action? callback) => controller.SetSessionChangedCallback(callback);
 
     public async Task<string> RefreshAsync(
         string preferredPlayer,
@@ -58,7 +65,27 @@ public sealed class MediaBackend : IDisposable
         return Task.Run(() =>
         {
             var snapshot = controller.GetPlaylist(currentTitle, currentArtist);
-            return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
+            if (snapshot is null)
+            {
+                return string.Empty;
+            }
+
+            lock (jsonCacheGate)
+            {
+                if (ReferenceEquals(snapshot, lastPlaylistSnapshot))
+                {
+                    return lastPlaylistJson;
+                }
+            }
+
+            var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            lock (jsonCacheGate)
+            {
+                lastPlaylistSnapshot = snapshot;
+                lastPlaylistJson = json;
+            }
+
+            return json;
         });
     }
 
@@ -69,7 +96,27 @@ public sealed class MediaBackend : IDisposable
         return Task.Run(() =>
         {
             var snapshot = controller.GetUserPlaylists();
-            return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
+            if (snapshot is null)
+            {
+                return string.Empty;
+            }
+
+            lock (jsonCacheGate)
+            {
+                if (ReferenceEquals(snapshot, lastUserPlaylistsSnapshot))
+                {
+                    return lastUserPlaylistsJson;
+                }
+            }
+
+            var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            lock (jsonCacheGate)
+            {
+                lastUserPlaylistsSnapshot = snapshot;
+                lastUserPlaylistsJson = json;
+            }
+
+            return json;
         });
     }
 

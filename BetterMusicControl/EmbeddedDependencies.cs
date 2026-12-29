@@ -191,6 +191,8 @@ internal static class EmbeddedDependencies
         await using var lockHandle = await AcquireDownloadLockAsync(cacheDirectory, cancellationToken)
             .ConfigureAwait(false);
 
+        SweepStaleTempFiles(cacheDirectory);
+
         // Re-check after acquiring the cross-process lock in case another game
         // instance just finished downloading and verifying the files.
         missing = GetMissingSpecs(fallbackDirectory, requireDiskCopy: ensureDiskCache);
@@ -375,7 +377,9 @@ internal static class EmbeddedDependencies
             foreach (var spec in RequiredSpecs)
             {
                 if (!files.TryGetProperty(spec.FileName, out var entry)
+                    || entry.ValueKind != JsonValueKind.Object
                     || !entry.TryGetProperty("sha256", out var shaProp)
+                    || shaProp.ValueKind != JsonValueKind.String
                     || shaProp.GetString() is not { Length: 64 } hex
                     || !hex.All(Uri.IsHexDigit)
                     || !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(hex), spec.ExpectedSha256Bytes))
@@ -533,6 +537,31 @@ internal static class EmbeddedDependencies
             verifiedPath is not null,
             verifiedPath,
             sourceLabel);
+    }
+
+    private static void SweepStaleTempFiles(string directory)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - TimeSpan.FromMinutes(5);
+            foreach (var tmp in Directory.EnumerateFiles(directory, "*.tmp"))
+            {
+                try
+                {
+                    var info = new FileInfo(tmp);
+                    if (info.Exists && info.LastWriteTimeUtc < cutoff)
+                    {
+                        info.Delete();
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static void SetLastActionSummary(string text)

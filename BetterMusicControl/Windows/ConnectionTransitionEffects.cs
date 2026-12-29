@@ -118,6 +118,9 @@ internal static class ConnectionTransitionEffects
                     // "Silver Dragon Wing Unfurl & Arcane Sweep": luminous forged-silver dragon-wing
                     // energy blades surging across the obsidian crystal, trailed by a razor-bright
                     // moonlight refraction flash and faint silver rune arc.
+                    var mirrored = vinylCenter.X > cardPos.X + cardSize.X * 0.5f;
+                    var arcStart = mirrored ? MathF.PI - 0.72f : -0.72f;
+                    var arcEnd = mirrored ? MathF.PI + 0.72f : 0.72f;
                     var wingReach = cardSize.X * (0.22f + 0.90f * sweepEased);
                     var silverBlade = ImGui.GetColorU32(new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.56f * env));
                     var astralBlade = ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.42f * env));
@@ -126,7 +129,7 @@ internal static class ConnectionTransitionEffects
                     {
                         var rArc = wingReach * (1f - w * 0.20f);
                         draw.PathClear();
-                        draw.PathArcTo(vinylCenter, rArc, -0.72f, 0.72f, 36);
+                        draw.PathArcTo(vinylCenter, rArc, arcStart, arcEnd, 36);
                         draw.PathStroke(w == 0 ? silverBlade : astralBlade, ImDrawFlags.None, (w == 0 ? 2.4f : 1.3f) * scale);
                     }
 
@@ -140,26 +143,62 @@ internal static class ConnectionTransitionEffects
                     break;
                 }
 
+                case OverlayThemeStyle.Jokebear:
+                {
+                    // Cheerful sketchbook pastel-pink, butter-yellow & mint marker sweep
+                    var bandW = 92f * scale;
+                    var slant = 30f * scale;
+                    var x = cardPos.X - bandW - slant + (cardSize.X + bandW * 2f + slant * 2f) * sweepEased;
+                    DrawDiagonalRibbon(draw, x, cardPos.Y, end.Y, bandW, slant,
+                        new Vector4(JokebearSkinAssets.PastelPink.X, JokebearSkinAssets.PastelPink.Y, JokebearSkinAssets.PastelPink.Z, 0.28f * env),
+                        new Vector4(JokebearSkinAssets.ButterYellow.X, JokebearSkinAssets.ButterYellow.Y, JokebearSkinAssets.ButterYellow.Z, 0.32f * env),
+                        new Vector4(JokebearSkinAssets.MintBody.X, JokebearSkinAssets.MintBody.Y, JokebearSkinAssets.MintBody.Z, 0.26f * env));
+                    break;
+                }
+
                 case OverlayThemeStyle.NetEaseRed:
                 {
-                    // Sharp crimson laser scanline sweeping horizontally from the vinyl record
-                    var x = vinylCenter.X + (end.X - vinylCenter.X + 40f * scale) * sweepEased;
+                    // Sharp crimson laser scanline sweeping horizontally outward from the vinyl record
+                    var mirrored = vinylCenter.X > cardPos.X + cardSize.X * 0.5f;
                     var trailW = 68f * scale;
-                    var leftX = MathF.Max(cardPos.X, x - trailW);
-                    var rightX = MathF.Min(end.X, x);
-                    if (rightX > leftX + 1f)
+                    var clear = ImGui.GetColorU32(new Vector4(0.92f, 0.18f, 0.22f, 0f));
+                    var crimson = ImGui.GetColorU32(new Vector4(0.96f, 0.24f, 0.26f, 0.34f * env));
+                    var beamCol = ImGui.GetColorU32(new Vector4(1f, 0.72f, 0.72f, 0.55f * env));
+                    if (mirrored)
                     {
-                        var clear = ImGui.GetColorU32(new Vector4(0.92f, 0.18f, 0.22f, 0f));
-                        var crimson = ImGui.GetColorU32(new Vector4(0.96f, 0.24f, 0.26f, 0.34f * env));
-                        draw.AddRectFilledMultiColor(
-                            new Vector2(leftX, cardPos.Y),
-                            new Vector2(rightX, end.Y),
-                            clear, crimson, crimson, clear);
-                        draw.AddLine(
-                            new Vector2(rightX, cardPos.Y + 4f * scale),
-                            new Vector2(rightX, end.Y - 4f * scale),
-                            ImGui.GetColorU32(new Vector4(1f, 0.72f, 0.72f, 0.55f * env)),
-                            1.6f * scale);
+                        var x = vinylCenter.X - (vinylCenter.X - cardPos.X + 40f * scale) * sweepEased;
+                        var leftX = MathF.Max(cardPos.X, x);
+                        var rightX = MathF.Min(end.X, x + trailW);
+                        if (rightX > leftX + 1f)
+                        {
+                            draw.AddRectFilledMultiColor(
+                                new Vector2(leftX, cardPos.Y),
+                                new Vector2(rightX, end.Y),
+                                crimson, clear, clear, crimson);
+                            draw.AddLine(
+                                new Vector2(leftX, cardPos.Y + 4f * scale),
+                                new Vector2(leftX, end.Y - 4f * scale),
+                                beamCol,
+                                1.6f * scale);
+                        }
+                    }
+                    else
+                    {
+                        var x = vinylCenter.X + (end.X - vinylCenter.X + 40f * scale) * sweepEased;
+                        var leftX = MathF.Max(cardPos.X, x - trailW);
+                        var rightX = MathF.Min(end.X, x);
+                        if (rightX > leftX + 1f)
+                        {
+                            draw.AddRectFilledMultiColor(
+                                new Vector2(leftX, cardPos.Y),
+                                new Vector2(rightX, end.Y),
+                                clear, crimson, crimson, clear);
+                            draw.AddLine(
+                                new Vector2(rightX, cardPos.Y + 4f * scale),
+                                new Vector2(rightX, end.Y - 4f * scale),
+                                beamCol,
+                                1.6f * scale);
+                        }
                     }
 
                     break;
@@ -418,6 +457,43 @@ internal static class ConnectionTransitionEffects
                 break;
             }
 
+            case OverlayThemeStyle.Jokebear:
+            {
+                // Cute hand-drawn popping comic ink ring + bursting pastel hearts & yellow sparkles!
+                var r1 = vinylRadius * (1.00f + 0.56f * burstEased);
+                draw.AddCircle(vinylCenter, r1, ImGui.GetColorU32(new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, 0.58f * alpha)), 48, 1.9f * scale);
+                const int hearts = 8;
+                for (var i = 0; i < hearts; i++)
+                {
+                    var ang = i * (MathF.Tau / hearts) + burstEased * 0.32f;
+                    var dist = vinylRadius * (0.88f + (0.48f + (i % 2) * 0.22f) * burstEased);
+                    var pt = vinylCenter + new Vector2(MathF.Cos(ang), MathF.Sin(ang)) * dist;
+                    var sz = (4.2f * scale) * (0.55f + 0.45f * fadeOut);
+                    if (i % 2 == 0)
+                    {
+                        JokebearSkinAssets.DrawDoodleHeart(
+                            draw,
+                            pt,
+                            sz,
+                            ImGui.GetColorU32(new Vector4(JokebearSkinAssets.PastelPink.X, JokebearSkinAssets.PastelPink.Y, JokebearSkinAssets.PastelPink.Z, 0.95f * alpha)),
+                            ImGui.GetColorU32(new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, 0.88f * alpha)),
+                            1.1f * scale);
+                    }
+                    else
+                    {
+                        JokebearSkinAssets.DrawDoodleSparkle(
+                            draw,
+                            pt,
+                            sz,
+                            ImGui.GetColorU32(new Vector4(JokebearSkinAssets.ButterYellow.X, JokebearSkinAssets.ButterYellow.Y, JokebearSkinAssets.ButterYellow.Z, 0.95f * alpha)),
+                            ImGui.GetColorU32(new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, 0.85f * alpha)),
+                            1.0f * scale);
+                    }
+                }
+
+                break;
+            }
+
             case OverlayThemeStyle.NetEaseRed:
             {
                 // Twin crimson acoustic shockwave rings + rotating crimson tonearm light arc
@@ -501,6 +577,7 @@ internal static class ConnectionTransitionEffects
             OverlayThemeStyle.DeepSeekWhale => new Vector2(4f * scale * e, -11f * scale * e),
             OverlayThemeStyle.ClaudeOjousama => new Vector2(8f * scale * e, -5f * scale * e),
             OverlayThemeStyle.GptDragon => new Vector2(6f * scale * e, -8f * scale * e),
+            OverlayThemeStyle.Jokebear => new Vector2(5f * scale * e, -7f * scale * e),
             OverlayThemeStyle.NetEaseRed => new Vector2(18f * scale * e, 0f),
             _ => new Vector2(0f, -9f * scale * e),
         };

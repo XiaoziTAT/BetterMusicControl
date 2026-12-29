@@ -19,8 +19,11 @@ internal sealed class OverlayFontManager : IDisposable
     private static readonly ushort[] MusicGlyphRanges = BuildMusicGlyphRanges();
     private static readonly string[] ValidFontExtensions = [".ttf", ".otf", ".ttc"];
 
+    private const int AtlasDisposeDelayFrames = 3;
+
     private readonly IUiBuilder uiBuilder;
     private readonly Dictionary<(int SizePx, bool PreferMedium, int WeightHundredths), IFontHandle> fontCache = [];
+    private readonly List<(IFontAtlas Atlas, IFontHandle[] Handles, long DisposeAfterFrame)> deferredAtlasDisposals = [];
 
     private IFontAtlas? isolatedAtlas;
     private IFontHandle? primaryFont;
@@ -48,7 +51,10 @@ internal sealed class OverlayFontManager : IDisposable
     private volatile bool buildRequested;
     private volatile bool buildInProgress;
     private Task? activeBuildTask;
-    private Exception? buildError;
+    private volatile Exception? buildError;
+    private long frameCounter;
+    private bool statusSettled;
+    private bool handlesDirty = true;
     private bool disposed;
 
     public OverlayFontManager(IUiBuilder uiBuilder)
@@ -155,6 +161,9 @@ internal sealed class OverlayFontManager : IDisposable
             return;
         }
 
+        frameCounter++;
+        DrainDeferredAtlasDisposals(forceAll: false);
+
         // Detect Dalamud global font scale changes immediately so UndoGlobalScale
         // stays locked 1:1 with zero stretching even at 200% - 300% global scale.
         var currentGlobalScale = ImGuiHelpers.GlobalScale;
@@ -179,12 +188,29 @@ internal sealed class OverlayFontManager : IDisposable
         if (resetRequested && !buildInProgress)
         {
             ResetAtlasOnUiThread();
-            RefreshNamedHandles();
+            handlesDirty = true;
+            statusSettled = false;
         }
 
-        StartBuildIfNeeded();
-        RefreshNamedHandles();
-        UpdateStatus();
+        // Register all named font handles on the fresh atlas BEFORE kicking off BuildFontsAsync
+        // so we never build an empty atlas or mutate it concurrently during FreeType rasterization.
+        if (handlesDirty && !resetRequested)
+        {
+            handlesDirty = false;
+            RefreshNamedHandles();
+            statusSettled = false;
+        }
+
+        if (buildRequested && !buildInProgress && !resetRequested)
+        {
+            StartBuildIfNeeded();
+            statusSettled = false;
+        }
+
+        if (!statusSettled || buildInProgress || buildRequested || resetRequested || pendingRebuild)
+        {
+            UpdateStatus();
+        }
     }
 
     public void Dispose()
@@ -198,6 +224,8 @@ internal sealed class OverlayFontManager : IDisposable
         pendingRebuild = false;
         resetRequested = false;
         buildRequested = false;
+
+        DrainDeferredAtlasDisposals(forceAll: true);
 
         var pendingTask = activeBuildTask;
         if (pendingTask is not null && !pendingTask.IsCompleted)
@@ -251,6 +279,7 @@ internal sealed class OverlayFontManager : IDisposable
         }
 
         DisposeAtlasOnUiThread();
+        DrainDeferredAtlasDisposals(forceAll: true);
     }
 
     public static string NormalizeFontPath(string? path)
@@ -303,16 +332,22 @@ internal sealed class OverlayFontManager : IDisposable
         }
 
         var hadSelection = selectionInitialized;
+        // FontWeight only affects FreeType atlas selection when NotoSansCjkRegular crosses
+        // the 0.62 Regular/Medium boundary; other sources simulate weight at draw/vector time.
+        var assetWeightChanged = signature.Source == OverlayFontSource.NotoSansCjkRegular
+            && (signature.FontWeight < 0.62f) != (currentSignature.FontWeight < 0.62f);
         var faceChanged = forceFaceReset
             || (hadSelection
                 && (signature.Source != currentSignature.Source
                     || !string.Equals(signature.ResolvedFilePath, currentSignature.ResolvedFilePath, StringComparison.OrdinalIgnoreCase)
-                    || MathF.Abs(signature.FontWeight - currentSignature.FontWeight) > 0.001f));
+                    || assetWeightChanged));
 
         currentSignature = signature;
         selectionInitialized = true;
         pendingRebuild = false;
         buildError = null;
+        statusSettled = false;
+        handlesDirty = false;
         StatusMessage = "正在构建高清字体图集…";
 
         var scale = signature.UiScale;
@@ -326,12 +361,13 @@ internal sealed class OverlayFontManager : IDisposable
 
         if (faceChanged || fontCache.Count > 24)
         {
+            // Never dispose the active IFontAtlas synchronously mid-Draw() (OverlayWindow and
+            // PlaylistWindow may have already emitted ImGui draw commands referencing it on
+            // this frame). Defer atlas swap to the start of the next Tick() before WindowSystem.Draw().
             resetRequested = true;
             buildRequested = true;
-            if (!buildInProgress)
-            {
-                ResetAtlasOnUiThread();
-            }
+            handlesDirty = true;
+            return;
         }
 
         RefreshNamedHandles();
@@ -347,7 +383,8 @@ internal sealed class OverlayFontManager : IDisposable
 
         var useMediumFallback = preferMediumFallback
             && currentSignature.Source is OverlayFontSource.SystemFont or OverlayFontSource.CustomFile;
-        var key = (sizePx, useMediumFallback, (int)MathF.Round(currentSignature.FontWeight * 100f));
+        var assetWeightBucket = currentSignature.Source == OverlayFontSource.NotoSansCjkRegular && currentSignature.FontWeight < 0.62f ? 0 : 1;
+        var key = (sizePx, useMediumFallback, assetWeightBucket);
         if (fontCache.TryGetValue(key, out var cached))
         {
             return cached;
@@ -463,7 +500,7 @@ internal sealed class OverlayFontManager : IDisposable
     private void ResetAtlasOnUiThread()
     {
         resetRequested = false;
-        DisposeAtlasOnUiThread();
+        QueueCurrentAtlasForDeferredDisposal();
         if (disposed)
         {
             return;
@@ -473,6 +510,66 @@ internal sealed class OverlayFontManager : IDisposable
         isolatedAtlas = CreateIsolatedAtlas();
         buildRequested = true;
         buildError = null;
+    }
+
+    private void QueueCurrentAtlasForDeferredDisposal()
+    {
+        var handles = fontCache.Count > 0 ? fontCache.Values.ToArray() : Array.Empty<IFontHandle>();
+        fontCache.Clear();
+        ClearNamedHandles();
+
+        var atlas = isolatedAtlas;
+        isolatedAtlas = null;
+        if (atlas is not null)
+        {
+            atlas.RebuildRecommend -= OnAtlasRebuildRecommended;
+            deferredAtlasDisposals.Add((atlas, handles, frameCounter + AtlasDisposeDelayFrames));
+        }
+        else if (handles.Length > 0)
+        {
+            foreach (var handle in handles)
+            {
+                try
+                {
+                    handle.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    private void DrainDeferredAtlasDisposals(bool forceAll)
+    {
+        for (var i = deferredAtlasDisposals.Count - 1; i >= 0; i--)
+        {
+            var entry = deferredAtlasDisposals[i];
+            if (!forceAll && frameCounter < entry.DisposeAfterFrame)
+            {
+                continue;
+            }
+
+            deferredAtlasDisposals.RemoveAt(i);
+            foreach (var handle in entry.Handles)
+            {
+                try
+                {
+                    handle.Dispose();
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                entry.Atlas.Dispose();
+            }
+            catch
+            {
+            }
+        }
     }
 
     private void ClearNamedHandles()
@@ -525,10 +622,14 @@ internal sealed class OverlayFontManager : IDisposable
             ?? primaryFont?.LoadException
             ?? titleFont?.LoadException
             ?? bodyFont?.LoadException
-            ?? smallFont?.LoadException;
+            ?? smallFont?.LoadException
+            ?? playlistHeaderFont?.LoadException
+            ?? playlistTitleFont?.LoadException
+            ?? playlistSubFont?.LoadException;
         if (loadEx is { } ex)
         {
             StatusMessage = "字体加载失败：" + ex.Message;
+            statusSettled = !buildInProgress && !buildRequested && !resetRequested;
         }
         else if (IsReady)
         {
@@ -540,10 +641,12 @@ internal sealed class OverlayFontManager : IDisposable
                     => "自定义字体路径无效，已自动回退到思源黑体",
                 _ => "文字渲染已完成",
             };
+            statusSettled = !buildInProgress && !buildRequested && !resetRequested;
         }
         else
         {
             StatusMessage = "正在渲染文字…";
+            statusSettled = false;
         }
     }
 

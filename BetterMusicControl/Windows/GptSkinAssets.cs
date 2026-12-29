@@ -1,6 +1,11 @@
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 
 namespace BetterMusicControl.Windows;
@@ -32,7 +37,7 @@ internal enum GptArcaneIcon
 /// - Mini Mode: cheerful closed-eye smile chibi cradling a starlight crystal orb hugging the mini vinyl disc.
 /// - Complete bespoke forged-silver rune iconography, rotating silver magic circle, and octagonal obsidian crystal card.
 /// </summary>
-internal sealed class GptSkinAssets
+internal sealed class GptSkinAssets : IDisposable
 {
     // Luminous Bright Silver & Arcane Astral Obsidian palette (100% distinct from Gemini/DeepSeek/Claude)
     public static readonly Vector4 MirrorSilver = new(0.961f, 0.976f, 1.000f, 1f);    // #F5F9FF mirror specular silver / primary ink
@@ -48,16 +53,199 @@ internal sealed class GptSkinAssets
     public const float PlaylistChibiAspect = 416f / 440f;
     public const float MiniChibiAspect = 349f / 380f;
 
+    private readonly ITextureProvider textureProvider;
     private readonly ISharedImmediateTexture mainChibi;
     private readonly ISharedImmediateTexture playlistChibi;
     private readonly ISharedImmediateTexture miniChibi;
+    private IDalamudTextureWrap? magicCircleTexture;
+    private byte[]? pendingMagicCircleRgba;
+    private int magicCircleBakeStarted;
+    private bool magicCircleUploadAttempted;
+    private volatile bool disposed;
 
     public GptSkinAssets(ITextureProvider textureProvider)
     {
+        this.textureProvider = textureProvider;
         var assembly = typeof(GptSkinAssets).Assembly;
         mainChibi = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.gpt_chibi_main.png");
         playlistChibi = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.gpt_chibi_playlist.png");
         miniChibi = textureProvider.GetFromManifestResource(assembly, "BetterMusicControl.Embedded.gpt_chibi_mini.png");
+    }
+
+    public IDalamudTextureWrap? GetMagicCircleTexture()
+    {
+        if (disposed)
+        {
+            return null;
+        }
+
+        if (magicCircleTexture is not null)
+        {
+            return magicCircleTexture;
+        }
+
+        if (!magicCircleUploadAttempted)
+        {
+            if (Interlocked.CompareExchange(ref magicCircleBakeStarted, 1, 0) == 0)
+            {
+                _ = Task.Run(() =>
+                {
+                    if (!disposed)
+                    {
+                        Volatile.Write(ref pendingMagicCircleRgba, BuildPrebakedMagicCircleRgba());
+                    }
+                });
+            }
+
+            var bytes = Interlocked.Exchange(ref pendingMagicCircleRgba, null);
+            if (bytes is not null)
+            {
+                magicCircleUploadAttempted = true;
+                try
+                {
+                    magicCircleTexture = textureProvider.CreateFromRaw(
+                        RawImageSpecification.Rgba32(256, 256),
+                        bytes,
+                        "BMC.GptMagicCircle");
+                }
+                catch
+                {
+                    magicCircleTexture = null;
+                }
+            }
+        }
+
+        return magicCircleTexture;
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        Interlocked.Exchange(ref pendingMagicCircleRgba, null);
+        try
+        {
+            magicCircleTexture?.Dispose();
+        }
+        catch
+        {
+        }
+
+        magicCircleTexture = null;
+    }
+
+    private static byte[]? BuildPrebakedMagicCircleRgba()
+    {
+        const int size = 256;
+        const float cx = size * 0.5f;
+        const float cy = size * 0.5f;
+        const float r = size * 0.465f; // Leaves clean AA margin around outer stroke
+
+        try
+        {
+            using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+                using var brightPen = new Pen(Color.FromArgb(255, 255, 255, 255), 2.15f);
+                using var innerRingPen = new Pen(Color.FromArgb(184, 255, 255, 255), 1.65f);
+                using var majorTickPen = new Pen(Color.FromArgb(205, 255, 255, 255), 2.20f);
+                using var minorTickPen = new Pen(Color.FromArgb(165, 255, 255, 255), 1.45f);
+                using var knotPen = new Pen(Color.FromArgb(245, 255, 255, 255), 2.65f);
+
+                // Outer calibrated alchemy ring + inner track ring
+                g.DrawEllipse(brightPen, cx - r, cy - r, r * 2f, r * 2f);
+                var rInner = r * 0.90f;
+                g.DrawEllipse(innerRingPen, cx - rInner, cy - rInner, rInner * 2f, rInner * 2f);
+
+                // 24 calibrated arcane tick marks
+                const int ticks = 24;
+                for (var i = 0; i < ticks; i++)
+                {
+                    var a = i * (MathF.Tau / ticks);
+                    var cos = MathF.Cos(a);
+                    var sin = MathF.Sin(a);
+                    g.DrawLine(
+                        i % 4 == 0 ? majorTickPen : minorTickPen,
+                        cx + cos * rInner,
+                        cy + sin * rInner,
+                        cx + cos * r,
+                        cy + sin * r);
+                }
+
+                // Inner core ring + 6-petal interwoven OpenAI silver knot
+                var rCore = r * 0.48f;
+                g.DrawEllipse(brightPen, cx - rCore, cy - rCore, rCore * 2f, rCore * 2f);
+
+                var knotR = r * 0.42f;
+                var loopOffset = knotR * 0.44f;
+                var loopRx = knotR * 0.46f;
+                var loopRy = knotR * 0.25f;
+                for (var i = 0; i < 6; i++)
+                {
+                    var baseAng = i * (MathF.Tau / 6f);
+                    var px = cx + MathF.Cos(baseAng) * loopOffset;
+                    var py = cy + MathF.Sin(baseAng) * loopOffset;
+                    var tiltDeg = (baseAng + 0.52f) * (180f / MathF.PI);
+                    var state = g.Save();
+                    g.TranslateTransform(px, py);
+                    g.RotateTransform(tiltDeg);
+                    g.DrawEllipse(knotPen, -loopRx, -loopRy, loopRx * 2f, loopRy * 2f);
+                    g.Restore(state);
+                }
+            }
+
+            // Convert to pure-white straight-alpha RGBA32 so ImGui vertex tinting produces
+            // razor-sharp anti-aliasing with zero dark fringes.
+            var rect = new Rectangle(0, 0, size, size);
+            var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                var bgra = new byte[size * size * 4];
+                var stride = data.Stride;
+                if (stride == size * 4)
+                {
+                    Marshal.Copy(data.Scan0, bgra, 0, bgra.Length);
+                }
+                else
+                {
+                    for (var y = 0; y < size; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), bgra, y * size * 4, size * 4);
+                    }
+                }
+
+                var rgba = new byte[size * size * 4];
+                for (var i = 0; i < rgba.Length; i += 4)
+                {
+                    var a = bgra[i + 3];
+                    if (a > 0)
+                    {
+                        rgba[i] = 255;
+                        rgba[i + 1] = 255;
+                        rgba[i + 2] = 255;
+                        rgba[i + 3] = a;
+                    }
+                }
+
+                return rgba;
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private readonly record struct MainChibiLayout(
@@ -121,8 +309,8 @@ internal sealed class GptSkinAssets
         draw.AddCircleFilled(
             layout.HaloCenter,
             layout.HaloRadius * (1.22f + hoverEased * 0.08f),
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, (0.08f + hoverEased * 0.045f) * alpha)),
-            44);
+            ColorPack.Rgba(IceAstralGlow, (0.08f + hoverEased * 0.045f) * alpha),
+            32);
 
         DrawVerticalEclipseHalo(draw, layout.HaloCenter, layout.HaloRadius, scale, alpha * 0.90f, time, hoverEased, activity, mirrored);
     }
@@ -156,8 +344,8 @@ internal sealed class GptSkinAssets
         {
             var uv0 = mirrored ? new Vector2(1f, 0f) : Vector2.Zero;
             var uv1 = mirrored ? new Vector2(0f, 1f) : Vector2.One;
-            var tint = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f)));
-            var shadowCol = ImGui.GetColorU32(new Vector4(0.02f, 0.04f, 0.10f, 0.34f * alpha));
+            var tint = ColorPack.Rgba(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f));
+            var shadowCol = ColorPack.Rgba(0.02f, 0.04f, 0.10f, 0.34f * alpha);
             var shOff = new Vector2(mirrored ? -1.5f * scale : 1.5f * scale, 2.0f * scale);
 
             draw.AddImage(tex.Handle, layout.Min + shOff, layout.Max + shOff, uv0, uv1, shadowCol);
@@ -185,9 +373,9 @@ internal sealed class GptSkinAssets
                     new Vector2(sx, sy),
                     4.0f * scale,
                     time * 0.85f,
-                    ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.85f * fade)),
+                    ColorPack.Rgba(MirrorSilver, 0.85f * fade),
                     MathF.Max(0.85f, 0.9f * scale),
-                    ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.95f * fade)));
+                    ColorPack.Rgba(IceAstralGlow, 0.95f * fade));
             }
             else
             {
@@ -195,8 +383,8 @@ internal sealed class GptSkinAssets
                     draw,
                     new Vector2(sx, sy),
                     (3.3f + (i % 2) * 1.2f) * scale,
-                    ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.90f * fade)),
-                    ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.45f * fade)),
+                    ColorPack.Rgba(MirrorSilver, 0.90f * fade),
+                    ColorPack.Rgba(IceAstralGlow, 0.45f * fade),
                     time * 0.6f + i);
             }
         }
@@ -246,14 +434,14 @@ internal sealed class GptSkinAssets
                 center + half + shOff,
                 Vector2.Zero,
                 Vector2.One,
-                ImGui.GetColorU32(new Vector4(0.02f, 0.04f, 0.10f, 0.32f * alpha)));
+                ColorPack.Rgba(0.02f, 0.04f, 0.10f, 0.32f * alpha));
             draw.AddImage(
                 tex.Handle,
                 center - half,
                 center + half,
                 Vector2.Zero,
                 Vector2.One,
-                ImGui.GetColorU32(new Vector4(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f))));
+                ColorPack.Rgba(1f, 1f, 1f, Math.Clamp(alpha, 0f, 1f)));
         }
 
         // 3. Sweeping luminous silver crescent hugging the lower rim of the mini disc
@@ -262,13 +450,13 @@ internal sealed class GptSkinAssets
         draw.PathClear();
         draw.PathArcTo(vinylCenter, tailArcR, 0.42f + sweep, MathF.PI - 0.28f + sweep, 28);
         draw.PathStroke(
-            ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.78f * alpha)),
+            ColorPack.Rgba(PlatinumSilver, 0.78f * alpha),
             ImDrawFlags.None,
             1.65f * scale);
         draw.PathClear();
         draw.PathArcTo(vinylCenter, tailArcR + 3.0f * scale, 0.78f + sweep, MathF.PI - 0.52f + sweep, 22);
         draw.PathStroke(
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.48f * alpha)),
+            ColorPack.Rgba(IceAstralGlow, 0.48f * alpha),
             ImDrawFlags.None,
             1.0f * scale);
 
@@ -279,8 +467,8 @@ internal sealed class GptSkinAssets
             draw,
             p1,
             4.0f * scale,
-            ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.92f * alpha)),
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.45f * alpha)),
+            ColorPack.Rgba(MirrorSilver, 0.92f * alpha),
+            ColorPack.Rgba(IceAstralGlow, 0.45f * alpha),
             time);
     }
 
@@ -319,22 +507,22 @@ internal sealed class GptSkinAssets
             var min = new Vector2(anchorX - drawW * 0.5f, topY);
             var max = new Vector2(anchorX + drawW * 0.5f, bottomY);
             var shOff = new Vector2(1.2f * scale, 2.0f * scale);
-            draw.AddImage(tex.Handle, min + shOff, max + shOff, Vector2.Zero, Vector2.One, ImGui.GetColorU32(new Vector4(0.02f, 0.04f, 0.10f, 0.32f)));
-            draw.AddImage(tex.Handle, min, max, Vector2.Zero, Vector2.One, ImGui.GetColorU32(Vector4.One));
+            draw.AddImage(tex.Handle, min + shOff, max + shOff, Vector2.Zero, Vector2.One, ColorPack.Rgba(0.02f, 0.04f, 0.10f, 0.32f));
+            draw.AddImage(tex.Handle, min, max, Vector2.Zero, Vector2.One, ColorPack.Rgba(Vector4.One));
         }
 
         // Delicate inlaid hollow silver sigil diamond straddling the top-left silver rail
         var crestCenter = new Vector2(cardPos.X + 46f * scale, cardPos.Y);
-        draw.AddCircleFilled(crestCenter, 10.5f * scale, ImGui.GetColorU32(new Vector4(ObsidianGlass.X, ObsidianGlass.Y, ObsidianGlass.Z, 0.96f)), 24);
-        draw.AddCircle(crestCenter, 10.5f * scale, ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.92f)), 24, 1.25f * scale);
+        draw.AddCircleFilled(crestCenter, 10.5f * scale, ColorPack.Rgba(ObsidianGlass, 0.96f), 20);
+        draw.AddCircle(crestCenter, 10.5f * scale, ColorPack.Rgba(PlatinumSilver, 0.92f), 20, 1.25f * scale);
         DrawOpenAiKnot(
             draw,
             crestCenter,
             6.5f * scale,
             playing ? time * 0.72f : time * 0.14f,
-            ImGui.GetColorU32(MirrorSilver),
+            ColorPack.Rgba(MirrorSilver),
             MathF.Max(0.85f, 0.95f * scale),
-            ImGui.GetColorU32(IceAstralGlow));
+            ColorPack.Rgba(IceAstralGlow));
     }
 
     /// <summary>
@@ -354,7 +542,8 @@ internal sealed class GptSkinAssets
         float hoverEased,
         float time,
         float activity,
-        bool isPlaylist = false)
+        bool isPlaylist = false,
+        IDalamudTextureWrap? magicCircleTexture = null)
     {
         var end = pos + size;
         var maxChamfer = MathF.Max(0f, MathF.Min(16f * scale, MathF.Min(size.X, size.Y) * 0.28f));
@@ -371,7 +560,7 @@ internal sealed class GptSkinAssets
                 pos - new Vector2(glowPad, glowPad * 0.75f),
                 end + new Vector2(glowPad, glowPad * 1.15f),
                 chamfer + glowPad * 0.8f,
-                ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, glowAlpha)));
+                ColorPack.Rgba(IceAstralGlow, glowAlpha));
         }
 
         if (bgOpacity > 0.004f)
@@ -384,21 +573,19 @@ internal sealed class GptSkinAssets
                 pos,
                 end,
                 chamfer,
-                ImGui.GetColorU32(new Vector4(ObsidianGlass.X, ObsidianGlass.Y, ObsidianGlass.Z, fill)));
+                ColorPack.Rgba(ObsidianGlass, fill));
 
             // Upper astral-slate crystal bevel facet
             var facetInset = 1.4f * scale;
             var facetMaxY = pos.Y + size.Y * 0.44f;
-            var upperVerts = new[]
-            {
-                new Vector2(pos.X + chamfer, pos.Y + facetInset),
-                new Vector2(end.X - chamfer, pos.Y + facetInset),
-                new Vector2(end.X - facetInset, pos.Y + chamfer),
-                new Vector2(end.X - facetInset, facetMaxY),
-                new Vector2(pos.X + facetInset, facetMaxY),
-                new Vector2(pos.X + facetInset, pos.Y + chamfer),
-            };
-            draw.AddConvexPolyFilled(ref upperVerts[0], upperVerts.Length, ImGui.GetColorU32(new Vector4(AstralSlate.X, AstralSlate.Y, AstralSlate.Z, 0.62f * fill)));
+            Span<Vector2> upperVerts = stackalloc Vector2[6];
+            upperVerts[0] = new Vector2(pos.X + chamfer, pos.Y + facetInset);
+            upperVerts[1] = new Vector2(end.X - chamfer, pos.Y + facetInset);
+            upperVerts[2] = new Vector2(end.X - facetInset, pos.Y + chamfer);
+            upperVerts[3] = new Vector2(end.X - facetInset, facetMaxY);
+            upperVerts[4] = new Vector2(pos.X + facetInset, facetMaxY);
+            upperVerts[5] = new Vector2(pos.X + facetInset, pos.Y + chamfer);
+            draw.AddConvexPolyFilled(ref upperVerts[0], upperVerts.Length, ColorPack.Rgba(AstralSlate, 0.62f * fill));
 
             draw.PushClipRect(pos + new Vector2(2f * scale), end - new Vector2(2f * scale), true);
             try
@@ -410,30 +597,32 @@ internal sealed class GptSkinAssets
                     : new Vector2(end.X - circleR * 0.52f, pos.Y + size.Y * 0.52f);
                 var pulse = 1f + 0.025f * MathF.Sin(time * 2.0f) * activity;
                 var mcAlpha = (0.11f + hoverEased * 0.055f + activity * 0.03f) * fill;
-                DrawArcaneMagicCircle(draw, circleCenter, circleR * pulse, time, scale, mcAlpha);
+                DrawArcaneMagicCircle(draw, circleCenter, circleR * pulse, time, scale, mcAlpha, magicCircleTexture);
 
                 // 1b. Live 60fps Flowing Liquid-Silver Hair & Starlight Filaments weaving across the glass
                 //     (connects the right-flank White Dragon Girl organically all the way to the left vinyl!)
                 var strandCount = isPlaylist ? 2 : 3;
+                const int segs = 14;
+                Span<Vector2> ribbonPts = stackalloc Vector2[segs + 1];
                 for (var s = 0; s < strandCount; s++)
                 {
                     var yBase = pos.Y + size.Y * (isPlaylist ? (0.16f + s * 0.68f) : (0.18f + s * 0.32f));
                     var amp = (3.5f + s * 2.1f) * scale;
                     var freq = 2.4f + s * 0.65f;
                     var speed = 1.15f + s * 0.32f + activity * 0.6f;
-                    const int segs = 28;
-                    draw.PathClear();
                     for (var i = 0; i <= segs; i++)
                     {
                         var u = (float)i / segs;
                         var px = pos.X + u * size.X;
                         var py = yBase + MathF.Sin(u * MathF.Tau * freq - time * speed + s * 1.7f) * amp * MathF.Sin(u * MathF.PI);
-                        draw.PathLineTo(new Vector2(px, py));
+                        ribbonPts[i] = new Vector2(px, py);
                     }
 
                     var ribbonAlpha = (0.065f + hoverEased * 0.035f + (s == 1 ? 0.02f : 0f)) * fill;
-                    draw.PathStroke(
-                        ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, ribbonAlpha)),
+                    draw.AddPolyline(
+                        ref ribbonPts[0],
+                        ribbonPts.Length,
+                        ColorPack.Rgba(PlatinumSilver, ribbonAlpha),
                         ImDrawFlags.None,
                         (1.25f - s * 0.22f) * scale);
                 }
@@ -455,8 +644,8 @@ internal sealed class GptSkinAssets
                             draw,
                             new Vector2(x, y),
                             (2.8f + (i % 3) * 0.7f) * scale,
-                            ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.42f * fade)),
-                            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.18f * fade)),
+                            ColorPack.Rgba(MirrorSilver, 0.42f * fade),
+                            ColorPack.Rgba(IceAstralGlow, 0.18f * fade),
                             time * 0.5f + i);
                     }
                     else
@@ -465,7 +654,7 @@ internal sealed class GptSkinAssets
                             draw,
                             new Vector2(x, y),
                             (2.0f + (i % 2) * 0.8f) * scale,
-                            ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.36f * fade)));
+                            ColorPack.Rgba(PlatinumSilver, 0.36f * fade));
                     }
                 }
 
@@ -477,7 +666,7 @@ internal sealed class GptSkinAssets
                     draw.AddLine(
                         new Vector2(pos.X + sheenInset, pos.Y + 2.0f * scale),
                         new Vector2(end.X - sheenInset, pos.Y + 2.0f * scale),
-                        ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, sheenAlpha)),
+                        ColorPack.Rgba(MirrorSilver, sheenAlpha),
                         1.15f * scale);
                 }
             }
@@ -493,7 +682,7 @@ internal sealed class GptSkinAssets
             var shimmer = 0.5f + 0.5f * MathF.Sin(time * 1.6f);
             var outerCol = Vector4.Lerp(PlatinumSilver, MirrorSilver, 0.28f + shimmer * 0.42f);
             outerCol.W = (0.72f + hoverEased * 0.24f) * borderOpacity;
-            DrawOctagonStroke(draw, pos + new Vector2(0.75f * scale), end - new Vector2(0.75f * scale), chamfer, ImGui.GetColorU32(outerCol), 1.55f * scale);
+            DrawOctagonStroke(draw, pos + new Vector2(0.75f * scale), end - new Vector2(0.75f * scale), chamfer, ColorPack.Rgba(outerCol), 1.55f * scale);
 
             // Inner engraved hairline silver frame
             var innerOff = 3.8f * scale;
@@ -503,12 +692,12 @@ internal sealed class GptSkinAssets
                 pos + new Vector2(innerOff),
                 end - new Vector2(innerOff),
                 innerChamfer,
-                ImGui.GetColorU32(new Vector4(MoonlightChrome.X, MoonlightChrome.Y, MoonlightChrome.Z, (0.30f + hoverEased * 0.16f) * borderOpacity)),
+                ColorPack.Rgba(MoonlightChrome, (0.30f + hoverEased * 0.16f) * borderOpacity),
                 0.85f * scale);
 
             // Engraved arcane silver scale notches centered along top & bottom edges
             var midX = (pos.X + end.X) * 0.5f;
-            var notchCol = ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.72f * borderOpacity));
+            var notchCol = ColorPack.Rgba(MirrorSilver, 0.72f * borderOpacity);
             for (var side = -1; side <= 1; side += 2)
             {
                 var nx = midX + side * 14f * scale;
@@ -521,7 +710,7 @@ internal sealed class GptSkinAssets
 
             // Four chamfered corner silver crystal clasps
             var cOff = chamfer * 0.58f;
-            var claspCol = ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.86f * borderOpacity));
+            var claspCol = ColorPack.Rgba(MirrorSilver, 0.86f * borderOpacity);
             DrawCrystalDiamond(draw, new Vector2(pos.X + cOff, pos.Y + cOff), 2.9f * scale, claspCol);
             DrawCrystalDiamond(draw, new Vector2(end.X - cOff, pos.Y + cOff), 2.9f * scale, claspCol);
             DrawCrystalDiamond(draw, new Vector2(pos.X + cOff, end.Y - cOff), 2.9f * scale, claspCol);
@@ -544,35 +733,35 @@ internal sealed class GptSkinAssets
         float activity,
         float extraIntensity)
     {
-        var segs = Math.Clamp((int)MathF.Ceiling(outerRadius * 2.4f), 72, 220);
+        var segs = Math.Clamp((int)MathF.Ceiling(outerRadius * 1.15f), 36, 84);
         var bezelR = outerRadius + (3.4f + extraIntensity * 1.4f) * scale * strokeBoost;
         var ringAlpha = 0.62f + 0.22f * activity + 0.14f * extraIntensity;
 
         // 1. Ethereal bright-silver dragon-wing light arcs embracing left & right of the scrying mirror
         var wingBloom = Math.Clamp(activity * 0.55f + extraIntensity * 0.78f, 0.20f, 1f);
         var wingSpread = (4.2f + wingBloom * 5.2f) * scale * strokeBoost;
-        var silverArc = ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.56f * wingBloom));
-        var astralArc = ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.36f * wingBloom));
+        var silverArc = ColorPack.Rgba(PlatinumSilver, 0.56f * wingBloom);
+        var astralArc = ColorPack.Rgba(IceAstralGlow, 0.36f * wingBloom);
         for (var side = -1; side <= 1; side += 2)
         {
             var baseAngle = side < 0 ? MathF.PI : 0f;
             var flap = MathF.Sin(time * 2.0f) * 0.055f * activity;
             draw.PathClear();
-            draw.PathArcTo(center, bezelR + wingSpread * 0.45f, baseAngle - 0.62f + flap * side, baseAngle + 0.62f + flap * side, 22);
+            draw.PathArcTo(center, bezelR + wingSpread * 0.45f, baseAngle - 0.62f + flap * side, baseAngle + 0.62f + flap * side, 18);
             draw.PathStroke(silverArc, ImDrawFlags.None, 1.9f * scale * strokeBoost);
 
             draw.PathClear();
-            draw.PathArcTo(center, bezelR + wingSpread * 0.96f, baseAngle - 0.36f + flap * side, baseAngle + 0.36f + flap * side, 16);
+            draw.PathArcTo(center, bezelR + wingSpread * 0.96f, baseAngle - 0.36f + flap * side, baseAngle + 0.36f + flap * side, 14);
             draw.PathStroke(astralArc, ImDrawFlags.None, 1.0f * scale * strokeBoost);
         }
 
         // 2. Calibrated bright-silver scrying bezel + 16 engraved arcane rune ticks
-        draw.AddCircle(center, bezelR, ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, ringAlpha)), segs, 1.4f * scale * strokeBoost);
-        draw.AddCircle(center, bezelR + 2.8f * scale * strokeBoost, ImGui.GetColorU32(new Vector4(MoonlightChrome.X, MoonlightChrome.Y, MoonlightChrome.Z, ringAlpha * 0.35f)), segs, 0.85f * scale * strokeBoost);
+        draw.AddCircle(center, bezelR, ColorPack.Rgba(PlatinumSilver, ringAlpha), segs, 1.4f * scale * strokeBoost);
+        draw.AddCircle(center, bezelR + 2.8f * scale * strokeBoost, ColorPack.Rgba(MoonlightChrome, ringAlpha * 0.35f), segs, 0.85f * scale * strokeBoost);
 
         const int ticks = 16;
         var tickRot = time * 0.18f;
-        var tickCol = ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.48f + 0.30f * activity));
+        var tickCol = ColorPack.Rgba(MirrorSilver, 0.48f + 0.30f * activity);
         for (var i = 0; i < ticks; i++)
         {
             var a = tickRot + i * (MathF.Tau / ticks);
@@ -583,7 +772,7 @@ internal sealed class GptSkinAssets
         }
 
         // 3. Four sharp cardinal forged-silver crystal spear-brackets
-        var spearCol = ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, 0.86f));
+        var spearCol = ColorPack.Rgba(MirrorSilver, 0.86f);
         for (var k = 0; k < 4; k++)
         {
             var a = k * (MathF.PI * 0.5f) - time * 0.10f;
@@ -605,9 +794,9 @@ internal sealed class GptSkinAssets
             orbitRx,
             orbitRy,
             orbitTilt,
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.44f + 0.26f * activity + 0.14f * extraIntensity)),
+            ColorPack.Rgba(IceAstralGlow, 0.44f + 0.26f * activity + 0.14f * extraIntensity),
             1.15f * scale * strokeBoost,
-            56);
+            28);
 
         var cosT = MathF.Cos(orbitTilt);
         var sinT = MathF.Sin(orbitTilt);
@@ -619,8 +808,8 @@ internal sealed class GptSkinAssets
             draw,
             orbPt,
             3.8f * scale * MathF.Sqrt(MathF.Max(0.7f, strokeBoost)),
-            ImGui.GetColorU32(MirrorSilver),
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.55f)),
+            ColorPack.Rgba(MirrorSilver),
+            ColorPack.Rgba(IceAstralGlow, 0.55f),
             time * 1.4f);
     }
 
@@ -647,24 +836,20 @@ internal sealed class GptSkinAssets
 
         var r = thickness * 0.5f;
         var cy = (min.Y + max.Y) * 0.5f;
-        var leftCol = new Vector4(MoonlightChrome.X * 0.72f, MoonlightChrome.Y * 0.76f, MoonlightChrome.Z * 0.84f, 0.90f * alpha);
-        var midCol = new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.98f * alpha);
-        var rightCol = new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, alpha);
-
-        var lc = ImGui.GetColorU32(leftCol);
-        var mc = ImGui.GetColorU32(midCol);
-        var rc = ImGui.GetColorU32(rightCol);
+        var lc = ColorPack.Rgba(MoonlightChrome.X * 0.72f, MoonlightChrome.Y * 0.76f, MoonlightChrome.Z * 0.84f, 0.90f * alpha);
+        var mc = ColorPack.Rgba(PlatinumSilver, 0.98f * alpha);
+        var rc = ColorPack.Rgba(MirrorSilver, alpha);
 
         // Subtle ethereal silver glow underneath the active ley-line
         draw.AddRectFilled(
             min - new Vector2(0f, 1.4f * scale),
             max + new Vector2(0f, 1.4f * scale),
-            ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.22f * alpha)),
+            ColorPack.Rgba(IceAstralGlow, 0.22f * alpha),
             thickness);
 
         if (width <= thickness)
         {
-            draw.AddCircleFilled(new Vector2(min.X + width * 0.5f, cy), MathF.Max(r, width * 0.5f), rc, 12);
+            draw.AddCircleFilled(new Vector2(min.X + width * 0.5f, cy), MathF.Max(r, width * 0.5f), rc, 10);
         }
         else
         {
@@ -673,8 +858,8 @@ internal sealed class GptSkinAssets
             var bodyMid = (bodyLeft + bodyRight) * 0.5f;
             draw.AddRectFilledMultiColor(new Vector2(bodyLeft, min.Y), new Vector2(bodyMid, max.Y), lc, mc, mc, lc);
             draw.AddRectFilledMultiColor(new Vector2(bodyMid, min.Y), new Vector2(bodyRight, max.Y), mc, rc, rc, mc);
-            draw.AddCircleFilled(new Vector2(bodyLeft, cy), r, lc, 12);
-            draw.AddCircleFilled(new Vector2(bodyRight, cy), r, rc, 12);
+            draw.AddCircleFilled(new Vector2(bodyLeft, cy), r, lc, 10);
+            draw.AddCircleFilled(new Vector2(bodyRight, cy), r, rc, 10);
 
             // Travelling moonlight comet sheen along the silver beam
             var glintLen = MathF.Min(width * 0.36f, 28f + thickness * 2f);
@@ -685,8 +870,8 @@ internal sealed class GptSkinAssets
             if (g1 > g0 + 1f)
             {
                 var gMid = (g0 + g1) * 0.5f;
-                var clear = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0f));
-                var gleam = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.72f * alpha));
+                var clear = ColorPack.Rgba(1f, 1f, 1f, 0f);
+                var gleam = ColorPack.Rgba(1f, 1f, 1f, 0.72f * alpha);
                 draw.AddRectFilledMultiColor(new Vector2(g0, min.Y), new Vector2(gMid, max.Y), clear, gleam, gleam, clear);
                 draw.AddRectFilledMultiColor(new Vector2(gMid, min.Y), new Vector2(g1, max.Y), gleam, clear, clear, gleam);
             }
@@ -850,21 +1035,19 @@ internal sealed class GptSkinAssets
             var edge = ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, 0.78f * pauseAlpha));
 
             // Twin tapered silver rune obelisks with pointed crystal finials
+            Span<Vector2> poly = stackalloc Vector2[6];
             for (var s = -1; s <= 1; s += 2)
             {
                 var cx = center.X + s * 3.4f * spread * u;
                 var hw = 1.65f * u;
                 var hh = 5.4f * u;
                 var peak = 1.6f * u;
-                var poly = new[]
-                {
-                    new Vector2(cx, center.Y - hh - peak),
-                    new Vector2(cx + hw, center.Y - hh),
-                    new Vector2(cx + hw, center.Y + hh),
-                    new Vector2(cx, center.Y + hh + peak),
-                    new Vector2(cx - hw, center.Y + hh),
-                    new Vector2(cx - hw, center.Y - hh),
-                };
+                poly[0] = new Vector2(cx, center.Y - hh - peak);
+                poly[1] = new Vector2(cx + hw, center.Y - hh);
+                poly[2] = new Vector2(cx + hw, center.Y + hh);
+                poly[3] = new Vector2(cx, center.Y + hh + peak);
+                poly[4] = new Vector2(cx - hw, center.Y + hh);
+                poly[5] = new Vector2(cx - hw, center.Y - hh);
                 draw.AddConvexPolyFilled(ref poly[0], poly.Length, bright);
                 draw.AddLine(new Vector2(cx, center.Y - hh - peak), new Vector2(cx, center.Y + hh + peak), edge, MathF.Max(0.8f, 0.85f * scale));
             }
@@ -1098,20 +1281,18 @@ internal sealed class GptSkinAssets
                 draw.PathStroke(col, ImDrawFlags.None, stroke);
 
                 // Shield-cut silver lock body
-                var body = new[]
-                {
-                    center + new Vector2(-5.4f * unit, -0.8f * unit),
-                    center + new Vector2(5.4f * unit, -0.8f * unit),
-                    center + new Vector2(5.4f * unit, 4.6f * unit),
-                    center + new Vector2(0f, 7.6f * unit),
-                    center + new Vector2(-5.4f * unit, 4.6f * unit),
-                };
+                Span<Vector2> body = stackalloc Vector2[5];
+                body[0] = center + new Vector2(-5.4f * unit, -0.8f * unit);
+                body[1] = center + new Vector2(5.4f * unit, -0.8f * unit);
+                body[2] = center + new Vector2(5.4f * unit, 4.6f * unit);
+                body[3] = center + new Vector2(0f, 7.6f * unit);
+                body[4] = center + new Vector2(-5.4f * unit, 4.6f * unit);
                 draw.AddConvexPolyFilled(ref body[0], body.Length, col);
                 DrawCrystalDiamond(
                     draw,
                     center + new Vector2(0f, 3.0f * unit),
                     2.1f * unit,
-                    ImGui.GetColorU32(new Vector4(ObsidianGlass.X, ObsidianGlass.Y, ObsidianGlass.Z, color.W)));
+                    ColorPack.Rgba(ObsidianGlass, color.W));
                 break;
             }
 
@@ -1133,7 +1314,7 @@ internal sealed class GptSkinAssets
             {
                 // Arcane Silver Dragon Summoning Sigil (for standby vinyl quick-launch!)
                 draw.AddCircle(center, 7.8f * unit, col, 32, stroke * 0.95f);
-                DrawOpenAiKnot(draw, center, 5.4f * unit, time * 0.55f, col, MathF.Max(1.1f, 1.3f * unit), ImGui.GetColorU32(MirrorSilver));
+                DrawOpenAiKnot(draw, center, 5.4f * unit, time * 0.55f, col, MathF.Max(1.1f, 1.3f * unit), ColorPack.Rgba(MirrorSilver));
                 for (var i = 0; i < 4; i++)
                 {
                     var a = i * (MathF.PI * 0.5f);
@@ -1171,21 +1352,19 @@ internal sealed class GptSkinAssets
         bool muted,
         float volumeRatio)
     {
-        var col = ImGui.GetColorU32(color);
+        var col = ColorPack.Rgba(color);
         var c = new Vector2(MathF.Round(center.X), MathF.Round(center.Y));
 
         // Faceted crystalline silver acoustic chalice
-        var horn = new[]
-        {
-            c + new Vector2(-7.0f * scale, 0f),
-            c + new Vector2(-4.4f * scale, -2.8f * scale),
-            c + new Vector2(1.4f * scale, -6.2f * scale),
-            c + new Vector2(2.2f * scale, 0f),
-            c + new Vector2(1.4f * scale, 6.2f * scale),
-            c + new Vector2(-4.4f * scale, 2.8f * scale),
-        };
+        Span<Vector2> horn = stackalloc Vector2[6];
+        horn[0] = c + new Vector2(-7.0f * scale, 0f);
+        horn[1] = c + new Vector2(-4.4f * scale, -2.8f * scale);
+        horn[2] = c + new Vector2(1.4f * scale, -6.2f * scale);
+        horn[3] = c + new Vector2(2.2f * scale, 0f);
+        horn[4] = c + new Vector2(1.4f * scale, 6.2f * scale);
+        horn[5] = c + new Vector2(-4.4f * scale, 2.8f * scale);
         draw.AddConvexPolyFilled(ref horn[0], horn.Length, col);
-        draw.AddLine(c + new Vector2(-6.2f * scale, 0f), c + new Vector2(1.4f * scale, 0f), ImGui.GetColorU32(new Vector4(ObsidianGlass.X, ObsidianGlass.Y, ObsidianGlass.Z, color.W * 0.45f)), 0.9f * scale);
+        draw.AddLine(c + new Vector2(-6.2f * scale, 0f), c + new Vector2(1.4f * scale, 0f), ColorPack.Rgba(ObsidianGlass, color.W * 0.45f), 0.9f * scale);
 
         if (muted)
         {
@@ -1203,7 +1382,7 @@ internal sealed class GptSkinAssets
 
             if (volumeRatio >= 0.45f)
             {
-                var outerCol = ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, color.W * 0.85f));
+                var outerCol = ColorPack.Rgba(IceAstralGlow, color.W * 0.85f);
                 draw.PathClear();
                 draw.PathArcTo(origin, 6.6f * scale, -0.88f, 0.88f, 18);
                 draw.PathStroke(outerCol, ImDrawFlags.None, stroke);
@@ -1233,7 +1412,8 @@ internal sealed class GptSkinAssets
         var loopOffset = radius * 0.44f;
         var loopRx = radius * 0.46f;
         var loopRy = radius * 0.25f;
-        const int segs = 14;
+        const int segs = 10;
+        Span<Vector2> petalPts = stackalloc Vector2[segs];
 
         for (var i = 0; i < 6; i++)
         {
@@ -1244,16 +1424,15 @@ internal sealed class GptSkinAssets
             var tc = MathF.Cos(tilt);
             var ts = MathF.Sin(tilt);
 
-            draw.PathClear();
-            for (var s = 0; s <= segs; s++)
+            for (var s = 0; s < segs; s++)
             {
                 var a = s * (MathF.Tau / segs);
                 var lx = MathF.Cos(a) * loopRx;
                 var ly = MathF.Sin(a) * loopRy;
-                draw.PathLineTo(petalCenter + new Vector2(lx * tc - ly * ts, lx * ts + ly * tc));
+                petalPts[s] = petalCenter + new Vector2(lx * tc - ly * ts, lx * ts + ly * tc);
             }
 
-            draw.PathStroke(color, ImDrawFlags.Closed, stroke);
+            draw.AddPolyline(ref petalPts[0], segs, color, ImDrawFlags.Closed, stroke);
         }
 
         if (coreColor is { } core && radius >= 4.0f)
@@ -1284,7 +1463,7 @@ internal sealed class GptSkinAssets
             return;
         }
 
-        draw.AddCircleFilled(center, radius * 0.65f, glowColor, 12);
+        draw.AddCircleFilled(center, radius * 0.65f, glowColor, 8);
         var cos = MathF.Cos(rotation);
         var sin = MathF.Sin(rotation);
         Vector2 Rot(float x, float y) => center + new Vector2(x * cos - y * sin, x * sin + y * cos);
@@ -1302,28 +1481,32 @@ internal sealed class GptSkinAssets
         float tiltRadians,
         uint color,
         float thickness,
-        int segments = 48,
+        int segments = 32,
         float startAngle = 0f,
         float endAngle = MathF.Tau,
         bool closed = true)
     {
         var cos = MathF.Cos(tiltRadians);
         var sin = MathF.Sin(tiltRadians);
-        draw.PathClear();
-        for (var i = 0; i <= segments; i++)
+        var clampedSegs = Math.Clamp(segments, 4, 64);
+        var ptCount = closed ? clampedSegs : clampedSegs + 1;
+        Span<Vector2> pts = stackalloc Vector2[ptCount];
+        for (var i = 0; i < ptCount; i++)
         {
-            var a = startAngle + (endAngle - startAngle) * ((float)i / segments);
+            var a = startAngle + (endAngle - startAngle) * ((float)i / clampedSegs);
             var lx = MathF.Cos(a) * rx;
             var ly = MathF.Sin(a) * ry;
-            draw.PathLineTo(center + new Vector2(lx * cos - ly * sin, lx * sin + ly * cos));
+            pts[i] = center + new Vector2(lx * cos - ly * sin, lx * sin + ly * cos);
         }
 
-        draw.PathStroke(color, closed ? ImDrawFlags.Closed : ImDrawFlags.None, thickness);
+        draw.AddPolyline(ref pts[0], ptCount, color, closed ? ImDrawFlags.Closed : ImDrawFlags.None, thickness);
     }
 
     /// <summary>
     /// Multi-layered rotating Bright-Silver Arcane Magic Circle (outer calibrated circle,
     /// counter-rotating inscribed hexagram star, inner 6-petal OpenAI silver sigil).
+    /// When <paramref name="magicCircleTexture"/> is provided, renders the calibrated outer rings,
+    /// 24 tick marks, and 6-petal knot as 1 rotated supersampled quad (4 vertices vs ~900).
     /// </summary>
     public static void DrawArcaneMagicCircle(
         ImDrawListPtr draw,
@@ -1331,47 +1514,73 @@ internal sealed class GptSkinAssets
         float radius,
         float time,
         float scale,
-        float alpha)
+        float alpha,
+        IDalamudTextureWrap? magicCircleTexture = null)
     {
         if (radius <= 8f || alpha <= 0.004f)
         {
             return;
         }
 
-        var silverCol = ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, alpha));
-        var faintCol = ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, alpha * 0.72f));
+        var silverCol = ColorPack.Rgba(PlatinumSilver, alpha);
+        var faintCol = ColorPack.Rgba(IceAstralGlow, alpha * 0.72f);
 
-        // Outer calibrated alchemy ring + 24 arcane tick marks
-        draw.AddCircle(center, radius, silverCol, 64, 1.05f * scale);
-        draw.AddCircle(center, radius * 0.90f, faintCol, 60, 0.8f * scale);
-        const int ticks = 24;
-        var tickRot = time * 0.055f;
-        for (var i = 0; i < ticks; i++)
+        if (magicCircleTexture is not null)
         {
-            var a = tickRot + i * (MathF.Tau / ticks);
-            var d = new Vector2(MathF.Cos(a), MathF.Sin(a));
-            draw.AddLine(center + d * (radius * 0.90f), center + d * radius, faintCol, (i % 4 == 0 ? 1.15f : 0.75f) * scale);
+            // Half-extent scaled so the baked ring (at 0.465 * 2 = 0.93 of texture width) maps 1:1 to `radius`.
+            var halfExtent = radius / 0.93f;
+            var rot = time * 0.065f;
+            var cos = MathF.Cos(rot);
+            var sin = MathF.Sin(rot);
+            var right = new Vector2(cos, sin) * halfExtent;
+            var down = new Vector2(-sin, cos) * halfExtent;
+            draw.AddImageQuad(
+                magicCircleTexture.Handle,
+                center - right - down,
+                center + right - down,
+                center + right + down,
+                center - right + down,
+                new Vector2(0f, 0f),
+                new Vector2(1f, 0f),
+                new Vector2(1f, 1f),
+                new Vector2(0f, 1f),
+                silverCol);
         }
-
-        // Inscribed counter-rotating bright-silver Hexagram (two equilateral triangles)
-        var hexR = radius * 0.86f;
-        var hexRot = -time * 0.065f;
-        for (var tri = 0; tri < 2; tri++)
+        else
         {
-            var offset = hexRot + tri * (MathF.PI / 3f);
-            draw.PathClear();
-            for (var v = 0; v < 3; v++)
+            // Fallback vector path when texture is unavailable
+            draw.AddCircle(center, radius, silverCol, 40, 1.05f * scale);
+            draw.AddCircle(center, radius * 0.90f, faintCol, 36, 0.8f * scale);
+            const int ticks = 24;
+            var tickRot = time * 0.055f;
+            for (var i = 0; i < ticks; i++)
             {
-                var a = offset + v * (MathF.Tau / 3f);
-                draw.PathLineTo(center + new Vector2(MathF.Cos(a), MathF.Sin(a)) * hexR);
+                var a = tickRot + i * (MathF.Tau / ticks);
+                var d = new Vector2(MathF.Cos(a), MathF.Sin(a));
+                draw.AddLine(center + d * (radius * 0.90f), center + d * radius, faintCol, (i % 4 == 0 ? 1.15f : 0.75f) * scale);
             }
 
-            draw.PathStroke(faintCol, ImDrawFlags.Closed, 0.95f * scale);
+            draw.AddCircle(center, radius * 0.48f, silverCol, 28, 0.95f * scale);
+            DrawOpenAiKnot(draw, center, radius * 0.42f, time * 0.085f, silverCol, 1.35f * scale);
         }
 
-        // Inner circle + slowly spinning 6-petal OpenAI silver sigil
-        draw.AddCircle(center, radius * 0.48f, silverCol, 44, 0.95f * scale);
-        DrawOpenAiKnot(draw, center, radius * 0.42f, time * 0.085f, silverCol, 1.35f * scale);
+        // Inscribed counter-rotating bright-silver Hexagram (two equilateral triangles = 6 vertices)
+        var hexR = radius * 0.86f;
+        var hexRot = -time * 0.065f;
+        var hexThick = 0.95f * scale;
+        const float step120 = MathF.Tau / 3f;
+        for (var tri = 0; tri < 2; tri++)
+        {
+            var a0 = hexRot + tri * (MathF.PI / 3f);
+            var a1 = a0 + step120;
+            var a2 = a1 + step120;
+            draw.AddTriangle(
+                center + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * hexR,
+                center + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * hexR,
+                center + new Vector2(MathF.Cos(a2), MathF.Sin(a2)) * hexR,
+                faintCol,
+                hexThick);
+        }
     }
 
     private static void DrawVerticalEclipseHalo(
@@ -1387,17 +1596,17 @@ internal sealed class GptSkinAssets
     {
         var shimmer = 0.5f + 0.5f * MathF.Sin(time * 1.8f);
         var brightAlpha = (0.68f + hoverEased * 0.22f + shimmer * 0.10f) * alpha;
-        var glowCol = ImGui.GetColorU32(new Vector4(IceAstralGlow.X, IceAstralGlow.Y, IceAstralGlow.Z, (0.20f + hoverEased * 0.12f) * alpha));
-        var mainCol = ImGui.GetColorU32(new Vector4(MirrorSilver.X, MirrorSilver.Y, MirrorSilver.Z, brightAlpha));
-        var thinCol = ImGui.GetColorU32(new Vector4(PlatinumSilver.X, PlatinumSilver.Y, PlatinumSilver.Z, 0.46f * alpha));
+        var glowCol = ColorPack.Rgba(IceAstralGlow, (0.20f + hoverEased * 0.12f) * alpha);
+        var mainCol = ColorPack.Rgba(MirrorSilver, brightAlpha);
+        var thinCol = ColorPack.Rgba(PlatinumSilver, 0.46f * alpha);
 
         // Soft outer luminous halo ring
-        draw.AddCircle(center, radius, glowCol, 64, 5.2f * scale);
-        draw.AddCircle(center, radius, mainCol, 64, 1.8f * scale);
+        draw.AddCircle(center, radius, glowCol, 28, 5.2f * scale);
+        draw.AddCircle(center, radius, mainCol, 28, 1.8f * scale);
 
         // Offset inner lunar crescent ring (gives sculptural forged-crescent thickness)
         var offset = new Vector2((mirrored ? 1f : -1f) * 3.8f * scale, 0f);
-        draw.AddCircle(center + offset, radius * 0.94f, thinCol, 60, 1.0f * scale);
+        draw.AddCircle(center + offset, radius * 0.94f, thinCol, 24, 1.0f * scale);
 
         // Counter-rotating faint arcane ticks outside the eclipse ring
         const int runes = 12;
@@ -1429,17 +1638,15 @@ internal sealed class GptSkinAssets
     {
         var maxChamfer = MathF.Max(0f, MathF.Min(max.X - min.X, max.Y - min.Y) * 0.45f);
         var c = Math.Clamp(chamfer, 0f, maxChamfer);
-        var verts = new[]
-        {
-            new Vector2(min.X + c, min.Y),
-            new Vector2(max.X - c, min.Y),
-            new Vector2(max.X, min.Y + c),
-            new Vector2(max.X, max.Y - c),
-            new Vector2(max.X - c, max.Y),
-            new Vector2(min.X + c, max.Y),
-            new Vector2(min.X, max.Y - c),
-            new Vector2(min.X, min.Y + c),
-        };
+        Span<Vector2> verts = stackalloc Vector2[8];
+        verts[0] = new Vector2(min.X + c, min.Y);
+        verts[1] = new Vector2(max.X - c, min.Y);
+        verts[2] = new Vector2(max.X, min.Y + c);
+        verts[3] = new Vector2(max.X, max.Y - c);
+        verts[4] = new Vector2(max.X - c, max.Y);
+        verts[5] = new Vector2(min.X + c, max.Y);
+        verts[6] = new Vector2(min.X, max.Y - c);
+        verts[7] = new Vector2(min.X, min.Y + c);
         draw.AddConvexPolyFilled(ref verts[0], verts.Length, col);
     }
 
@@ -1447,16 +1654,16 @@ internal sealed class GptSkinAssets
     {
         var maxChamfer = MathF.Max(0f, MathF.Min(max.X - min.X, max.Y - min.Y) * 0.45f);
         var c = Math.Clamp(chamfer, 0f, maxChamfer);
-        draw.PathClear();
-        draw.PathLineTo(new Vector2(min.X + c, min.Y));
-        draw.PathLineTo(new Vector2(max.X - c, min.Y));
-        draw.PathLineTo(new Vector2(max.X, min.Y + c));
-        draw.PathLineTo(new Vector2(max.X, max.Y - c));
-        draw.PathLineTo(new Vector2(max.X - c, max.Y));
-        draw.PathLineTo(new Vector2(min.X + c, max.Y));
-        draw.PathLineTo(new Vector2(min.X, max.Y - c));
-        draw.PathLineTo(new Vector2(min.X, min.Y + c));
-        draw.PathStroke(col, ImDrawFlags.Closed, thickness);
+        Span<Vector2> verts = stackalloc Vector2[8];
+        verts[0] = new Vector2(min.X + c, min.Y);
+        verts[1] = new Vector2(max.X - c, min.Y);
+        verts[2] = new Vector2(max.X, min.Y + c);
+        verts[3] = new Vector2(max.X, max.Y - c);
+        verts[4] = new Vector2(max.X - c, max.Y);
+        verts[5] = new Vector2(min.X + c, max.Y);
+        verts[6] = new Vector2(min.X, max.Y - c);
+        verts[7] = new Vector2(min.X, min.Y + c);
+        draw.AddPolyline(ref verts[0], verts.Length, col, ImDrawFlags.Closed, thickness);
     }
 
     private static void DrawSpearTip(ImDrawListPtr draw, Vector2 tip, Vector2 dir, float size, uint col)

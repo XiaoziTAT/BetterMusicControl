@@ -88,11 +88,21 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 return false;
             }
 
-            if (target is { } cached && TryReadAt(cached, out snapshot))
+            if (target is { } cached)
             {
-                RefreshAudioModuleIfNeededLocked();
-                RefreshPlaybackModeFromDisk();
-                return true;
+                if (TryReadAt(cached, out snapshot, out var targetAlive))
+                {
+                    RefreshAudioModuleIfNeededLocked();
+                    RefreshPlaybackModeFromDisk();
+                    return true;
+                }
+
+                if (targetAlive)
+                {
+                    RefreshAudioModuleIfNeededLocked();
+                    RefreshPlaybackModeFromDisk();
+                    return false;
+                }
             }
 
             target = null;
@@ -111,7 +121,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
 
             target = discovered;
             Volatile.Write(ref processId, discovered.ProcessId);
-            var read = TryReadAt(discovered, out snapshot);
+            var read = TryReadAt(discovered, out snapshot, out _);
             if (read)
             {
                 RefreshPlaybackModeFromDisk();
@@ -144,7 +154,6 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
     public bool TrySeek(TimeSpan requested, TimeSpan duration)
     {
         Target current;
-        int seekRootRva;
         lock (gate)
         {
             if (Volatile.Read(ref disposed) != 0)
@@ -176,7 +185,6 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
             }
 
             current = validated;
-            seekRootRva = validated.Layout.SeekRootRva;
         }
 
         var durationTicks = duration > TimeSpan.Zero ? duration.Ticks : 0L;
@@ -186,7 +194,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 current.BaseAddress,
                 current.AudioBaseAddress,
                 current.AudioModuleSize,
-                seekRootRva,
+                current.Layout,
                 targetTicks))
         {
             return false;
@@ -258,6 +266,8 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
         }
     }
 
+    private long nextValidationDiscoveryTick;
+
     private Target? EnsureValidatedTargetLocked()
     {
         if (target is { } existing)
@@ -273,11 +283,19 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
             Volatile.Write(ref processId, 0);
         }
 
-        if (Discover() is not { } discovered)
+        var now = Environment.TickCount64;
+        if (now < nextValidationDiscoveryTick)
         {
             return null;
         }
 
+        if (Discover() is not { } discovered)
+        {
+            nextValidationDiscoveryTick = now + 3_000;
+            return null;
+        }
+
+        nextValidationDiscoveryTick = 0;
         target = discovered;
         Volatile.Write(ref processId, discovered.ProcessId);
         return discovered;
@@ -456,9 +474,10 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
         return false;
     }
 
-    private bool TryReadAt(Target current, out KugouNativeSnapshot snapshot)
+    private bool TryReadAt(Target current, out KugouNativeSnapshot snapshot, out bool targetAlive)
     {
         snapshot = default;
+        targetAlive = false;
         try
         {
             if (!TryOpenTarget(current, out var process))
@@ -466,6 +485,7 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 return false;
             }
 
+            targetAlive = true;
             using (process)
             {
                 if (!TryReadRaw(process, current, out var raw))
@@ -568,8 +588,13 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
         {
             text = text[..end];
         }
+        else if (readLength < textBuffer.Length)
+        {
+            // Page-boundary partial read without a NUL terminator: reject truncated/unterminated data.
+            return string.Empty;
+        }
 
-        if (text.Length is 0 or > 256)
+        if (text.Length == 0)
         {
             return string.Empty;
         }
@@ -609,6 +634,9 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
         return inferredPlaying;
     }
 
+    private long lastModeIniTicks;
+    private long lastModeIniLength = -1;
+
     private void RefreshPlaybackModeFromDisk()
     {
         var now = Environment.TickCount64;
@@ -617,14 +645,14 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
             return;
         }
 
-        nextModeFileCheckTick = now + 1000;
+        nextModeFileCheckTick = now + 1500;
         if (TryReadStoredPlaybackMode() is { } stored)
         {
             Volatile.Write(ref playbackMode, stored);
         }
     }
 
-    private static string? TryReadStoredPlaybackMode()
+    private string? TryReadStoredPlaybackMode()
     {
         try
         {
@@ -640,16 +668,26 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 return null;
             }
 
+            var info = new FileInfo(path);
+            var stampTicks = info.LastWriteTimeUtc.Ticks;
+            var stampLen = info.Length;
+            if (stampTicks == lastModeIniTicks && stampLen == lastModeIniLength)
+            {
+                return null;
+            }
+
             byte[] bytes;
+            long streamLen;
             using (var stream = new FileStream(
                        path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                if (stream.Length is <= 0 or > 2 * 1024 * 1024)
+                streamLen = stream.Length;
+                if (streamLen is <= 0 or > 2 * 1024 * 1024)
                 {
                     return null;
                 }
 
-                bytes = new byte[(int)stream.Length];
+                bytes = new byte[(int)streamLen];
                 stream.ReadExactly(bytes);
             }
 
@@ -658,6 +696,12 @@ internal sealed class KugouMusicNativeAdapter : IDisposable
                 var mode = ParseStoredPlaybackMode(bytes, encoding);
                 if (mode is not null)
                 {
+                    if (streamLen == stampLen)
+                    {
+                        lastModeIniTicks = stampTicks;
+                        lastModeIniLength = stampLen;
+                    }
+
                     return mode;
                 }
             }

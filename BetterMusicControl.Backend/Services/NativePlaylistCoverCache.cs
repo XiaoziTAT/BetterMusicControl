@@ -60,6 +60,14 @@ internal static class NativePlaylistCoverCache
 
         try
         {
+            ctsToCancel?.Dispose();
+        }
+        catch
+        {
+        }
+
+        try
+        {
             clientToDispose?.Dispose();
         }
         catch
@@ -119,10 +127,10 @@ internal static class NativePlaylistCoverCache
     {
         var succeeded = false;
         var slotTaken = false;
+        var shutdownToken = CancellationToken.None;
         try
         {
             HttpClient? client;
-            CancellationToken shutdownToken;
             lock (LifecycleGate)
             {
                 if (isShutDown || httpClient is null || shutdownCts is null)
@@ -210,7 +218,7 @@ internal static class NativePlaylistCoverCache
             {
                 FailedUntil.TryRemove(destination, out _);
             }
-            else if (!isShutDown)
+            else if (!isShutDown && !shutdownToken.IsCancellationRequested)
             {
                 if (FailedUntil.Count > 512)
                 {

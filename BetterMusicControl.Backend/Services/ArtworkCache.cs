@@ -68,6 +68,14 @@ internal sealed class ArtworkCache
                     break;
                 }
 
+                if (offset == 0 && loaded == total)
+                {
+                    // Common single-read path: read directly into target buffer with zero duplicate LOH allocation.
+                    reader.ReadBytes(bytes);
+                    offset = total;
+                    break;
+                }
+
                 var chunk = new byte[loaded];
                 reader.ReadBytes(chunk);
                 System.Buffer.BlockCopy(chunk, 0, bytes, offset, loaded);

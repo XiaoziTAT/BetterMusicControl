@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 
 namespace BetterMusicControl.Services;
 
@@ -12,7 +13,9 @@ namespace BetterMusicControl.Services;
 internal sealed class WinRtDispatcher : IDisposable
 {
     private readonly BlockingCollection<Action> queue = new();
+    private readonly ManualResetEventSlim inFlightIdle = new(initialState: true);
     private readonly Thread thread;
+    private int inFlightCount;
     private int disposed;
 
     public WinRtDispatcher()
@@ -31,6 +34,13 @@ internal sealed class WinRtDispatcher : IDisposable
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (Volatile.Read(ref disposed) != 0 || !TryPost(async () =>
             {
+                if (Volatile.Read(ref disposed) != 0)
+                {
+                    completion.TrySetException(new ObjectDisposedException(nameof(WinRtDispatcher)));
+                    return;
+                }
+
+                EnterInFlight();
                 try
                 {
                     completion.TrySetResult(await action());
@@ -38,6 +48,10 @@ internal sealed class WinRtDispatcher : IDisposable
                 catch (Exception exception)
                 {
                     completion.TrySetException(exception);
+                }
+                finally
+                {
+                    ExitInFlight();
                 }
             }))
         {
@@ -52,6 +66,13 @@ internal sealed class WinRtDispatcher : IDisposable
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (Volatile.Read(ref disposed) != 0 || !TryPost(async () =>
             {
+                if (Volatile.Read(ref disposed) != 0)
+                {
+                    completion.TrySetException(new ObjectDisposedException(nameof(WinRtDispatcher)));
+                    return;
+                }
+
+                EnterInFlight();
                 try
                 {
                     await action();
@@ -60,6 +81,10 @@ internal sealed class WinRtDispatcher : IDisposable
                 catch (Exception exception)
                 {
                     completion.TrySetException(exception);
+                }
+                finally
+                {
+                    ExitInFlight();
                 }
             }))
         {
@@ -74,6 +99,20 @@ internal sealed class WinRtDispatcher : IDisposable
         if (Interlocked.Exchange(ref disposed, 1) != 0)
         {
             return;
+        }
+
+        // Wait briefly for in-flight async operations to resume their continuations
+        // on the WinRT thread before closing the queue, so mid-await WinRT code does
+        // not prematurely fall back to ThreadPool threads.
+        if (Thread.CurrentThread != thread)
+        {
+            try
+            {
+                inFlightIdle.Wait(400);
+            }
+            catch
+            {
+            }
         }
 
         try
@@ -104,6 +143,42 @@ internal sealed class WinRtDispatcher : IDisposable
                 catch
                 {
                 }
+
+                try
+                {
+                    inFlightIdle.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    private void EnterInFlight()
+    {
+        if (Interlocked.Increment(ref inFlightCount) == 1)
+        {
+            try
+            {
+                inFlightIdle.Reset();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void ExitInFlight()
+    {
+        if (Interlocked.Decrement(ref inFlightCount) == 0)
+        {
+            try
+            {
+                inFlightIdle.Set();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
@@ -123,7 +198,7 @@ internal sealed class WinRtDispatcher : IDisposable
 
     private void Run()
     {
-        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(queue));
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(queue, thread));
         try
         {
             foreach (var work in queue.GetConsumingEnumerable())
@@ -142,7 +217,7 @@ internal sealed class WinRtDispatcher : IDisposable
         }
     }
 
-    private sealed class DispatcherSynchronizationContext(BlockingCollection<Action> queue) : SynchronizationContext
+    private sealed class DispatcherSynchronizationContext(BlockingCollection<Action> queue, Thread ownerThread) : SynchronizationContext
     {
         public override void Post(SendOrPostCallback callback, object? state)
         {
@@ -167,7 +242,46 @@ internal sealed class WinRtDispatcher : IDisposable
             }
         }
 
-        public override void Send(SendOrPostCallback callback, object? state) => callback(state);
+        public override void Send(SendOrPostCallback callback, object? state)
+        {
+            if (Thread.CurrentThread == ownerThread)
+            {
+                callback(state);
+                return;
+            }
+
+            Exception? caught = null;
+            using var done = new ManualResetEventSlim(false);
+            try
+            {
+                queue.Add(() =>
+                {
+                    try
+                    {
+                        callback(state);
+                    }
+                    catch (Exception ex)
+                    {
+                        caught = ex;
+                    }
+                    finally
+                    {
+                        done.Set();
+                    }
+                });
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                callback(state);
+                return;
+            }
+
+            done.Wait();
+            if (caught is not null)
+            {
+                ExceptionDispatchInfo.Capture(caught).Throw();
+            }
+        }
 
         public override SynchronizationContext CreateCopy() => this;
     }

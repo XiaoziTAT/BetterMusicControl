@@ -21,20 +21,21 @@ internal sealed class BackendClient : IDisposable
     };
 
     private readonly object backend;
-    private readonly MethodInfo refreshMethod;
-    private readonly MethodInfo controlMethod;
-    private readonly MethodInfo seekMethod;
-    private readonly MethodInfo setVolumeMethod;
-    private readonly MethodInfo setMutedMethod;
-    private readonly MethodInfo setPlaybackModeMethod;
-    private readonly MethodInfo getPlaylistMethod;
-    private readonly MethodInfo playPlaylistItemMethod;
-    private readonly MethodInfo getUserPlaylistsMethod;
-    private readonly MethodInfo getUserPlaylistTracksMethod;
-    private readonly MethodInfo playSongWithQueueMethod;
-    private readonly MethodInfo playUserPlaylistMethod;
-    private readonly MethodInfo getLastActionErrorMethod;
-    private readonly MethodInfo disposeMethod;
+    private readonly Func<string, string, bool, bool, CancellationToken, Task<string>> refreshDelegate;
+    private readonly Func<string, Task<bool>> controlDelegate;
+    private readonly Func<TimeSpan, Task<bool>> seekDelegate;
+    private readonly Func<float, Task<bool>> setVolumeDelegate;
+    private readonly Func<bool, Task<bool>> setMutedDelegate;
+    private readonly Func<string, Task<bool>> setPlaybackModeDelegate;
+    private readonly Func<string, string, Task<string>> getPlaylistDelegate;
+    private readonly Func<string, Task<bool>> playPlaylistItemDelegate;
+    private readonly Func<Task<string>> getUserPlaylistsDelegate;
+    private readonly Func<string, string, string, string, Task<string>> getUserPlaylistTracksDelegate;
+    private readonly Func<string, string[], string, Task<bool>> playSongWithQueueDelegate;
+    private readonly Func<string, Task<bool>> playUserPlaylistDelegate;
+    private readonly Func<string> getLastActionErrorDelegate;
+    private readonly Action<Action?>? setSessionChangedCallbackDelegate;
+    private readonly Action disposeDelegate;
     private readonly BackendLoadContext loadContext;
 
     public BackendClient(string cacheDirectory, string? pluginDirectory = null)
@@ -46,46 +47,80 @@ internal sealed class BackendClient : IDisposable
             ? pluginDirectory
             : Path.GetDirectoryName(moduleAssembly.Location);
         loadContext = new BackendLoadContext(moduleDirectory);
-        var backendAssembly = loadContext.LoadFromStream(stream);
-        var backendType = backendAssembly.GetType(
-            "BetterMusicControl.Backend.MediaBackend",
-            throwOnError: true)!;
+        try
+        {
+            var backendAssembly = loadContext.LoadFromStream(stream);
+            var backendType = backendAssembly.GetType(
+                "BetterMusicControl.Backend.MediaBackend",
+                throwOnError: true)!;
 
-        backend = Activator.CreateInstance(
-            backendType,
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-            binder: null,
-            args: [cacheDirectory],
-            culture: CultureInfo.InvariantCulture)
-            ?? throw new InvalidOperationException("Could not create the WinRT backend.");
+            backend = Activator.CreateInstance(
+                backendType,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                args: [cacheDirectory],
+                culture: CultureInfo.InvariantCulture)
+                ?? throw new InvalidOperationException("Could not create the WinRT backend.");
 
-        refreshMethod = GetRequiredMethod(backendType, "RefreshAsync", [typeof(string), typeof(string), typeof(bool), typeof(bool), typeof(CancellationToken)]);
-        controlMethod = GetRequiredMethod(backendType, "ControlAsync", [typeof(string)]);
-        seekMethod = GetRequiredMethod(backendType, "SeekAsync", [typeof(TimeSpan)]);
-        setVolumeMethod = GetRequiredMethod(backendType, "SetVolumeAsync", [typeof(float)]);
-        setMutedMethod = GetRequiredMethod(backendType, "SetMutedAsync", [typeof(bool)]);
-        setPlaybackModeMethod = GetRequiredMethod(backendType, "SetPlaybackModeAsync", [typeof(string)]);
-        getPlaylistMethod = GetRequiredMethod(backendType, "GetPlaylistAsync", [typeof(string), typeof(string)]);
-        playPlaylistItemMethod = GetRequiredMethod(backendType, "PlayPlaylistItemAsync", [typeof(string)]);
-        getUserPlaylistsMethod = GetRequiredMethod(backendType, "GetUserPlaylistsAsync", Type.EmptyTypes);
-        getUserPlaylistTracksMethod = GetRequiredMethod(backendType, "GetUserPlaylistTracksAsync", [typeof(string), typeof(string), typeof(string), typeof(string)]);
-        playSongWithQueueMethod = GetRequiredMethod(backendType, "PlaySongWithQueueAsync", [typeof(string), typeof(string[]), typeof(string)]);
-        playUserPlaylistMethod = GetRequiredMethod(backendType, "PlayUserPlaylistAsync", [typeof(string)]);
-        getLastActionErrorMethod = GetRequiredMethod(backendType, "GetLastActionError", Type.EmptyTypes);
-        disposeMethod = backendType.GetMethod("Dispose", BindingFlags.Instance | BindingFlags.Public)
-            ?? throw new MissingMethodException(backendType.FullName, "Dispose");
+            refreshDelegate = CreateDelegate<Func<string, string, bool, bool, CancellationToken, Task<string>>>(
+                backendType, "RefreshAsync", [typeof(string), typeof(string), typeof(bool), typeof(bool), typeof(CancellationToken)]);
+            controlDelegate = CreateDelegate<Func<string, Task<bool>>>(backendType, "ControlAsync", [typeof(string)]);
+            seekDelegate = CreateDelegate<Func<TimeSpan, Task<bool>>>(backendType, "SeekAsync", [typeof(TimeSpan)]);
+            setVolumeDelegate = CreateDelegate<Func<float, Task<bool>>>(backendType, "SetVolumeAsync", [typeof(float)]);
+            setMutedDelegate = CreateDelegate<Func<bool, Task<bool>>>(backendType, "SetMutedAsync", [typeof(bool)]);
+            setPlaybackModeDelegate = CreateDelegate<Func<string, Task<bool>>>(backendType, "SetPlaybackModeAsync", [typeof(string)]);
+            getPlaylistDelegate = CreateDelegate<Func<string, string, Task<string>>>(backendType, "GetPlaylistAsync", [typeof(string), typeof(string)]);
+            playPlaylistItemDelegate = CreateDelegate<Func<string, Task<bool>>>(backendType, "PlayPlaylistItemAsync", [typeof(string)]);
+            getUserPlaylistsDelegate = CreateDelegate<Func<Task<string>>>(backendType, "GetUserPlaylistsAsync", Type.EmptyTypes);
+            getUserPlaylistTracksDelegate = CreateDelegate<Func<string, string, string, string, Task<string>>>(
+                backendType, "GetUserPlaylistTracksAsync", [typeof(string), typeof(string), typeof(string), typeof(string)]);
+            playSongWithQueueDelegate = CreateDelegate<Func<string, string[], string, Task<bool>>>(
+                backendType, "PlaySongWithQueueAsync", [typeof(string), typeof(string[]), typeof(string)]);
+            playUserPlaylistDelegate = CreateDelegate<Func<string, Task<bool>>>(backendType, "PlayUserPlaylistAsync", [typeof(string)]);
+            getLastActionErrorDelegate = CreateDelegate<Func<string>>(backendType, "GetLastActionError", Type.EmptyTypes);
+            var cbMethod = backendType.GetMethod("SetSessionChangedCallback", BindingFlags.Instance | BindingFlags.Public, binder: null, types: [typeof(Action)], modifiers: null);
+            if (cbMethod is not null)
+            {
+                setSessionChangedCallbackDelegate = (Action<Action?>)cbMethod.CreateDelegate(typeof(Action<Action?>), backend);
+            }
+
+            disposeDelegate = CreateDelegate<Action>(backendType, "Dispose", Type.EmptyTypes);
+        }
+        catch
+        {
+            try
+            {
+                (backend as IDisposable)?.Dispose();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                loadContext.Unload();
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
     }
 
-    private static MethodInfo GetRequiredMethod(Type type, string name, Type[] parameterTypes) =>
-        type.GetMethod(name, BindingFlags.Instance | BindingFlags.Public, binder: null, types: parameterTypes, modifiers: null)
-        ?? throw new MissingMethodException(type.FullName, name);
+    public void SetSessionChangedCallback(Action? callback) => setSessionChangedCallbackDelegate?.Invoke(callback);
+
+    private T CreateDelegate<T>(Type type, string name, Type[] parameterTypes) where T : Delegate
+    {
+        var method = type.GetMethod(name, BindingFlags.Instance | BindingFlags.Public, binder: null, types: parameterTypes, modifiers: null)
+            ?? throw new MissingMethodException(type.FullName, name);
+        return (T)method.CreateDelegate(typeof(T), backend);
+    }
 
     public async Task<MediaSnapshot> RefreshAsync(MediaRefreshOptions options, CancellationToken token)
     {
-        var task = (Task<string>)refreshMethod.Invoke(
-            backend,
-            [options.PreferredPlayer, options.ThemeMode, options.ShowAlbumArt, options.ShowCoverBackdrop, token])!;
-        var json = await task.ConfigureAwait(false);
+        var json = await refreshDelegate(
+            options.PreferredPlayer, options.ThemeMode, options.ShowAlbumArt, options.ShowCoverBackdrop, token).ConfigureAwait(false);
         var snapshot = JsonSerializer.Deserialize<MediaSnapshot>(json, JsonOptions)
             ?? throw new InvalidOperationException("The WinRT backend returned an empty snapshot.");
         return NormalizeSnapshot(snapshot);
@@ -107,50 +142,48 @@ internal sealed class BackendClient : IDisposable
             Error = snapshot.Error ?? string.Empty,
         };
 
-    public async Task<bool> ControlAsync(MediaControlKind command)
-    {
-        var task = (Task<bool>)controlMethod.Invoke(backend, [command.ToString()])!;
-        return await task.ConfigureAwait(false);
-    }
+    public Task<bool> ControlAsync(MediaControlKind command) =>
+        controlDelegate(command.ToString());
 
     public Task<bool> SeekAsync(TimeSpan relativePosition) =>
-        (Task<bool>)seekMethod.Invoke(backend, [relativePosition])!;
+        seekDelegate(relativePosition);
 
     public Task<bool> SetVolumeAsync(float volumePercent) =>
-        (Task<bool>)setVolumeMethod.Invoke(backend, [volumePercent])!;
+        setVolumeDelegate(volumePercent);
 
     public Task<bool> SetMutedAsync(bool muted) =>
-        (Task<bool>)setMutedMethod.Invoke(backend, [muted])!;
+        setMutedDelegate(muted);
 
     public Task<bool> SetPlaybackModeAsync(string mode) =>
-        (Task<bool>)setPlaybackModeMethod.Invoke(backend, [mode])!;
+        setPlaybackModeDelegate(mode);
 
     public Task<string> GetPlaylistAsync(string currentTitle, string currentArtist) =>
-        (Task<string>)getPlaylistMethod.Invoke(backend, [currentTitle, currentArtist])!;
+        getPlaylistDelegate(currentTitle, currentArtist);
 
     public Task<bool> PlayPlaylistItemAsync(string songId) =>
-        (Task<bool>)playPlaylistItemMethod.Invoke(backend, [songId])!;
+        playPlaylistItemDelegate(songId);
 
     public Task<string> GetUserPlaylistsAsync() =>
-        (Task<string>)getUserPlaylistsMethod.Invoke(backend, null)!;
+        getUserPlaylistsDelegate();
 
     public Task<string> GetUserPlaylistTracksAsync(string playlistId, string fallbackName, string currentTitle, string currentArtist) =>
-        (Task<string>)getUserPlaylistTracksMethod.Invoke(backend, [playlistId, fallbackName, currentTitle, currentArtist])!;
+        getUserPlaylistTracksDelegate(playlistId, fallbackName, currentTitle, currentArtist);
 
     public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds, string playlistId = "") =>
-        (Task<bool>)playSongWithQueueMethod.Invoke(backend, [songId, orderedSongIds, playlistId])!;
+        playSongWithQueueDelegate(songId, orderedSongIds, playlistId);
 
     public Task<bool> PlayUserPlaylistAsync(string playlistId) =>
-        (Task<bool>)playUserPlaylistMethod.Invoke(backend, [playlistId])!;
+        playUserPlaylistDelegate(playlistId);
 
     public string GetLastActionError() =>
-        (string?)getLastActionErrorMethod.Invoke(backend, null) ?? string.Empty;
+        getLastActionErrorDelegate() ?? string.Empty;
 
     public void Dispose()
     {
         try
         {
-            disposeMethod.Invoke(backend, null);
+            setSessionChangedCallbackDelegate?.Invoke(null);
+            disposeDelegate();
         }
         catch
         {

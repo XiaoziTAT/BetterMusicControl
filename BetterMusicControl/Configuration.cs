@@ -15,6 +15,7 @@ public enum OverlayThemeStyle
     NetEaseRed = 6,
     ClaudeOjousama = 7,
     GptDragon = 8,
+    Jokebear = 9,
 }
 
 public enum OverlayLyricMode
@@ -311,6 +312,7 @@ public sealed class Configuration : IPluginConfiguration
         CoverBackdropOpacity = 0f;
         CornerRadius = 20f;
         BorderOpacity = 0.18f;
+        UseCustomAccentInPreset = false;
         CustomBackgroundColor = new Vector4(0.05f, 0.06f, 0.09f, 1f);
         CustomPrimaryTextColor = new Vector4(1f, 1f, 1f, 1f);
         CustomSecondaryTextColor = new Vector4(0.84f, 0.88f, 0.94f, 1f);
@@ -329,6 +331,7 @@ public sealed class Configuration : IPluginConfiguration
         CoverBackdropOpacity = 0.36f;
         CornerRadius = 22f;
         BorderOpacity = 0.90f;
+        UseCustomAccentInPreset = false;
         CustomBackgroundColor = new Vector4(0.11f, 0.08f, 0.09f, 1f);
         CustomPrimaryTextColor = new Vector4(0.98f, 0.96f, 0.96f, 1f);
         CustomSecondaryTextColor = new Vector4(0.75f, 0.68f, 0.70f, 1f);
@@ -389,6 +392,20 @@ public sealed class Configuration : IPluginConfiguration
         BorderOpacity = 1.0f;
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.847f, 0.906f, 0.988f, 1f);
+        TextShadow = false;
+        TextOutlineThickness = 0.0f;
+    }
+
+    public void ApplyJokebearPreset()
+    {
+        ThemeStyle = OverlayThemeStyle.Jokebear;
+        BackgroundOpacity = 0.95f;
+        ShowCoverBackdrop = false;
+        CoverBackdropOpacity = 0.08f;
+        CornerRadius = 14f;
+        BorderOpacity = 1.0f;
+        UseCustomAccentInPreset = false;
+        CustomAccentColor = new Vector4(0.949f, 0.373f, 0.545f, 1f);
         TextShadow = false;
         TextOutlineThickness = 0.0f;
     }

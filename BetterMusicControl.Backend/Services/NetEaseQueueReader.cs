@@ -16,7 +16,15 @@ namespace BetterMusicControl.Services;
 internal sealed class NetEaseQueueReader
 {
     private static readonly string[] QueueFileNames = ["playingList", "queue"];
+    private static readonly string[] QueueArrayKeys = ["curPlayingList", "list", "tracks", "songs", "items"];
     private static readonly string[] VendorFolderNames = ["Netease", "NetEase"];
+    private static readonly object FileCacheGate = new();
+    private static string cachedQueuePath = string.Empty;
+    private static long cachedQueueTicks;
+    private static long cachedQueueLength = -1;
+    private static List<PlaylistItem>? cachedQueueItems;
+    private static string cachedQueueName = string.Empty;
+    private static string cachedQueuePlaylistId = string.Empty;
 
     public PlaylistSnapshot? TryRead(string? currentTitle, string? currentArtist) =>
         TryReadWithSource(currentTitle, currentArtist, out _);
@@ -58,7 +66,7 @@ internal sealed class NetEaseQueueReader
 
                 if (root.ValueKind == JsonValueKind.Object)
                 {
-                    foreach (var key in new[] { "list", "tracks", "songs", "items" })
+                    foreach (var key in QueueArrayKeys)
                     {
                         if (root.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
                         {
@@ -71,7 +79,8 @@ internal sealed class NetEaseQueueReader
             }
             catch
             {
-                return false;
+                // Transient read/parse error on this candidate: try next candidate if any.
+                continue;
             }
         }
 
@@ -86,11 +95,19 @@ internal sealed class NetEaseQueueReader
         activePlaylistId = string.Empty;
         foreach (var path in GetCandidateFiles())
         {
-            var snapshot = TryReadFile(path, currentTitle, currentArtist, out var playlistId);
+            var snapshot = TryReadFile(path, currentTitle, currentArtist, out var playlistId, out var isConfirmedEmpty);
             if (snapshot is not null)
             {
                 activePlaylistId = playlistId;
                 return snapshot;
+            }
+
+            // If NetEase 3.x's authoritative playingList exists and cleanly parsed as empty,
+            // do not fall through to a stale legacy NetEase 2.x queue file.
+            if (isConfirmedEmpty
+                && string.Equals(Path.GetFileName(path), "playingList", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
             }
         }
 
@@ -230,18 +247,65 @@ internal sealed class NetEaseQueueReader
         string path,
         string? currentTitle,
         string? currentArtist,
-        out string activePlaylistId)
+        out string activePlaylistId,
+        out bool isConfirmedEmpty)
     {
         activePlaylistId = string.Empty;
+        isConfirmedEmpty = false;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists)
+            {
+                var initialTicks = info.LastWriteTimeUtc.Ticks;
+                var initialLength = info.Length;
+                lock (FileCacheGate)
+                {
+                    if (cachedQueueItems is not null
+                        && cachedQueueLength == initialLength
+                        && cachedQueueTicks == initialTicks
+                        && string.Equals(cachedQueuePath, path, StringComparison.OrdinalIgnoreCase))
+                    {
+                        activePlaylistId = cachedQueuePlaylistId;
+                        return new PlaylistSnapshot
+                        {
+                            Items = new List<PlaylistItem>(cachedQueueItems),
+                            CurrentIndex = FindCurrentIndex(cachedQueueItems, currentTitle, currentArtist),
+                            PlaylistName = cachedQueueName,
+                        };
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
         for (var attempt = 0; attempt < 3; attempt++)
         {
             try
             {
+                long attemptTicks = 0;
+                long attemptLength = -1;
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (info.Exists)
+                    {
+                        attemptTicks = info.LastWriteTimeUtc.Ticks;
+                        attemptLength = info.Length;
+                    }
+                }
+                catch
+                {
+                }
+
                 using var stream = new FileStream(
                     path,
                     FileMode.Open,
                     FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete);
+                var streamLength = stream.Length;
                 using var reader = new StreamReader(
                     stream,
                     Encoding.UTF8,
@@ -251,20 +315,23 @@ internal sealed class NetEaseQueueReader
                 var root = document.RootElement;
 
                 var entries = new List<JsonElement>();
+                var explicitEmptyContainer = false;
                 if (root.ValueKind == JsonValueKind.Array)
                 {
                     entries.AddRange(root.EnumerateArray());
+                    explicitEmptyContainer = entries.Count == 0;
                 }
                 else if (root.ValueKind == JsonValueKind.Object)
                 {
                     var foundArray = false;
-                    foreach (var key in new[] { "list", "tracks", "songs", "items" })
+                    foreach (var key in QueueArrayKeys)
                     {
                         if (root.TryGetProperty(key, out var array)
                             && array.ValueKind == JsonValueKind.Array)
                         {
                             entries.AddRange(array.EnumerateArray());
                             foundArray = true;
+                            explicitEmptyContainer = entries.Count == 0;
                             break;
                         }
                     }
@@ -277,6 +344,12 @@ internal sealed class NetEaseQueueReader
                 }
                 else
                 {
+                    return null;
+                }
+
+                if (explicitEmptyContainer)
+                {
+                    isConfirmedEmpty = true;
                     return null;
                 }
 
@@ -328,7 +401,11 @@ internal sealed class NetEaseQueueReader
                     }
 
                     var artists = ReadArtists(track.Value);
-                    var availability = PlaylistItemAvailability.FromNetEaseTrack(track.Value);
+                    JsonElement? outerPrivilege = entry.TryGetProperty("privilege", out var entryPriv)
+                        && entryPriv.ValueKind == JsonValueKind.Object
+                        ? entryPriv
+                        : null;
+                    var availability = PlaylistItemAvailability.FromNetEaseTrack(track.Value, outerPrivilege);
                     items.Add(new PlaylistItem(id, name, string.Join(" / ", artists))
                     {
                         IsPlayable = availability.IsPlayable,
@@ -348,6 +425,23 @@ internal sealed class NetEaseQueueReader
                 }
 
                 activePlaylistId = detectedPlaylistId;
+                if (streamLength > 0 && attemptLength == streamLength)
+                {
+                    lock (FileCacheGate)
+                    {
+                        var samePath = string.Equals(cachedQueuePath, path, StringComparison.OrdinalIgnoreCase);
+                        if (!samePath || attemptTicks >= cachedQueueTicks)
+                        {
+                            cachedQueuePath = path;
+                            cachedQueueTicks = attemptTicks;
+                            cachedQueueLength = streamLength;
+                            cachedQueueItems = new List<PlaylistItem>(items);
+                            cachedQueueName = playlistName;
+                            cachedQueuePlaylistId = detectedPlaylistId;
+                        }
+                    }
+                }
+
                 return new PlaylistSnapshot
                 {
                     Items = items,
@@ -399,24 +493,34 @@ internal sealed class NetEaseQueueReader
             }
         }
 
-        // Alternate/web format: "/playlist?id=12726911471"
+        // Alternate/web format: "/playlist?id=12726911471" or "/playlist?userid=999&id=12726911471"
         if (trimmed.Contains("playlist", StringComparison.OrdinalIgnoreCase))
         {
-            const string queryMarker = "id=";
-            var qIdx = trimmed.IndexOf(queryMarker, StringComparison.OrdinalIgnoreCase);
-            if (qIdx >= 0)
+            var searchFrom = 0;
+            while (searchFrom < trimmed.Length)
             {
-                var start = qIdx + queryMarker.Length;
-                var end = start;
-                while (end < trimmed.Length && char.IsAsciiDigit(trimmed[end]))
+                var qIdx = trimmed.IndexOf("id=", searchFrom, StringComparison.OrdinalIgnoreCase);
+                if (qIdx < 0)
                 {
-                    end++;
+                    break;
                 }
 
-                if (end > start)
+                if (qIdx > 0 && trimmed[qIdx - 1] is '?' or '&')
                 {
-                    return trimmed[start..end];
+                    var start = qIdx + 3;
+                    var end = start;
+                    while (end < trimmed.Length && char.IsAsciiDigit(trimmed[end]))
+                    {
+                        end++;
+                    }
+
+                    if (end > start)
+                    {
+                        return trimmed[start..end];
+                    }
                 }
+
+                searchFrom = qIdx + 3;
             }
         }
 

@@ -17,6 +17,7 @@ public sealed class RefreshPump
     private Task? stopTask;
     private int started;
     private int stopped;
+    private int wakeSignaled;
     private int refreshCount;
 
     public RefreshPump(Func<CancellationToken, Task> refresh, Func<int> intervalMilliseconds)
@@ -55,13 +56,17 @@ public sealed class RefreshPump
             return;
         }
 
+        if (Interlocked.Exchange(ref wakeSignaled, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
             wake.Release();
         }
         catch (SemaphoreFullException)
         {
-            // A wake-up is already pending. Several requests coalesce into one.
         }
         catch (ObjectDisposedException)
         {
@@ -136,6 +141,7 @@ public sealed class RefreshPump
             try
             {
                 await wake.WaitAsync(TimeSpan.FromMilliseconds(delay), token).ConfigureAwait(false);
+                Interlocked.Exchange(ref wakeSignaled, 0);
             }
             catch (OperationCanceledException)
             {

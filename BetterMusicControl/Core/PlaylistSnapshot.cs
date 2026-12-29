@@ -16,28 +16,42 @@ public sealed record PlaylistItem(string Id, string Title, string Artist)
 
 public static class PlaylistItemAvailability
 {
-    public static (bool? IsPlayable, string Reason) FromNetEaseTrack(JsonElement track)
+    public static (bool? IsPlayable, string Reason) FromNetEaseTrack(JsonElement track, JsonElement? fallbackPrivilege = null)
     {
-        if (track.ValueKind != JsonValueKind.Object
-            || !track.TryGetProperty("privilege", out var privilege)
-            || privilege.ValueKind != JsonValueKind.Object)
+        JsonElement privilege = default;
+        var hasPrivilege = track.ValueKind == JsonValueKind.Object
+            && track.TryGetProperty("privilege", out privilege)
+            && privilege.ValueKind == JsonValueKind.Object;
+        if (!hasPrivilege
+            && fallbackPrivilege is { ValueKind: JsonValueKind.Object } outerPriv)
+        {
+            privilege = outerPriv;
+            hasPrivilege = true;
+        }
+
+        if (!hasPrivilege)
         {
             return (null, string.Empty);
         }
 
-        var status = ReadInt(privilege, "st");
-        if (status is >= 0 or null)
+        var status = ReadInt(privilege, "status") ?? ReadInt(privilege, "st");
+        if (status is < 0)
         {
-            return (true, string.Empty);
+            var reason = status switch
+            {
+                -200 => "无版权或无音源",
+                -110 => "歌曲暂不可用",
+                _ => "网易云返回歌曲不可用",
+            };
+            return (false, reason);
         }
 
-        var reason = status switch
-        {
-            -200 => "无版权或无音源",
-            -110 => "歌曲暂不可用",
-            _ => "网易云返回歌曲不可用",
-        };
-        return (false, reason);
+        // Note: unauthenticated public NetEase API calls (api/v6/playlist/detail,
+        // api/v3/song/detail) return pl=0/dl=0/fl=0 with st=0 and fee=1/4 for
+        // VIP/paid-album tracks even when the desktop client is logged in as VIP/SVIP.
+        // Only treat status < 0 as definitively unavailable so VIP/paid/cloud tracks
+        // remain clickable and let the logged-in desktop client resolve entitlement.
+        return (true, string.Empty);
     }
 
     private static int? ReadInt(JsonElement element, string propertyName)

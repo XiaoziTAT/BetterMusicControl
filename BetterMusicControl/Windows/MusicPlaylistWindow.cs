@@ -16,16 +16,54 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
     private const float MaxSidebarLogicalWidth = 360f;
     private const float MinRightLogicalWidth = 220f;
 
+    private static readonly string[] CachedRowNumbers = Enumerable.Range(1, 512).Select(static n => n.ToString()).ToArray();
+
+    private readonly record struct RowAnimKey(int Index, string Id);
+    private readonly record struct SidebarAnimKey(bool IsCreated, int Index, string Id);
+
     private readonly Plugin plugin;
-    private readonly Dictionary<string, float> rowHoverAnims = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, float> rowSelectAnims = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, float> sidebarHoverAnims = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, float> sidebarSelectAnims = new(StringComparer.Ordinal);
+    private readonly Dictionary<RowAnimKey, float> rowHoverAnims = [];
+    private readonly Dictionary<RowAnimKey, float> rowSelectAnims = [];
+    private readonly Dictionary<SidebarAnimKey, float> sidebarHoverAnims = [];
+    private readonly Dictionary<SidebarAnimKey, float> sidebarSelectAnims = [];
     private readonly Dictionary<string, ISharedImmediateTexture> playlistCoverTextures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> missingCoverRetryAt = new(StringComparer.OrdinalIgnoreCase);
+
+    private float currentQueueHoverAnim;
+    private float currentQueueSelectAnim;
+    private float frameViewportHeight = 1080f;
+    private string frameResolvedFontPath = string.Empty;
+    private int cachedCreatedCount = -1;
+    private string cachedCreatedHeader = "创建的歌单  0";
+    private int cachedSubscribedCount = -1;
+    private string cachedSubscribedHeader = "收藏的歌单  0";
 
     private bool stylePushed;
     private IDisposable? preDrawFontScope;
+    private IFontHandle? preDrawFontHandle;
     private bool applySize = true;
+    private int cachedMetricsAtlasVersion = -1;
+    private float cachedMetricsGlobalScale = -1f;
+    private float cachedMetricsUiScale = -1f;
+    private OverlayFontSource cachedMetricsFontSource = (OverlayFontSource)(-1);
+    private int cachedMetricsHeaderReqPx = -1;
+    private int cachedMetricsTitleReqPx = -1;
+    private int cachedMetricsSubReqPx = -1;
+    private float cachedHeaderTitleH;
+    private float cachedBodyFontH;
+    private float cachedSmallFontH;
+    private float cachedLocateTextW;
+    private float cachedPlayAllTextW;
+    private float cachedUnavailableTextW;
+    private float cachedIdxColW;
+    private readonly Dictionary<string, Vector2> cachedSubTextSizes = [];
+    private bool cachedSubBusy;
+    private bool cachedSubLoading;
+    private bool cachedSubBrowsing;
+    private string cachedSubError = string.Empty;
+    private string? cachedSubPlaylistName;
+    private int cachedSubCount = -1;
+    private string cachedSubtitleText = string.Empty;
     private bool applyPendingPos;
     private Vector2 pendingAnchorPos;
     private Vector2 pendingAnchorSize;
@@ -65,6 +103,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
     private float lastAppliedUiScale = -1f;
     private OverlayThemeStyle lastAppliedTheme = OverlayThemeStyle.Light;
     private bool lastAppliedHasSidebar;
+    private bool lastAppliedSidebarMinOpen;
     private string cachedBackdropPath = string.Empty;
     private bool cachedBackdropExists;
     private ISharedImmediateTexture? cachedBackdropTexture;
@@ -78,6 +117,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
     private bool IsDeepSeekWhale => plugin.Config.ThemeStyle == OverlayThemeStyle.DeepSeekWhale;
     private bool IsClaude => plugin.Config.ThemeStyle == OverlayThemeStyle.ClaudeOjousama;
     private bool IsGpt => plugin.Config.ThemeStyle == OverlayThemeStyle.GptDragon;
+    private bool IsJokebear => plugin.Config.ThemeStyle == OverlayThemeStyle.Jokebear;
     private bool IsCustomTheme => plugin.Config.ThemeStyle is OverlayThemeStyle.Custom
         or OverlayThemeStyle.TransparentLyric
         or OverlayThemeStyle.NetEaseRed;
@@ -85,25 +125,28 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         || IsDeepSeekWhale
         || IsGpt
         || (IsCustomTheme && IsDarkSurface(plugin.Config.CustomBackgroundColor));
-    private Vector4 AccentColor => IsGpt
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GptSkinAssets.PlatinumSilver)
-        : IsClaude
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ClaudeSkinAssets.Coral)
-        : IsGeminiAnime
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GeminiSkinAssets.RoyalViolet)
-        : (IsDeepSeekWhale
-            ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : DeepSeekSkinAssets.GlacierAqua)
-            : ((IsCustomTheme || plugin.Config.UseCustomAccentInPreset)
-                ? plugin.Config.CustomAccentColor
-                : OverlayColorPresets.DefaultAccent));
-    private Vector4 InkColor => IsGpt ? GptSkinAssets.MirrorSilver : IsClaude ? ClaudeSkinAssets.Cocoa : IsGeminiAnime
+    private static readonly Vector4 NetEaseRedDefaultAccent = new(0.92f, 0.23f, 0.25f, 1f);
+
+    private Vector4 AccentColor => plugin.Config.ThemeStyle switch
+    {
+        OverlayThemeStyle.Jokebear => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : JokebearSkinAssets.BlushCoral,
+        OverlayThemeStyle.GptDragon => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GptSkinAssets.PlatinumSilver,
+        OverlayThemeStyle.ClaudeOjousama => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ClaudeSkinAssets.Coral,
+        OverlayThemeStyle.GeminiAnime => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GeminiSkinAssets.RoyalViolet,
+        OverlayThemeStyle.DeepSeekWhale => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : DeepSeekSkinAssets.GlacierAqua,
+        OverlayThemeStyle.NetEaseRed => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : NetEaseRedDefaultAccent,
+        OverlayThemeStyle.TransparentLyric => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : OverlayColorPresets.DefaultAccent,
+        OverlayThemeStyle.Custom => plugin.Config.CustomAccentColor,
+        _ => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : OverlayColorPresets.DefaultAccent,
+    };
+    private Vector4 InkColor => IsJokebear ? JokebearSkinAssets.InkBlack : IsGpt ? GptSkinAssets.MirrorSilver : IsClaude ? ClaudeSkinAssets.Cocoa : IsGeminiAnime
         ? GeminiSkinAssets.DeepIndigo
         : (IsDeepSeekWhale
             ? DeepSeekSkinAssets.FoamWhite
             : (IsCustomTheme
                 ? plugin.Config.CustomPrimaryTextColor
                 : (IsDark ? OverlayColorPresets.DarkInk : OverlayColorPresets.LightInk)));
-    private Vector4 MutedColor => IsGpt ? GptSkinAssets.SilverMist : IsClaude ? ClaudeSkinAssets.Mocha : IsGeminiAnime
+    private Vector4 MutedColor => IsJokebear ? JokebearSkinAssets.PencilGray : IsGpt ? GptSkinAssets.SilverMist : IsClaude ? ClaudeSkinAssets.Mocha : IsGeminiAnime
         ? GeminiSkinAssets.DustyViolet
         : (IsDeepSeekWhale
             ? DeepSeekSkinAssets.IceMist
@@ -120,6 +163,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         OverlayThemeStyle.DeepSeekWhale => (6f * scale, 0f, 6f * scale),
         OverlayThemeStyle.ClaudeOjousama => (6f * scale, 0f, 6f * scale),
         OverlayThemeStyle.GptDragon => (6f * scale, 0f, 6f * scale),
+        OverlayThemeStyle.Jokebear => (8f * scale, 0f, 8f * scale),
         _ => (0f, 0f, 0f),
     };
 
@@ -129,6 +173,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         OverlayThemeStyle.DeepSeekWhale => 66f * scale,
         OverlayThemeStyle.ClaudeOjousama => 70f * scale,
         OverlayThemeStyle.GptDragon => 112f * scale,
+        OverlayThemeStyle.Jokebear => 74f * scale,
         _ => 0f,
     };
 
@@ -212,7 +257,9 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var scale = plugin.LayoutScale;
         ApplyConstraints();
         ApplyWindowSizeAndPositionBeforeBegin(scale);
-        preDrawFontScope = PushFont(plugin.FontManager.SmallFont);
+        var baseFont = plugin.FontManager.PlaylistSubFont ?? plugin.FontManager.SmallFont;
+        preDrawFontHandle = baseFont is { Available: true } ? baseFont : null;
+        preDrawFontScope = PushFont(preDrawFontHandle);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, Math.Clamp(plugin.Config.CornerRadius, 8f, 26f) * scale);
         // Hide ImGui's font-scale-dependent native grip; we render a crisp scale-locked grip in Draw().
@@ -233,6 +280,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
         preDrawFontScope?.Dispose();
         preDrawFontScope = null;
+        preDrawFontHandle = null;
     }
 
     public override void OnClose()
@@ -262,6 +310,10 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         lastDrawnFrame = ImGui.GetFrameCount();
         var config = plugin.Config;
         var scale = plugin.LayoutScale;
+        frameViewportHeight = ImGui.GetMainViewport().Size.Y;
+        frameResolvedFontPath = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis
+            ? plugin.VectorTextCache.ResolveFontPath(config)
+            : string.Empty;
         ImGui.SetWindowFontScale(config.FontSource == OverlayFontSource.GameAxis
             ? 1f / MathF.Max(ImGuiHelpers.GlobalScale, 0.01f)
             : 1f);
@@ -289,7 +341,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         DrawContent(animatedCardPos, cardSize, scale, deltaTime);
         DrawScaleLockedResizeGrip(winPos + new Vector2(0f, openLiftY), winSize, scale);
 
-        if (IsGeminiAnime || IsDeepSeekWhale || IsClaude || IsGpt)
+        if (IsGeminiAnime || IsDeepSeekWhale || IsClaude || IsGpt || IsJokebear)
         {
             var draw = rootDraw;
             var time = (float)ImGui.GetTime();
@@ -351,6 +403,16 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                         time,
                         plugin.Current.HasSession && plugin.Current.IsPlaying);
                 }
+                else if (IsJokebear)
+                {
+                    plugin.JokebearAssets.DrawPlaylistBears(
+                        draw,
+                        animatedCardPos,
+                        cardSize,
+                        scale,
+                        time,
+                        plugin.Current.HasSession && plugin.Current.IsPlaying);
+                }
             }
             finally
             {
@@ -367,8 +429,8 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         {
             var leftNow = IsVirtualKeyDown(VkLButton);
             var rightNow = IsVirtualKeyDown(VkRButton);
-            var hwClicked = IsCurrentProcessForeground()
-                && ((leftNow && !prevLeftMouseDown) || (rightNow && !prevRightMouseDown));
+            var hwEdge = (leftNow && !prevLeftMouseDown) || (rightNow && !prevRightMouseDown);
+            var hwClicked = hwEdge && IsCurrentProcessForeground();
             prevLeftMouseDown = leftNow;
             prevRightMouseDown = rightNow;
 
@@ -387,15 +449,17 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 var mouse = ImGui.GetIO().MousePos;
                 if (float.IsFinite(mouse.X) && float.IsFinite(mouse.Y) && mouse.X > -1e5f && mouse.Y > -1e5f)
                 {
+                    var insideWindow = mouse.X >= winPos.X - 4f && mouse.X <= winPos.X + winSize.X + 4f
+                        && mouse.Y >= winPos.Y - 4f && mouse.Y <= winPos.Y + winSize.Y + 4f;
                     var insideCard = mouse.X >= cardPos.X && mouse.X <= cardPos.X + cardSize.X
                         && mouse.Y >= cardPos.Y && mouse.Y <= cardPos.Y + cardSize.Y;
-                    // Also allow clicking the bottom-right resize grip without closing the playlist.
+                    // Also allow clicking the bottom-right resize grip and themed outer resize borders without closing.
                     var gripMargin = 18f * scale;
                     var insideGrip = mouse.X >= winPos.X + winSize.X - gripMargin && mouse.X <= winPos.X + winSize.X + 2f
                         && mouse.Y >= winPos.Y + winSize.Y - gripMargin && mouse.Y <= winPos.Y + winSize.Y + 2f;
                     var insideOverlay = plugin.OverlayWindow.ContainsScreenPoint(mouse);
                     var insideConfig = plugin.ConfigWindow.ContainsScreenPoint(mouse);
-                    if (!insideCard && !insideGrip && !insideOverlay && !insideConfig)
+                    if (!insideWindow && !insideCard && !insideGrip && !insideOverlay && !insideConfig)
                     {
                         plugin.ClosePlaylistPanel();
                         return;
@@ -425,10 +489,12 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var uiScale = plugin.LayoutScale;
         var theme = plugin.Config.ThemeStyle;
         var hasSidebar = HasSidebar;
+        var sidebarMinOpen = hasSidebar && plugin.Config.PlaylistSidebarOpen && sidebarAnim >= 0.99f;
         if (MathF.Abs(constraintScale - lastAppliedConstraintScale) < 0.0001f
             && MathF.Abs(uiScale - lastAppliedUiScale) < 0.0001f
             && theme == lastAppliedTheme
-            && hasSidebar == lastAppliedHasSidebar)
+            && hasSidebar == lastAppliedHasSidebar
+            && sidebarMinOpen == lastAppliedSidebarMinOpen)
         {
             return;
         }
@@ -437,12 +503,14 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         lastAppliedUiScale = uiScale;
         lastAppliedTheme = theme;
         lastAppliedHasSidebar = hasSidebar;
+        lastAppliedSidebarMinOpen = sidebarMinOpen;
         var (padSide, padTop, padBot) = GetOverflowPadding(uiScale);
         var extra = new Vector2(padSide * 2f, padTop + padBot);
+        var minSidebarW = sidebarMinOpen ? MinSidebarLogicalWidth * uiScale : 0f;
         var maxExtraW = hasSidebar ? MaxSidebarLogicalWidth * uiScale : 0f;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = (new Vector2(MinRightLogicalWidth * uiScale, 200f * uiScale) + extra) / constraintScale,
+            MinimumSize = (new Vector2(MinRightLogicalWidth * uiScale + minSidebarW, 200f * uiScale) + extra) / constraintScale,
             MaximumSize = (new Vector2(720f * uiScale + maxExtraW, 760f * uiScale) + extra) / constraintScale,
         };
     }
@@ -651,6 +719,24 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return;
         }
 
+        if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleWindowCard(
+                draw,
+                pos,
+                size,
+                radius,
+                MathF.Max(config.BackgroundOpacity, 0.92f),
+                MathF.Max(config.BorderOpacity, 0.85f),
+                scale,
+                hoverEased: 0.25f,
+                time: (float)ImGui.GetTime(),
+                activity: plugin.Current.HasSession && plugin.Current.IsPlaying ? 1f : 0.2f,
+                isPlaylist: true,
+                dotGridTexture: plugin.JokebearAssets.GetDotGridTexture());
+            return;
+        }
+
         if (IsGpt)
         {
             GptSkinAssets.DrawSilverArcaneCard(
@@ -664,7 +750,8 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 hoverEased: 0.25f,
                 time: (float)ImGui.GetTime(),
                 activity: plugin.Current.HasSession && plugin.Current.IsPlaying ? 1f : 0.2f,
-                isPlaylist: true);
+                isPlaylist: true,
+                magicCircleTexture: plugin.GptAssets.GetMagicCircleTexture());
             return;
         }
 
@@ -736,29 +823,71 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var titleFont = plugin.FontManager.PlaylistTitleFont ?? plugin.FontManager.BodyFont;
         var subFont = plugin.FontManager.PlaylistSubFont ?? plugin.FontManager.SmallFont;
 
-        float headerTitleH, bodyFontH, smallFontH;
-        using (PushFont(headerFont))
+        var atlasVersion = plugin.FontManager.AtlasVersion;
+        var globalScale = ImGuiHelpers.GlobalScale;
+        var fontSource = plugin.Config.FontSource;
+        var headerReqPx = plugin.FontManager.PlaylistHeaderSizePx;
+        var titleReqPx = plugin.FontManager.PlaylistTitleSizePx;
+        var subReqPx = plugin.FontManager.PlaylistSubSizePx;
+        if (cachedMetricsAtlasVersion != atlasVersion
+            || MathF.Abs(cachedMetricsGlobalScale - globalScale) > 0.0005f
+            || MathF.Abs(cachedMetricsUiScale - scale) > 0.0005f
+            || cachedMetricsFontSource != fontSource
+            || cachedMetricsHeaderReqPx != headerReqPx
+            || cachedMetricsTitleReqPx != titleReqPx
+            || cachedMetricsSubReqPx != subReqPx)
         {
-            headerTitleH = headerFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.PlaylistHeaderSizePx;
+            var allReady = headerFont is { Available: true } && titleFont is { Available: true } && subFont is { Available: true };
+            if (fontSource == OverlayFontSource.GameAxis)
+            {
+                using (PushFontIfDifferent(headerFont))
+                {
+                    cachedHeaderTitleH = headerFont is { Available: true } ? ImGui.GetFontSize() : headerReqPx;
+                }
+
+                using (PushFontIfDifferent(titleFont))
+                {
+                    cachedBodyFontH = titleFont is { Available: true } ? ImGui.GetFontSize() : titleReqPx;
+                }
+            }
+            else
+            {
+                cachedHeaderTitleH = headerReqPx;
+                cachedBodyFontH = titleReqPx;
+            }
+
+            using (PushFontIfDifferent(subFont))
+            {
+                cachedSmallFontH = subFont is { Available: true } ? ImGui.GetFontSize() : subReqPx;
+                var subScale = cachedSmallFontH / MathF.Max(1f, ImGui.GetFontSize());
+                cachedLocateTextW = ImGui.CalcTextSize("定位当前").X * subScale;
+                cachedPlayAllTextW = ImGui.CalcTextSize("播放全部").X * subScale;
+                cachedUnavailableTextW = ImGui.CalcTextSize("不可播放").X * subScale;
+                cachedIdxColW = MathF.Max(28f * scale, ImGui.CalcTextSize("9999").X * subScale + 12f * scale);
+                cachedSubTextSizes.Clear();
+            }
+
+            if (allReady)
+            {
+                cachedMetricsAtlasVersion = atlasVersion;
+                cachedMetricsGlobalScale = globalScale;
+                cachedMetricsUiScale = scale;
+                cachedMetricsFontSource = fontSource;
+                cachedMetricsHeaderReqPx = headerReqPx;
+                cachedMetricsTitleReqPx = titleReqPx;
+                cachedMetricsSubReqPx = subReqPx;
+            }
         }
 
-        using (PushFont(titleFont))
-        {
-            bodyFontH = titleFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.PlaylistTitleSizePx;
-        }
-
-        float locateTextW, playAllTextW, idxColW;
-        using (PushFont(subFont))
-        {
-            smallFontH = subFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.PlaylistSubSizePx;
-            var subScale = smallFontH / MathF.Max(1f, ImGui.GetFontSize());
-            locateTextW = ImGui.CalcTextSize("定位当前").X * subScale;
-            playAllTextW = ImGui.CalcTextSize("播放全部").X * subScale;
-            idxColW = MathF.Max(28f * scale, ImGui.CalcTextSize("9999").X * subScale + 12f * scale);
-        }
+        var headerTitleH = cachedHeaderTitleH;
+        var bodyFontH = cachedBodyFontH;
+        var smallFontH = cachedSmallFontH;
+        var locateTextW = cachedLocateTextW;
+        var playAllTextW = cachedPlayAllTextW;
+        var idxColW = cachedIdxColW;
 
         var headerGap = MathF.Max(4f * scale, smallFontH * 0.28f);
-        var headerTopPad = MathF.Max(9f * scale, headerTitleH * 0.36f);
+        var headerTopPad = MathF.Max(9f * scale, headerTitleH * 0.36f) + (IsJokebear ? 16f * scale : 0f);
         var headerBottomPad = MathF.Max(9f * scale, smallFontH * 0.50f);
         var headerHeight = MathF.Max(48f * scale, headerTopPad + headerTitleH + headerGap + smallFontH + headerBottomPad);
 
@@ -944,7 +1073,6 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var headerTitleText = browsingUserPlaylist && !string.IsNullOrWhiteSpace(plugin.SelectedUserPlaylistName)
             ? plugin.SelectedUserPlaylistName
             : "播放列表";
-        using (PushFont(headerFont))
         {
             var fSize = headerTitleH;
             var titleMaxX = MathF.Max(titleLeft + 10f, dragRight - 4f * scale);
@@ -953,7 +1081,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             {
                 DrawCrispText(
                     draw,
-                    ImGui.GetFont(),
+                    headerFont,
                     fSize,
                     new Vector2(titleLeft, titleTop),
                     ImGui.GetColorU32(InkColor),
@@ -967,68 +1095,80 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             }
         }
 
-        var subtitle = plugin.PlaylistBusy
-            ? "正在切换歌曲…"
-            : plugin.PlaylistLoading
-                ? (browsingUserPlaylist ? "正在加载歌单歌曲…" : "正在读取播放列表…")
-                : !string.IsNullOrWhiteSpace(plugin.PlaylistError)
-                    ? plugin.PlaylistError
-                    : playlist is null
-                        ? string.Empty
-                        : browsingUserPlaylist
-                            ? $"共 {playlist.Items.Count} 首 · 点击歌曲播放"
-                            : string.IsNullOrWhiteSpace(playlist.PlaylistName)
-                                ? $"共 {playlist.Items.Count} 首"
-                                : $"{playlist.PlaylistName} · {playlist.Items.Count} 首";
+        var curSubBusy = plugin.PlaylistBusy;
+        var curSubLoading = plugin.PlaylistLoading;
+        var curSubError = plugin.PlaylistError ?? string.Empty;
+        var curSubName = playlist?.PlaylistName;
+        var curSubCount = playlist?.Items.Count ?? -1;
+        if (curSubBusy != cachedSubBusy
+            || curSubLoading != cachedSubLoading
+            || browsingUserPlaylist != cachedSubBrowsing
+            || curSubCount != cachedSubCount
+            || !string.Equals(curSubError, cachedSubError, StringComparison.Ordinal)
+            || !string.Equals(curSubName, cachedSubPlaylistName, StringComparison.Ordinal))
+        {
+            cachedSubBusy = curSubBusy;
+            cachedSubLoading = curSubLoading;
+            cachedSubBrowsing = browsingUserPlaylist;
+            cachedSubError = curSubError;
+            cachedSubPlaylistName = curSubName;
+            cachedSubCount = curSubCount;
+            cachedSubtitleText = curSubBusy
+                ? "正在切换歌曲…"
+                : curSubLoading
+                    ? (browsingUserPlaylist ? "正在加载歌单歌曲…" : "正在读取播放列表…")
+                    : !string.IsNullOrWhiteSpace(curSubError)
+                        ? curSubError
+                        : playlist is null
+                            ? string.Empty
+                            : browsingUserPlaylist
+                                ? $"共 {curSubCount} 首 · 点击歌曲播放"
+                                : string.IsNullOrWhiteSpace(curSubName)
+                                    ? $"共 {curSubCount} 首"
+                                    : $"{curSubName} · {curSubCount} 首";
+        }
+
+        var subtitle = cachedSubtitleText;
         if (!string.IsNullOrWhiteSpace(subtitle))
         {
             var subColor = !plugin.PlaylistBusy && !plugin.PlaylistLoading && !string.IsNullOrWhiteSpace(plugin.PlaylistError)
                 ? new Vector4(0.92f, 0.36f, 0.30f, 1f)
                 : MutedColor;
-            using (PushFont(subFont))
-            {
-                var fSize = smallFontH;
-                var subMaxX = MathF.Max(left + 10f, dragRight - 4f * scale);
-                var subTop = titleBottom + headerGap;
-                draw.PushClipRect(new Vector2(left, subTop - 3f), new Vector2(subMaxX, subTop + fSize + 6f), true);
-                try
-                {
-                    DrawCrispText(
-                        draw,
-                        ImGui.GetFont(),
-                        fSize,
-                        new Vector2(left, subTop),
-                        ImGui.GetColorU32(subColor),
-                        subtitle,
-                        fadeClipRightX: subMaxX);
-                }
-                finally
-                {
-                    draw.PopClipRect();
-                }
-            }
+            var fSize = smallFontH;
+            var subMaxX = MathF.Max(left + 10f, dragRight - 4f * scale);
+            var subTop = titleBottom + headerGap;
+            DrawCrispText(
+                draw,
+                subFont,
+                fSize,
+                new Vector2(left, subTop),
+                ColorPack.Rgba(subColor),
+                subtitle,
+                fadeClipRightX: subMaxX);
         }
 
         // Play-all button (when browsing a user playlist) OR Locate current track button (when viewing live playback queue)
         if (hasPlayAll)
         {
             ImGui.SetCursorScreenPos(actionPillPos);
-            bool playAllClicked;
-            using (ImRaii.Disabled(plugin.PlaylistBusy))
+            var playAllDisabled = plugin.PlaylistBusy;
+            if (playAllDisabled)
             {
-                playAllClicked = ImGui.InvisibleButton("##PlaylistPlayAll", new Vector2(actionPillWidth, actionPillHeight));
+                ImGui.BeginDisabled();
+            }
+
+            var playAllClicked = ImGui.InvisibleButton("##PlaylistPlayAll", new Vector2(actionPillWidth, actionPillHeight));
+            if (playAllDisabled)
+            {
+                ImGui.EndDisabled();
             }
 
             var playAllHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             playAllHoverAnim = ExpApproach(playAllHoverAnim, playAllHovered ? 1f : 0f, 18f, deltaTime);
 
             var accent = AccentColor;
-            var pillBg = new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.22f : 0.14f) + playAllHoverAnim * 0.16f);
-            draw.AddRectFilled(actionPillPos, actionPillPos + new Vector2(actionPillWidth, actionPillHeight), ImGui.GetColorU32(pillBg), actionPillHeight * 0.5f);
-            using (PushFont(subFont))
-            {
-                DrawCrispCenteredText(draw, ImGui.GetFont(), smallFontH, actionPillPos, new Vector2(actionPillWidth, actionPillHeight), ImGui.GetColorU32(accent), "播放全部", bold: true);
-            }
+            draw.AddRectFilled(actionPillPos, actionPillPos + new Vector2(actionPillWidth, actionPillHeight), ColorPack.Rgba(accent, (IsDark ? 0.22f : 0.14f) + playAllHoverAnim * 0.16f), actionPillHeight * 0.5f);
+            DrawCrispCenteredText(draw, subFont, smallFontH, actionPillPos, new Vector2(actionPillWidth, actionPillHeight), ColorPack.Rgba(accent), "播放全部", bold: true);
 
             if (playAllClicked)
             {
@@ -1045,10 +1185,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             var accent = AccentColor;
             var pillBg = new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.18f : 0.12f) + locateHoverAnim * 0.14f);
             draw.AddRectFilled(actionPillPos, actionPillPos + new Vector2(actionPillWidth, actionPillHeight), ImGui.GetColorU32(pillBg), actionPillHeight * 0.5f);
-            using (PushFont(subFont))
-            {
-                DrawCrispCenteredText(draw, ImGui.GetFont(), smallFontH, actionPillPos, new Vector2(actionPillWidth, actionPillHeight), ImGui.GetColorU32(accent), "定位当前", bold: true);
-            }
+            DrawCrispCenteredText(draw, subFont, smallFontH, actionPillPos, new Vector2(actionPillWidth, actionPillHeight), ImGui.GetColorU32(accent), "定位当前", bold: true);
 
             if (locateClicked)
             {
@@ -1080,7 +1217,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             plugin.Config,
             IsDark,
             MathF.Round(plugin.Config.PrimaryFontSize * scale),
-            ImGui.GetMainViewport().Size.Y).IconSharpness;
+            frameViewportHeight).IconSharpness;
         plugin.IconAtlas.TryDraw(
             draw,
             HdIcon.Close,
@@ -1119,10 +1256,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             draw.PushClipRect(new Vector2(rowLeft, listTop), new Vector2(right, MathF.Max(listTop + 1f, listBottom)), true);
             try
             {
-                using (PushFont(titleFont))
-                {
-                    DrawCrispText(draw, ImGui.GetFont(), bodyFontH, new Vector2(rowLeft + 2f * scale, listTop + 6f * scale), ImGui.GetColorU32(MutedColor), message);
-                }
+                DrawCrispText(draw, titleFont, bodyFontH, new Vector2(rowLeft + 2f * scale, listTop + 6f * scale), ImGui.GetColorU32(MutedColor), message);
             }
             finally
             {
@@ -1206,6 +1340,13 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var lastIndex = Math.Clamp((int)MathF.Ceiling((playlistScrollVisualPx + listHeight2) / rowHeight2), firstIndex, items.Count - 1);
 
         var accentCol = AccentColor;
+        var accentColU32 = ColorPack.Rgba(accentCol);
+        var inkColU32 = ColorPack.Rgba(InkColor);
+        var mutedColU32 = ColorPack.Rgba(MutedColor);
+        var mutedIdxColU32 = ColorPack.Rgba(MutedColor, 0.72f);
+        var unavailableColU32 = ColorPack.Rgba(0.92f, 0.34f, 0.30f, 1f);
+        var playlistBusy = plugin.PlaylistBusy;
+        var darkList = IsDark;
         draw.PushClipRect(new Vector2(rowLeft, listTop), new Vector2(rowRight, listBottom), true);
         try
         {
@@ -1228,7 +1369,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 var itemArtist = item.Artist ?? string.Empty;
                 var rowMin = new Vector2(rowLeft, rowTop);
                 var rowMax = new Vector2(rowRight, rowTop + rowCardHeight);
-                var rowKey = $"{index}:{itemId}";
+                var rowKey = new RowAnimKey(index, itemId);
                 var isCurrent = index == playlist.CurrentIndex;
 
                 // Clamp interactive button hitbox strictly to the visible viewport so partially
@@ -1239,14 +1380,25 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 if (hitBot > hitTop + 1f)
                 {
                     ImGui.SetCursorScreenPos(new Vector2(rowMin.X, hitTop));
-                    using (ImRaii.Disabled(plugin.PlaylistBusy))
+                    ImGui.PushID(index);
+                    var rowDisabled = playlistBusy || item.IsPlayable == false;
+                    if (rowDisabled)
                     {
-                        if (ImGui.InvisibleButton($"##DetachedPlaylistRow_{index}", new Vector2(MathF.Max(1f, rowMax.X - rowMin.X), hitBot - hitTop)))
-                        {
-                            _ = plugin.PlayPlaylistItemAsync(itemId);
-                        }
+                        ImGui.BeginDisabled();
                     }
 
+                    if (ImGui.InvisibleButton("##DetachedPlaylistRow", new Vector2(MathF.Max(1f, rowMax.X - rowMin.X), hitBot - hitTop))
+                        && item.IsPlayable != false)
+                    {
+                        _ = plugin.PlayPlaylistItemAsync(itemId);
+                    }
+
+                    if (rowDisabled)
+                    {
+                        ImGui.EndDisabled();
+                    }
+
+                    ImGui.PopID();
                     hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
                 }
 
@@ -1263,16 +1415,16 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                     draw.AddRectFilled(
                         rowMin,
                         rowMax,
-                        ImGui.GetColorU32(new Vector4(accentCol.X, accentCol.Y, accentCol.Z, ((IsDark ? 0.22f : 0.14f) + hoverAmt * 0.06f) * selectAmt)),
+                        ColorPack.Rgba(accentCol, ((darkList ? 0.22f : 0.14f) + hoverAmt * 0.06f) * selectAmt),
                         9f * scale);
                 }
 
                 if (hoverAmt > 0.01f && selectAmt < 0.99f)
                 {
-                    var hoverBg = IsDark
-                        ? new Vector4(1f, 1f, 1f, 0.08f * hoverAmt * (1f - selectAmt))
-                        : new Vector4(0.10f, 0.14f, 0.22f, 0.065f * hoverAmt * (1f - selectAmt));
-                    draw.AddRectFilled(rowMin, rowMax, ImGui.GetColorU32(hoverBg), 9f * scale);
+                    var hoverU32 = darkList
+                        ? ColorPack.Rgba(1f, 1f, 1f, 0.08f * hoverAmt * (1f - selectAmt))
+                        : ColorPack.Rgba(0.10f, 0.14f, 0.22f, 0.065f * hoverAmt * (1f - selectAmt));
+                    draw.AddRectFilled(rowMin, rowMax, hoverU32, 9f * scale);
                 }
 
                 var textX = rowLeft + idxColW;
@@ -1286,61 +1438,74 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                             draw,
                             dotCenter,
                             (5.2f + dotPulse * 1.4f) * scale,
-                            ImGui.GetColorU32(GeminiSkinAssets.Periwinkle),
-                            ImGui.GetColorU32(GeminiSkinAssets.StarGold),
+                            ColorPack.Rgba(GeminiSkinAssets.Periwinkle),
+                            ColorPack.Rgba(GeminiSkinAssets.StarGold),
                             1.0f * scale,
                             (float)ImGui.GetTime() * 0.45f);
                     }
                     else if (IsClaude)
                     {
-                        draw.AddCircleFilled(dotCenter, (5.0f + dotPulse * 2.2f) * scale, ImGui.GetColorU32(new Vector4(ClaudeSkinAssets.Peach.X, ClaudeSkinAssets.Peach.Y, ClaudeSkinAssets.Peach.Z, 0.30f * (1f - dotPulse * 0.5f))), 20);
+                        draw.AddCircleFilled(dotCenter, (5.0f + dotPulse * 2.2f) * scale, ColorPack.Rgba(ClaudeSkinAssets.Peach, 0.30f * (1f - dotPulse * 0.5f)), 16);
                         ClaudeSkinAssets.DrawSpark(
                             draw,
                             dotCenter,
                             5.4f * scale,
                             (float)ImGui.GetTime() * 0.6f,
-                            ImGui.GetColorU32(ClaudeSkinAssets.Coral),
+                            ColorPack.Rgba(ClaudeSkinAssets.Coral),
                             0.30f,
-                            ImGui.GetColorU32(ClaudeSkinAssets.Gold));
+                            ColorPack.Rgba(ClaudeSkinAssets.Gold));
+                    }
+                    else if (IsJokebear)
+                    {
+                        var heartSize = (4.2f + dotPulse * 1.1f) * scale;
+                        JokebearSkinAssets.DrawDoodleHeart(
+                            draw,
+                            dotCenter,
+                            heartSize,
+                            ColorPack.Rgba(JokebearSkinAssets.BlushCoral, 0.96f),
+                            ColorPack.Rgba(JokebearSkinAssets.InkBlack, 0.92f),
+                            1.15f * scale);
                     }
                     else if (IsGpt)
                     {
-                        draw.AddCircleFilled(dotCenter, (5.2f + dotPulse * 2.2f) * scale, ImGui.GetColorU32(new Vector4(GptSkinAssets.IceAstralGlow.X, GptSkinAssets.IceAstralGlow.Y, GptSkinAssets.IceAstralGlow.Z, 0.26f * (1f - dotPulse * 0.45f))), 20);
+                        draw.AddCircleFilled(dotCenter, (5.2f + dotPulse * 2.2f) * scale, ColorPack.Rgba(GptSkinAssets.IceAstralGlow, 0.26f * (1f - dotPulse * 0.45f)), 16);
                         GptSkinAssets.DrawOpenAiKnot(
                             draw,
                             dotCenter,
                             5.4f * scale,
                             (float)ImGui.GetTime() * 0.65f,
-                            ImGui.GetColorU32(GptSkinAssets.MirrorSilver),
+                            ColorPack.Rgba(GptSkinAssets.MirrorSilver),
                             MathF.Max(0.85f, 0.95f * scale),
-                            ImGui.GetColorU32(GptSkinAssets.IceAstralGlow));
+                            ColorPack.Rgba(GptSkinAssets.IceAstralGlow));
                     }
                     else if (IsDeepSeekWhale)
                     {
-                        draw.AddCircle(dotCenter, (4.2f + dotPulse * 2.4f) * scale, ImGui.GetColorU32(new Vector4(DeepSeekSkinAssets.SkyPulse.X, DeepSeekSkinAssets.SkyPulse.Y, DeepSeekSkinAssets.SkyPulse.Z, 0.45f * (1f - dotPulse * 0.5f))), 20, 1.1f * scale);
+                        draw.AddCircle(dotCenter, (4.2f + dotPulse * 2.4f) * scale, ColorPack.Rgba(DeepSeekSkinAssets.SkyPulse, 0.45f * (1f - dotPulse * 0.5f)), 16, 1.1f * scale);
                         DeepSeekSkinAssets.DrawOceanBubble(draw, dotCenter, 3.8f * scale, 0.96f, filledCore: true);
                     }
                     else
                     {
-                        draw.AddCircleFilled(dotCenter, (3.2f + dotPulse * 1.5f) * scale, ImGui.GetColorU32(new Vector4(accentCol.X, accentCol.Y, accentCol.Z, 0.26f * (1f - dotPulse * 0.45f))), 20);
-                        draw.AddCircleFilled(dotCenter, 3.0f * scale, ImGui.GetColorU32(accentCol), 20);
+                        draw.AddCircleFilled(dotCenter, (3.2f + dotPulse * 1.5f) * scale, ColorPack.Rgba(accentCol, 0.26f * (1f - dotPulse * 0.45f)), 16);
+                        draw.AddCircleFilled(dotCenter, 3.0f * scale, accentColU32, 16);
                     }
                 }
                 else
                 {
-                    using (PushFont(subFont))
-                    {
-                        var idxText = (index + 1).ToString();
-                        DrawCrispCenteredText(
-                            draw,
-                            ImGui.GetFont(),
-                            smallFontH,
-                            new Vector2(rowLeft, rowTop),
-                            new Vector2(idxColW * 0.92f, rowCardHeight),
-                            ImGui.GetColorU32(new Vector4(MutedColor.X, MutedColor.Y, MutedColor.Z, 0.72f)),
-                            idxText,
-                            allowSubpixelY: listScrolling && !splitterDragging);
-                    }
+                    // Render row indices via native ImGui font + pre-cached strings so scrolling
+                    // through hundreds of songs never pollutes the 256-entry VectorTextCache LRU.
+                    var idxText = (uint)index < (uint)CachedRowNumbers.Length
+                        ? CachedRowNumbers[index]
+                        : (index + 1).ToString();
+                    DrawCrispCenteredText(
+                        draw,
+                        subFont,
+                        smallFontH,
+                        new Vector2(rowLeft, rowTop),
+                        new Vector2(idxColW * 0.92f, rowCardHeight),
+                        mutedIdxColU32,
+                        idxText,
+                        allowSubpixelY: listScrolling && !splitterDragging,
+                        allowVector: false);
                 }
 
                 var laneMaxX = rowRight - 8f * scale;
@@ -1354,71 +1519,57 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 var textMaxX = MathF.Max(textX + 1f, laneMaxX - unavailableColumnWidth);
                 var rowContentH = bodyFontH + rowLineGap + smallFontH;
                 var rowTextTop = rowTop + MathF.Max(2f * scale, (rowCardHeight - rowContentH) * 0.5f);
-                draw.PushClipRect(new Vector2(textX, MathF.Max(rowTop, listTop)), new Vector2(textMaxX, MathF.Min(rowMax.Y, listBottom)), true);
-                try
-                {
-                    using (PushFont(titleFont))
-                    {
-                        var titleCol = item.IsPlayable == false
-                            ? new Vector4(0.92f, 0.34f, 0.30f, 1f)
-                            : isCurrent ? accentCol : InkColor;
-                        DrawCrispText(
-                            draw,
-                            ImGui.GetFont(),
-                            bodyFontH,
-                            new Vector2(textX, rowTextTop),
-                            ImGui.GetColorU32(titleCol),
-                            itemTitle,
-                            bold: true,
-                            allowSubpixelY: listScrolling && !splitterDragging,
-                            fadeClipRightX: textMaxX);
-                    }
+                var titleColU32 = item.IsPlayable == false
+                    ? unavailableColU32
+                    : isCurrent ? accentColU32 : inkColU32;
+                // Outer list PushClipRect already clips vertically; DrawCrispText clips horizontally
+                // via UV clamping on VectorText hits and pushes a clip rect only on fallback,
+                // preserving identical clipping while avoiding ~24 per-row draw-call splits/frame.
+                DrawCrispText(
+                    draw,
+                    titleFont,
+                    bodyFontH,
+                    new Vector2(textX, rowTextTop),
+                    titleColU32,
+                    itemTitle,
+                    bold: true,
+                    allowSubpixelY: listScrolling && !splitterDragging,
+                    fadeClipRightX: textMaxX);
 
-                    using (PushFont(subFont))
-                    {
-                        DrawCrispText(
-                            draw,
-                            ImGui.GetFont(),
-                            smallFontH,
-                            new Vector2(textX, rowTextTop + bodyFontH + rowLineGap),
-                            ImGui.GetColorU32(MutedColor),
-                            itemArtist,
-                            allowSubpixelY: listScrolling && !splitterDragging,
-                            fadeClipRightX: textMaxX);
-                    }
-                }
-                finally
-                {
-                    draw.PopClipRect();
-                }
+                DrawCrispText(
+                    draw,
+                    subFont,
+                    smallFontH,
+                    new Vector2(textX, rowTextTop + bodyFontH + rowLineGap),
+                    mutedColU32,
+                    itemArtist,
+                    allowSubpixelY: listScrolling && !splitterDragging,
+                    fadeClipRightX: textMaxX);
 
                 if (item.IsPlayable == false)
                 {
-                    using (PushFont(subFont))
+                    var unavailableText = "不可播放";
+                    var unavailableWidth = cachedUnavailableTextW;
+
+                    var badgeLeft = MathF.Max(textMaxX + 2f * scale, laneMaxX - unavailableWidth);
+                    draw.PushClipRect(
+                        new Vector2(textMaxX, MathF.Max(rowTop, listTop)),
+                        new Vector2(laneMaxX, MathF.Min(rowMax.Y, listBottom)),
+                        true);
+                    try
                     {
-                        var unavailableText = "不可播放";
-                        var unavailableWidth = ImGui.CalcTextSize(unavailableText).X
-                            * (smallFontH / MathF.Max(1f, ImGui.GetFontSize()));
-                        var badgeLeft = MathF.Max(textMaxX + 2f * scale, laneMaxX - unavailableWidth);
-                        draw.PushClipRect(
-                            new Vector2(textMaxX, MathF.Max(rowTop, listTop)),
-                            new Vector2(laneMaxX, MathF.Min(rowMax.Y, listBottom)),
-                            true);
-                        try
-                        {
-                            DrawCrispText(
-                                draw,
-                                ImGui.GetFont(),
-                                smallFontH,
-                                new Vector2(badgeLeft, rowTextTop + bodyFontH + rowLineGap),
-                                ImGui.GetColorU32(new Vector4(0.92f, 0.34f, 0.30f, 1f)),
-                                unavailableText,
-                                allowSubpixelY: listScrolling && !splitterDragging);
-                        }
-                        finally
-                        {
-                            draw.PopClipRect();
-                        }
+                        DrawCrispText(
+                            draw,
+                            subFont,
+                            smallFontH,
+                            new Vector2(badgeLeft, rowTextTop + bodyFontH + rowLineGap),
+                            unavailableColU32,
+                            unavailableText,
+                            allowSubpixelY: listScrolling && !splitterDragging);
+                    }
+                    finally
+                    {
+                        draw.PopClipRect();
                     }
 
                     if (hovered)
@@ -1589,8 +1740,10 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var accent = AccentColor;
         var selectedPlaylistId = plugin.SelectedUserPlaylistId;
         var now = ImGui.GetTime();
-        var canProbeCovers = now - lastCoverProbeTime >= 0.30;
-        var probedAnyCover = false;
+        var canProbeMissingCovers = now - lastCoverProbeTime >= 0.30;
+        const int maxCoverProbesPerFrame = 2;
+        var coverProbesThisFrame = 0;
+        var probedMissingCover = false;
         var y = topY - sidebarScrollVisual;
 
         draw.PushClipRect(new Vector2(sbMin.X + 2f, topY), new Vector2(itemRight + 2f * scale, bottomY), true);
@@ -1618,13 +1771,11 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                     hovered = ImGui.IsItemHovered();
                 }
 
-                sidebarHoverAnims.TryGetValue("__current_queue__", out var prevHover);
-                var nextHover = ExpApproach(prevHover, hovered ? 1f : 0f, 18f, deltaTime);
-                sidebarHoverAnims["__current_queue__"] = nextHover;
+                var nextHover = ExpApproach(currentQueueHoverAnim, hovered ? 1f : 0f, 18f, deltaTime);
+                currentQueueHoverAnim = nextHover;
 
-                sidebarSelectAnims.TryGetValue("__current_queue__", out var prevSel);
-                var selAmt = ExpApproach(prevSel, isSelected ? 1f : 0f, 18f, deltaTime);
-                sidebarSelectAnims["__current_queue__"] = selAmt;
+                var selAmt = ExpApproach(currentQueueSelectAnim, isSelected ? 1f : 0f, 18f, deltaTime);
+                currentQueueSelectAnim = selAmt;
 
                 if (selAmt > 0.01f)
                 {
@@ -1665,7 +1816,6 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 var textCol = isSelected
                     ? ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, alpha))
                     : ImGui.GetColorU32(new Vector4(InkColor.X, InkColor.Y, InkColor.Z, alpha));
-                using (PushFont(subFont))
                 {
                     var labelFontSize = MathF.Round(MathF.Max(12f * scale, smallFontH));
                     var textY = cardMin.Y + (rowH - labelFontSize) * 0.5f;
@@ -1674,7 +1824,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                     {
                         DrawCrispText(
                             draw,
-                            ImGui.GetFont(),
+                            subFont,
                             labelFontSize,
                             new Vector2(textLeft, textY),
                             textCol,
@@ -1732,10 +1882,9 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 }
 
                 var hdrCol = ImGui.GetColorU32(new Vector4(MutedColor.X, MutedColor.Y, MutedColor.Z, 0.92f * alpha));
-                using (PushFont(subFont))
                 {
                     var textY = hdrTop + (groupH - smallFontH) * 0.5f;
-                    DrawCrispText(draw, ImGui.GetFont(), smallFontH, new Vector2(innerLeft + 2f * scale, textY), hdrCol, headerLabel, allowSubpixelY: sidebarMoving && !splitterDragging);
+                    DrawCrispText(draw, subFont, smallFontH, new Vector2(innerLeft + 2f * scale, textY), hdrCol, headerLabel, allowSubpixelY: sidebarMoving && !splitterDragging);
                 }
 
                 // Smoothly rotating chevron (0 rad = right '>', pi/2 rad = down 'v')
@@ -1803,7 +1952,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                 var entryId = entry.Id ?? string.Empty;
                 var entryName = entry.Name ?? string.Empty;
-                var animKey = $"{(isCreatedGroup ? 'C' : 'S')}:{idx}:{entryId}";
+                var animKey = new SidebarAnimKey(isCreatedGroup, idx, entryId);
                 var plMin = new Vector2(innerLeft, rowTop);
                 var plMax = new Vector2(itemRight, rowTop + rowH);
                 var isPlSelected = entryId.Length > 0 && string.Equals(selectedPlaylistId, entryId, StringComparison.Ordinal);
@@ -1815,7 +1964,9 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                 if (hitBot > hitTop + 1f && groupAnim > 0.35f)
                 {
                     ImGui.SetCursorScreenPos(new Vector2(plMin.X, hitTop));
-                    plClicked = ImGui.InvisibleButton($"##SbPl_{(isCreatedGroup ? 'C' : 'S')}_{idx}_{entryId}", new Vector2(MathF.Max(1f, plMax.X - plMin.X), hitBot - hitTop));
+                    ImGui.PushID((isCreatedGroup ? 100_000 : 200_000) + idx);
+                    plClicked = ImGui.InvisibleButton("##SbPl", new Vector2(MathF.Max(1f, plMax.X - plMin.X), hitBot - hitTop));
+                    ImGui.PopID();
                     plHovered = ImGui.IsItemHovered();
                 }
 
@@ -1829,16 +1980,15 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                 if (plSelAmt > 0.01f)
                 {
-                    var selBg = new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.22f : 0.14f) * plSelAmt * itemAlpha);
-                    draw.AddRectFilled(plMin, plMax, ImGui.GetColorU32(selBg), 8f * scale);
+                    draw.AddRectFilled(plMin, plMax, ColorPack.Rgba(accent, (IsDark ? 0.22f : 0.14f) * plSelAmt * itemAlpha), 8f * scale);
                 }
 
                 if (nextPlHover > 0.01f && plSelAmt < 0.99f)
                 {
-                    var hovBg = IsDark
-                        ? new Vector4(1f, 1f, 1f, 0.09f * nextPlHover * (1f - plSelAmt) * itemAlpha)
-                        : new Vector4(0.10f, 0.14f, 0.22f, 0.065f * nextPlHover * (1f - plSelAmt) * itemAlpha);
-                    draw.AddRectFilled(plMin, plMax, ImGui.GetColorU32(hovBg), 8f * scale);
+                    var hovCol = IsDark
+                        ? ColorPack.Rgba(1f, 1f, 1f, 0.09f * nextPlHover * (1f - plSelAmt) * itemAlpha)
+                        : ColorPack.Rgba(0.10f, 0.14f, 0.22f, 0.065f * nextPlHover * (1f - plSelAmt) * itemAlpha);
+                    draw.AddRectFilled(plMin, plMax, hovCol, 8f * scale);
                 }
 
                 var plThumbMin = new Vector2(plMin.X + 5f * scale, plMin.Y + (rowH - thumbSize) * 0.5f);
@@ -1848,11 +1998,15 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                 if (!string.IsNullOrEmpty(entry.LocalCoverPath))
                 {
-                    if (!playlistCoverTextures.TryGetValue(entry.LocalCoverPath, out var texHandle) && canProbeCovers)
+                    if (!playlistCoverTextures.TryGetValue(entry.LocalCoverPath, out var texHandle)
+                        && coverProbesThisFrame < maxCoverProbesPerFrame
+                        && canProbeMissingCovers
+                        && (!missingCoverRetryAt.TryGetValue(entry.LocalCoverPath, out var retryAt) || now >= retryAt))
                     {
-                        probedAnyCover = true;
+                        coverProbesThisFrame++;
                         if (File.Exists(entry.LocalCoverPath))
                         {
+                            missingCoverRetryAt.Remove(entry.LocalCoverPath);
                             if (playlistCoverTextures.Count > 300)
                             {
                                 playlistCoverTextures.Clear();
@@ -1860,6 +2014,17 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                             texHandle = plugin.TextureProvider.GetFromFile(entry.LocalCoverPath);
                             playlistCoverTextures[entry.LocalCoverPath] = texHandle;
+                        }
+                        else
+                        {
+                            probedMissingCover = true;
+                            if (missingCoverRetryAt.Count > 512)
+                            {
+                                missingCoverRetryAt.Clear();
+                            }
+
+                            // Per-path 2.5s backoff prevents missing files from starving valid covers below them.
+                            missingCoverRetryAt[entry.LocalCoverPath] = now + 2.5;
                         }
                     }
 
@@ -1876,7 +2041,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
                                     plThumbMax,
                                     Vector2.Zero,
                                     Vector2.One,
-                                    ImGui.GetColorU32(new Vector4(1f, 1f, 1f, itemAlpha)),
+                                    ColorPack.Rgba(1f, 1f, 1f, itemAlpha),
                                     plThumbRounding);
                                 drewCover = true;
                             }
@@ -1889,50 +2054,40 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                 if (!drewCover)
                 {
-                    var phBg = new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.24f : 0.16f) * itemAlpha);
-                    draw.AddRectFilled(plThumbMin, plThumbMax, ImGui.GetColorU32(phBg), plThumbRounding);
+                    draw.AddRectFilled(plThumbMin, plThumbMax, ColorPack.Rgba(accent, (IsDark ? 0.24f : 0.16f) * itemAlpha), plThumbRounding);
                 }
 
                 if (entry.IsPrivate)
                 {
-                    draw.AddRectFilled(plThumbMin, plThumbMax, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.42f * itemAlpha)), plThumbRounding);
+                    draw.AddRectFilled(plThumbMin, plThumbMax, ColorPack.Rgba(0f, 0f, 0f, 0.42f * itemAlpha), plThumbRounding);
                     DrawTinyLockIcon(draw, (plThumbMin + plThumbMax) * 0.5f, thumbSize * 0.44f, itemAlpha);
                 }
                 else if (entry.IsLiked)
                 {
                     var hc = new Vector2(plThumbMax.X - 4.5f * scale, plThumbMax.Y - 4.5f * scale);
-                    draw.AddCircleFilled(hc, 4.5f * scale, ImGui.GetColorU32(new Vector4(0.92f, 0.24f, 0.28f, 0.92f * itemAlpha)), 14);
+                    draw.AddCircleFilled(hc, 4.5f * scale, ColorPack.Rgba(0.92f, 0.24f, 0.28f, 0.92f * itemAlpha), 12);
                 }
 
                 var plTextLeft = plThumbMax.X + 8f * scale;
                 var plClipRight = MathF.Max(plTextLeft + 8f, plMax.X - 4f * scale);
                 var plTextCol = isPlSelected
-                    ? ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, itemAlpha))
-                    : ImGui.GetColorU32(new Vector4(InkColor.X, InkColor.Y, InkColor.Z, itemAlpha));
-                using (PushFont(subFont))
+                    ? ColorPack.Rgba(accent, itemAlpha)
+                    : ColorPack.Rgba(InkColor, itemAlpha);
                 {
                     var labelFontSize = MathF.Round(MathF.Max(12f * scale, smallFontH));
                     var textY = plMin.Y + (rowH - labelFontSize) * 0.5f;
-                    draw.PushClipRect(new Vector2(plTextLeft, MathF.Max(plMin.Y, clipMinY)), new Vector2(plClipRight, MathF.Min(plMax.Y, clipMaxY)), true);
-                    try
-                    {
-                        // Always render the full un-truncated playlist name with a hardware soft right-edge
-                        // fade so dragging the splitter never invalidates VectorTextCache keys or flashes
-                        // back to the ImGui bitmap fallback font.
-                        DrawCrispText(
-                            draw,
-                            ImGui.GetFont(),
-                            labelFontSize,
-                            new Vector2(plTextLeft, textY),
-                            plTextCol,
-                            entryName,
-                            allowSubpixelY: sidebarMoving && !splitterDragging,
-                            fadeClipRightX: plClipRight);
-                    }
-                    finally
-                    {
-                        draw.PopClipRect();
-                    }
+                    // Always render the full un-truncated playlist name with a hardware soft right-edge
+                    // fade so dragging the splitter never invalidates VectorTextCache keys or flashes
+                    // back to the ImGui bitmap fallback font.
+                    DrawCrispText(
+                        draw,
+                        subFont,
+                        labelFontSize,
+                        new Vector2(plTextLeft, textY),
+                        plTextCol,
+                        entryName,
+                        allowSubpixelY: sidebarMoving && !splitterDragging,
+                        fadeClipRightX: plClipRight);
                 }
 
                 if (plClicked && entryId.Length > 0 && (!isPlSelected || !string.IsNullOrWhiteSpace(plugin.PlaylistError)))
@@ -1949,14 +2104,26 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
         if (data is not null)
         {
-            DrawPlaylistGroup("##SbGroup_Created", $"创建的歌单  {data.Created.Count}", data.Created, true, createdGroupAnim, createdVisibleH, 0f);
+            if (cachedCreatedCount != data.Created.Count)
+            {
+                cachedCreatedCount = data.Created.Count;
+                cachedCreatedHeader = $"创建的歌单  {cachedCreatedCount}";
+            }
+
+            DrawPlaylistGroup("##SbGroup_Created", cachedCreatedHeader, data.Created, true, createdGroupAnim, createdVisibleH, 0f);
             if (data.Subscribed.Count > 0)
             {
-                DrawPlaylistGroup("##SbGroup_Subscribed", $"收藏的歌单  {data.Subscribed.Count}", data.Subscribed, false, subscribedGroupAnim, subscribedVisibleH, 4f * scale);
+                if (cachedSubscribedCount != data.Subscribed.Count)
+                {
+                    cachedSubscribedCount = data.Subscribed.Count;
+                    cachedSubscribedHeader = $"收藏的歌单  {cachedSubscribedCount}";
+                }
+
+                DrawPlaylistGroup("##SbGroup_Subscribed", cachedSubscribedHeader, data.Subscribed, false, subscribedGroupAnim, subscribedVisibleH, 4f * scale);
             }
         }
 
-        if (probedAnyCover)
+        if (probedMissingCover)
         {
             lastCoverProbeTime = now;
         }
@@ -1966,10 +2133,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             var statusMsg = plugin.UserPlaylistsLoading
                 ? "正在读取歌单…"
                 : $"未读取到{plugin.Current.SourceDisplayName}歌单";
-            using (PushFont(subFont))
-            {
-                DrawCrispText(draw, ImGui.GetFont(), smallFontH, new Vector2(innerLeft + 2f * scale, y + 6f * scale), ImGui.GetColorU32(MutedColor), statusMsg, allowSubpixelY: sidebarMoving && !splitterDragging);
-            }
+            DrawCrispText(draw, subFont, smallFontH, new Vector2(innerLeft + 2f * scale, y + 6f * scale), ImGui.GetColorU32(MutedColor), statusMsg, allowSubpixelY: sidebarMoving && !splitterDragging);
         }
         }
         finally
@@ -2064,14 +2228,15 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
     private void DrawCrispCenteredText(
         ImDrawListPtr draw,
-        ImFontPtr font,
+        IFontHandle? fallbackFont,
         float fontSize,
         Vector2 boxPos,
         Vector2 boxSize,
         uint color,
         string text,
         bool bold = false,
-        bool allowSubpixelY = false)
+        bool allowSubpixelY = false,
+        bool allowVector = true)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -2079,12 +2244,14 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         }
 
         var roundedSize = MathF.Max(1f, MathF.Round(fontSize));
-        if (TryGetVectorTextEntry(text, roundedSize, color, bold, out var vecEntry, out var alpha) && vecEntry is not null)
+        if (allowVector
+            && TryGetVectorTextEntry(text, roundedSize, color, bold, out var vecEntry, out var alpha)
+            && vecEntry is not null)
         {
             var drawX = MathF.Round(boxPos.X + (boxSize.X - vecEntry.AdvanceWidth) * 0.5f) - vecEntry.PadPx;
             var rawY = boxPos.Y + (boxSize.Y - roundedSize) * 0.5f - vecEntry.TopTrimPx;
             var drawY = (allowSubpixelY ? rawY : MathF.Round(rawY)) - vecEntry.PadPx;
-            var tint = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, alpha));
+            var tint = ColorPack.Rgba(1f, 1f, 1f, alpha);
             draw.AddImage(
                 vecEntry.Texture.Handle,
                 new Vector2(drawX, drawY),
@@ -2095,15 +2262,44 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return;
         }
 
+        // Fast path for non-vector native text (e.g. playlist row indices 1..N) when the active
+        // PreDraw font already matches the requested size: zero FontHandle.Push allocation and
+        // cached CalcTextSize lookup.
+        if (!bold
+            && fallbackFont is not null
+            && ReferenceEquals(fallbackFont, preDrawFontHandle)
+            && MathF.Abs(roundedSize - cachedSmallFontH) < 0.51f)
+        {
+            if (!cachedSubTextSizes.TryGetValue(text, out var cachedSize))
+            {
+                if (cachedSubTextSizes.Count >= 512)
+                {
+                    cachedSubTextSizes.Clear();
+                }
+
+                var subScale = roundedSize / MathF.Max(1f, ImGui.GetFontSize());
+                cachedSize = ImGui.CalcTextSize(text) * subScale;
+                cachedSubTextSizes[text] = cachedSize;
+            }
+
+            var fastPos = boxPos + (boxSize - cachedSize) * 0.5f;
+            DrawCrispTextWithCurrentFont(draw, ImGui.GetFont(), roundedSize, fastPos, color, text, bold: false, allowSubpixelY, exactReady: true);
+            return;
+        }
+
+        var exactFont = plugin.FontManager.GetCachedFont(roundedSize, preferMediumFallback: bold);
+        var exactReady = exactFont is not null && (ReferenceEquals(exactFont, preDrawFontHandle) || exactFont.Available);
+        var targetFont = exactReady ? exactFont : fallbackFont;
+        using var scope = PushFontIfDifferent(targetFont);
         var scale = roundedSize / MathF.Max(1f, ImGui.GetFontSize());
         var textSize = ImGui.CalcTextSize(text) * scale;
         var textPos = boxPos + (boxSize - textSize) * 0.5f;
-        DrawCrispTextFallback(draw, font, roundedSize, textPos, color, text, bold, allowSubpixelY);
+        DrawCrispTextWithCurrentFont(draw, ImGui.GetFont(), roundedSize, textPos, color, text, bold, allowSubpixelY, exactReady);
     }
 
     private void DrawCrispText(
         ImDrawListPtr draw,
-        ImFontPtr font,
+        IFontHandle? fallbackFont,
         float fontSize,
         Vector2 pos,
         uint color,
@@ -2124,13 +2320,42 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             var drawX = snappedX - vecEntry.PadPx;
             var rawY = pos.Y - vecEntry.TopTrimPx;
             var drawY = (allowSubpixelY ? rawY : MathF.Round(rawY)) - vecEntry.PadPx;
-            var tint = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, alpha));
+            var tint = ColorPack.Rgba(1f, 1f, 1f, alpha);
 
             if (fadeClipRightX is { } clipRight
-                && snappedX + vecEntry.AdvanceWidth > clipRight + 0.5f
-                && clipRight > snappedX + 8f)
+                && snappedX + vecEntry.AdvanceWidth > clipRight + 0.5f)
             {
-                DrawVectorImageSoftClipRight(draw, vecEntry, drawX, drawY, snappedX, clipRight, tint);
+                if (clipRight <= snappedX + 1f)
+                {
+                    return;
+                }
+
+                if (clipRight > snappedX + 8f)
+                {
+                    DrawVectorImageSoftClipRight(draw, vecEntry, drawX, drawY, snappedX, clipRight, tint);
+                    return;
+                }
+
+                // Narrow lane (1..8px): hard-clip instead of falling through to an unclipped full-width draw.
+                draw.PushClipRect(
+                    new Vector2(snappedX - 1f, drawY),
+                    new Vector2(clipRight, drawY + vecEntry.Height),
+                    true);
+                try
+                {
+                    draw.AddImage(
+                        vecEntry.Texture.Handle,
+                        new Vector2(drawX, drawY),
+                        new Vector2(drawX + vecEntry.Width, drawY + vecEntry.Height),
+                        Vector2.Zero,
+                        Vector2.One,
+                        tint);
+                }
+                finally
+                {
+                    draw.PopClipRect();
+                }
+
                 return;
             }
 
@@ -2144,7 +2369,28 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return;
         }
 
-        DrawCrispTextFallback(draw, font, roundedSize, pos, color, text, bold, allowSubpixelY);
+        var exactFont = plugin.FontManager.GetCachedFont(roundedSize, preferMediumFallback: bold);
+        var exactReady = exactFont is not null && (ReferenceEquals(exactFont, preDrawFontHandle) || exactFont.Available);
+        using var scope = PushFontIfDifferent(exactReady ? exactFont : fallbackFont);
+        if (fadeClipRightX is { } fallbackClipRight)
+        {
+            draw.PushClipRect(
+                new Vector2(pos.X - 1f, pos.Y - 3f),
+                new Vector2(MathF.Max(pos.X + 1f, fallbackClipRight), pos.Y + roundedSize + 6f),
+                true);
+            try
+            {
+                DrawCrispTextWithCurrentFont(draw, ImGui.GetFont(), roundedSize, pos, color, text, bold, allowSubpixelY, exactReady);
+            }
+            finally
+            {
+                draw.PopClipRect();
+            }
+        }
+        else
+        {
+            DrawCrispTextWithCurrentFont(draw, ImGui.GetFont(), roundedSize, pos, color, text, bold, allowSubpixelY, exactReady);
+        }
     }
 
     private static unsafe void DrawVectorImageSoftClipRight(
@@ -2229,7 +2475,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             plugin.Config,
             IsDark,
             roundedSize,
-            ImGui.GetMainViewport().Size.Y);
+            frameViewportHeight);
 
         // Playlist sits on an opaque/frosted card, so keep small list text razor-sharp
         // with zero outline bloat while honoring the user's sharpness and optional drop shadow.
@@ -2240,7 +2486,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var spec = new VectorTextSpec(
             text,
             plugin.Config.FontSource,
-            plugin.VectorTextCache.ResolveFontPath(plugin.Config),
+            frameResolvedFontPath,
             (int)roundedSize,
             bold,
             fillRgb,
@@ -2254,22 +2500,18 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         return plugin.VectorTextCache.TryGetOrQueue(spec, out entry);
     }
 
-    private void DrawCrispTextFallback(
+    private void DrawCrispTextWithCurrentFont(
         ImDrawListPtr draw,
-        ImFontPtr font,
+        ImFontPtr activeFont,
         float fontSize,
         Vector2 pos,
         uint color,
         string text,
         bool bold,
-        bool allowSubpixelY = false)
+        bool allowSubpixelY,
+        bool exactReady)
     {
         var snapped = new Vector2(MathF.Round(pos.X), allowSubpixelY ? pos.Y : MathF.Round(pos.Y));
-        var exactFont = plugin.FontManager.GetCachedFont(fontSize, preferMediumFallback: bold);
-        var exactReady = exactFont is { Available: true };
-        using var cachedScope = exactReady ? PushFont(exactFont) : EmptyScope.Instance;
-
-        var activeFont = exactReady ? ImGui.GetFont() : font;
         var currentSize = MathF.Max(1f, ImGui.GetFontSize());
         var useNative = exactReady || MathF.Abs(fontSize - currentSize) < 0.01f;
         var renderSize = useNative ? fontSize : fontSize * (activeFont.FontSize / currentSize);
@@ -2283,7 +2525,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             var shadowAlpha = sourceAlpha * plugin.Config.TextShadowOpacity;
             if (shadowAlpha > 0.01f)
             {
-                var shadowColor = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, shadowAlpha));
+                var shadowColor = ColorPack.Rgba(0f, 0f, 0f, shadowAlpha);
                 if (useNative)
                 {
                     draw.AddText(snapped + new Vector2(1f, 1f), shadowColor, text);
@@ -2313,6 +2555,11 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         }
     }
 
+    private IDisposable PushFontIfDifferent(IFontHandle? handle) =>
+        handle is { Available: true } && !ReferenceEquals(handle, preDrawFontHandle)
+            ? handle.Push()
+            : EmptyScope.Instance;
+
     private static IDisposable PushFont(IFontHandle? handle) =>
         handle is { Available: true } ? handle.Push() : EmptyScope.Instance;
 
@@ -2329,7 +2576,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return;
         }
 
-        var clamped = Math.Clamp(alpha, 0f, 1f);
+        var scale256 = (uint)(Math.Clamp(alpha, 0f, 1f) * 256f + 0.5f);
         var vertices = draw.VtxBuffer;
         var data = vertices.Data;
         var count = vertices.Size;
@@ -2343,7 +2590,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             var vertex = data + index;
             var color = vertex->Col;
             var sourceAlpha = (color >> 24) & 0xFFu;
-            var targetAlpha = (uint)MathF.Round(sourceAlpha * clamped);
+            var targetAlpha = (sourceAlpha * scale256 + 128u) >> 8;
             vertex->Col = (color & 0x00FFFFFFu) | (targetAlpha << 24);
         }
     }

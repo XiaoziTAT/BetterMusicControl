@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace BetterMusicControl.Services;
@@ -17,7 +17,7 @@ namespace BetterMusicControl.Services;
 /// raw COM vtables directly bypasses the RCW table completely and guarantees
 /// deterministic native Release() isolation across reloads and coexisting plugins.
 /// </summary>
-internal sealed unsafe class AudioVolumeController
+internal sealed unsafe class AudioVolumeController : IDisposable
 {
     private const int DataFlowRender = 0;
     private const int RoleMultimedia = 1;
@@ -37,7 +37,33 @@ internal sealed unsafe class AudioVolumeController
     private static readonly Guid IidAudioMeterInformation = new("C02216F6-8C67-4B5B-9D00-D008E73E0064");
     private static readonly Guid IidAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
 
+    private const uint ProcessQueryLimitedInformation = 0x1000u;
+    private const long PidNameCacheTtlMs = 20_000;
+    private const long VolumeReadCacheTtlMs = 1_500;
+    private const long CachedActiveSessionVerifyMs = 10_000;
+    private const long CachedInactiveSessionVerifyMs = 4_000;
+
+    private readonly ConcurrentDictionary<uint, (string Name, long ExpireTick)> pidNameCache = new();
+    private readonly object volumeCacheGate = new();
+    private readonly object sessionCacheGate = new();
+    private string cachedVolumeSource = string.Empty;
+    private (float Percent, bool IsMuted)? cachedVolumeValue;
+    private long cachedVolumeTicks;
+    private string cachedSessionSource = string.Empty;
+    private nint cachedSessionControl2;
+    private nint cachedSimpleVolume;
+    private long cachedSessionVerifiedTick;
     private volatile bool systemMutedByFallback;
+    private volatile bool disposed;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
 
     [DllImport("ole32.dll")]
     private static extern int CoCreateInstance(
@@ -55,27 +81,108 @@ internal sealed unsafe class AudioVolumeController
 
     public (float Percent, bool IsMuted)? GetVolume(string? sourceAppUserModelId)
     {
+        var key = sourceAppUserModelId ?? string.Empty;
+        var now = Environment.TickCount64;
+        lock (volumeCacheGate)
+        {
+            if (cachedVolumeValue.HasValue
+                && string.Equals(cachedVolumeSource, key, StringComparison.Ordinal)
+                && now - cachedVolumeTicks < VolumeReadCacheTtlMs)
+            {
+                return cachedVolumeValue;
+            }
+        }
+
+        (float Percent, bool IsMuted)? result = null;
         try
         {
             if (TryReadApplicationVolume(sourceAppUserModelId, out var appPercent, out var appMuted))
             {
-                return (appPercent, appMuted);
+                result = (appPercent, appMuted);
             }
-
-            if (TryReadSystemVolume(out var sysPercent, out var sysMuted))
+            else if (TryReadSystemVolume(out var sysPercent, out var sysMuted))
             {
-                return (sysPercent, sysMuted);
+                result = (sysPercent, sysMuted);
             }
         }
         catch
         {
         }
 
-        return null;
+        lock (volumeCacheGate)
+        {
+            cachedVolumeSource = key;
+            cachedVolumeValue = result;
+            cachedVolumeTicks = Environment.TickCount64;
+        }
+
+        return result;
+    }
+
+    private void InvalidateVolumeCache()
+    {
+        lock (volumeCacheGate)
+        {
+            cachedVolumeValue = null;
+            cachedVolumeTicks = 0;
+        }
+    }
+
+    private void ClearCachedSession()
+    {
+        lock (sessionCacheGate)
+        {
+            ReleaseCachedSessionLocked();
+        }
+    }
+
+    private void ReleaseCachedSessionLocked()
+    {
+        cachedSessionSource = string.Empty;
+        cachedSessionVerifiedTick = 0;
+        if (cachedSimpleVolume != nint.Zero)
+        {
+            try
+            {
+                UnknownRelease(cachedSimpleVolume);
+            }
+            catch
+            {
+            }
+
+            cachedSimpleVolume = nint.Zero;
+        }
+
+        if (cachedSessionControl2 != nint.Zero)
+        {
+            try
+            {
+                UnknownRelease(cachedSessionControl2);
+            }
+            catch
+            {
+            }
+
+            cachedSessionControl2 = nint.Zero;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        InvalidateVolumeCache();
+        ClearCachedSession();
     }
 
     public bool SetVolume(string? sourceAppUserModelId, float volumePercent)
     {
+        InvalidateVolumeCache();
+        ClearCachedSession();
         var scalar = Math.Clamp(volumePercent, 0f, 100f) / 100f;
         try
         {
@@ -134,6 +241,8 @@ internal sealed unsafe class AudioVolumeController
 
     public bool SetMuted(string? sourceAppUserModelId, bool muted)
     {
+        InvalidateVolumeCache();
+        ClearCachedSession();
         var muteFlag = muted ? 1 : 0;
         try
         {
@@ -174,22 +283,91 @@ internal sealed unsafe class AudioVolumeController
         }
     }
 
-    private readonly record struct SessionCandidate(nint SimpleVolume, int State, float Peak);
+    private readonly record struct SessionCandidate(nint SessionControl2, nint SimpleVolume, int State, float Peak);
 
-    private static bool TryReadApplicationVolume(
+    private bool TryReadCachedSessionVolume(string sourceKey, out float percent, out bool muted)
+    {
+        percent = 0f;
+        muted = false;
+        if (disposed)
+        {
+            return false;
+        }
+
+        lock (sessionCacheGate)
+        {
+            if (disposed
+                || cachedSessionControl2 == nint.Zero
+                || cachedSimpleVolume == nint.Zero
+                || !string.Equals(cachedSessionSource, sourceKey, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var now = Environment.TickCount64;
+            if (SessionControl2GetState(cachedSessionControl2, out var state) >= 0
+                && state != SessionStateExpired)
+            {
+                var verifyWindow = state == SessionStateActive
+                    ? CachedActiveSessionVerifyMs
+                    : CachedInactiveSessionVerifyMs;
+                if (now - cachedSessionVerifiedTick < verifyWindow
+                    && TryReadSimpleVolume(cachedSimpleVolume, out percent, out muted))
+                {
+                    return true;
+                }
+            }
+
+            ReleaseCachedSessionLocked();
+            return false;
+        }
+    }
+
+    private void CacheMatchedSession(string sourceKey, nint sessionControl2, nint simpleVolume)
+    {
+        if (disposed || sessionControl2 == nint.Zero || simpleVolume == nint.Zero)
+        {
+            return;
+        }
+
+        lock (sessionCacheGate)
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            ReleaseCachedSessionLocked();
+            UnknownAddRef(sessionControl2);
+            UnknownAddRef(simpleVolume);
+            cachedSessionSource = sourceKey;
+            cachedSessionControl2 = sessionControl2;
+            cachedSimpleVolume = simpleVolume;
+            cachedSessionVerifiedTick = Environment.TickCount64;
+        }
+    }
+
+    private bool TryReadApplicationVolume(
         string? sourceAppUserModelId,
         out float percent,
         out bool muted)
     {
         percent = 0f;
         muted = false;
-        var owned = new List<nint>();
+        var sourceKey = sourceAppUserModelId ?? string.Empty;
+        if (TryReadCachedSessionVolume(sourceKey, out percent, out muted))
+        {
+            return true;
+        }
+
+        var owned = new List<nint>(32);
         var comInitialized = false;
         try
         {
-            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized);
+            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized, stopAfterDefaultHit: true);
             if (candidates.Count == 0)
             {
+                ClearCachedSession();
                 return false;
             }
 
@@ -216,6 +394,13 @@ internal sealed unsafe class AudioVolumeController
 
             if (bestIndex >= 0 && TryReadSimpleVolume(candidates[bestIndex].SimpleVolume, out percent, out muted))
             {
+                // Only retain raw COM interfaces when the calling thread already owns an initialized
+                // MTA apartment (WinRtDispatcher / ThreadPool), never across CoUninitialize().
+                if (!comInitialized)
+                {
+                    CacheMatchedSession(sourceKey, candidates[bestIndex].SessionControl2, candidates[bestIndex].SimpleVolume);
+                }
+
                 return true;
             }
 
@@ -224,6 +409,11 @@ internal sealed unsafe class AudioVolumeController
             {
                 if (i != bestIndex && TryReadSimpleVolume(candidates[i].SimpleVolume, out percent, out muted))
                 {
+                    if (!comInitialized)
+                    {
+                        CacheMatchedSession(sourceKey, candidates[i].SessionControl2, candidates[i].SimpleVolume);
+                    }
+
                     return true;
                 }
             }
@@ -244,15 +434,15 @@ internal sealed unsafe class AudioVolumeController
         }
     }
 
-    private static bool TryUpdateApplicationSessions(
+    private bool TryUpdateApplicationSessions(
         string? sourceAppUserModelId,
         Func<nint, bool> updateAction)
     {
-        var owned = new List<nint>();
+        var owned = new List<nint>(32);
         var comInitialized = false;
         try
         {
-            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized);
+            var candidates = CollectMatchingSessions(sourceAppUserModelId, owned, ref comInitialized, stopAfterDefaultHit: false);
             if (candidates.Count == 0)
             {
                 return false;
@@ -286,12 +476,14 @@ internal sealed unsafe class AudioVolumeController
         }
     }
 
-    private static List<SessionCandidate> CollectMatchingSessions(
+    private List<SessionCandidate> CollectMatchingSessions(
         string? sourceAppUserModelId,
         List<nint> owned,
-        ref bool comInitialized)
+        ref bool comInitialized,
+        bool stopAfterDefaultHit)
     {
-        var candidates = new List<SessionCandidate>();
+        var candidates = new List<SessionCandidate>(4);
+        var sourceLower = (sourceAppUserModelId ?? string.Empty).ToLowerInvariant();
         var enumerator = CreateDeviceEnumerator(ref comInitialized);
         if (enumerator == nint.Zero)
         {
@@ -300,18 +492,24 @@ internal sealed unsafe class AudioVolumeController
 
         owned.Add(enumerator);
 
-        var endpoints = new List<nint>();
         string? defaultId = null;
         if (EnumeratorGetDefaultAudioEndpoint(enumerator, DataFlowRender, RoleMultimedia, out var defaultDevice) >= 0
             && defaultDevice != nint.Zero)
         {
             owned.Add(defaultDevice);
-            endpoints.Add(defaultDevice);
+            ScanEndpointSessions(defaultDevice, sourceLower, owned, candidates);
+            if (stopAfterDefaultHit && candidates.Any(static c => c.State == SessionStateActive))
+            {
+                // Fast path: default playback endpoint already has an active matching session,
+                // skip enumerating secondary HDMI/monitor/virtual audio endpoints.
+                return candidates;
+            }
+
             defaultId = TryGetDeviceId(defaultDevice);
         }
 
-        // Also inspect secondary active render devices in case the player is routed
-        // to headphones/virtual cable in Windows per-app audio settings.
+        // Only inspect secondary active render devices when updating all sessions
+        // or when the default endpoint had no matching player session.
         if (EnumeratorEnumAudioEndpoints(enumerator, DataFlowRender, DeviceStateActive, out var collection) >= 0
             && collection != nint.Zero)
         {
@@ -335,94 +533,102 @@ internal sealed unsafe class AudioVolumeController
                         }
                     }
 
-                    endpoints.Add(extraDevice);
-                }
-            }
-        }
-
-        foreach (var device in endpoints)
-        {
-            var mgrIid = IidAudioSessionManager2;
-            if (DeviceActivate(device, &mgrIid, ClsCtxAll, nint.Zero, out var sessionManager) < 0
-                || sessionManager == nint.Zero)
-            {
-                continue;
-            }
-
-            owned.Add(sessionManager);
-            if (SessionManagerGetSessionEnumerator(sessionManager, out var sessionEnum) < 0
-                || sessionEnum == nint.Zero)
-            {
-                continue;
-            }
-
-            owned.Add(sessionEnum);
-            if (SessionEnumeratorGetCount(sessionEnum, out var count) < 0 || count <= 0)
-            {
-                continue;
-            }
-
-            for (var i = 0; i < count; i++)
-            {
-                if (SessionEnumeratorGetSession(sessionEnum, i, out var sessionControl) < 0
-                    || sessionControl == nint.Zero)
-                {
-                    continue;
-                }
-
-                owned.Add(sessionControl);
-
-                var ctrl2Iid = IidAudioSessionControl2;
-                if (UnknownQueryInterface(sessionControl, &ctrl2Iid, out var sessionControl2) < 0
-                    || sessionControl2 == nint.Zero)
-                {
-                    continue;
-                }
-
-                owned.Add(sessionControl2);
-
-                if (SessionControl2GetState(sessionControl2, out var state) < 0
-                    || state == SessionStateExpired)
-                {
-                    continue;
-                }
-
-                if (SessionControl2GetProcessId(sessionControl2, out var processId) < 0
-                    || processId == 0
-                    || !MatchesProcess(processId, sourceAppUserModelId))
-                {
-                    continue;
-                }
-
-                var volIid = IidSimpleAudioVolume;
-                if (UnknownQueryInterface(sessionControl, &volIid, out var simpleVolume) < 0
-                    || simpleVolume == nint.Zero)
-                {
-                    continue;
-                }
-
-                owned.Add(simpleVolume);
-
-                var peak = 0f;
-                if (state == SessionStateActive)
-                {
-                    var meterIid = IidAudioMeterInformation;
-                    if (UnknownQueryInterface(sessionControl, &meterIid, out var meter) >= 0
-                        && meter != nint.Zero)
+                    ScanEndpointSessions(extraDevice, sourceLower, owned, candidates);
+                    if (stopAfterDefaultHit && candidates.Count > 0)
                     {
-                        owned.Add(meter);
-                        if (AudioMeterGetPeakValue(meter, out var measuredPeak) >= 0)
-                        {
-                            peak = measuredPeak;
-                        }
+                        return candidates;
                     }
                 }
-
-                candidates.Add(new SessionCandidate(simpleVolume, state, peak));
             }
         }
 
         return candidates;
+    }
+
+    private void ScanEndpointSessions(
+        nint device,
+        string sourceLower,
+        List<nint> owned,
+        List<SessionCandidate> candidates)
+    {
+        var mgrIid = IidAudioSessionManager2;
+        if (DeviceActivate(device, &mgrIid, ClsCtxAll, nint.Zero, out var sessionManager) < 0
+            || sessionManager == nint.Zero)
+        {
+            return;
+        }
+
+        owned.Add(sessionManager);
+        if (SessionManagerGetSessionEnumerator(sessionManager, out var sessionEnum) < 0
+            || sessionEnum == nint.Zero)
+        {
+            return;
+        }
+
+        owned.Add(sessionEnum);
+        if (SessionEnumeratorGetCount(sessionEnum, out var count) < 0 || count <= 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            if (SessionEnumeratorGetSession(sessionEnum, i, out var sessionControl) < 0
+                || sessionControl == nint.Zero)
+            {
+                continue;
+            }
+
+            owned.Add(sessionControl);
+
+            var ctrl2Iid = IidAudioSessionControl2;
+            if (UnknownQueryInterface(sessionControl, &ctrl2Iid, out var sessionControl2) < 0
+                || sessionControl2 == nint.Zero)
+            {
+                continue;
+            }
+
+            owned.Add(sessionControl2);
+
+            if (SessionControl2GetState(sessionControl2, out var state) < 0
+                || state == SessionStateExpired)
+            {
+                continue;
+            }
+
+            if (SessionControl2GetProcessId(sessionControl2, out var processId) < 0
+                || processId == 0
+                || !MatchesProcess(processId, sourceLower))
+            {
+                continue;
+            }
+
+            var volIid = IidSimpleAudioVolume;
+            if (UnknownQueryInterface(sessionControl, &volIid, out var simpleVolume) < 0
+                || simpleVolume == nint.Zero)
+            {
+                continue;
+            }
+
+            owned.Add(simpleVolume);
+
+            var peak = 0f;
+            if (state == SessionStateActive)
+            {
+                var meterIid = IidAudioMeterInformation;
+                if (UnknownQueryInterface(sessionControl, &meterIid, out var meter) >= 0
+                    && meter != nint.Zero)
+                {
+                    owned.Add(meter);
+                    if (AudioMeterGetPeakValue(meter, out var measuredPeak) >= 0)
+                    {
+                        peak = measuredPeak;
+                    }
+                }
+            }
+
+            candidates.Add(new SessionCandidate(sessionControl2, simpleVolume, state, peak));
+        }
     }
 
     private static bool TryReadSystemVolume(out float percent, out bool muted)
@@ -579,6 +785,9 @@ internal sealed unsafe class AudioVolumeController
         return hr;
     }
 
+    private static uint UnknownAddRef(nint ptr) =>
+        ((delegate* unmanaged[Stdcall]<nint, uint>)VTableSlot(ptr, 1))(ptr);
+
     private static uint UnknownRelease(nint ptr) =>
         ((delegate* unmanaged[Stdcall]<nint, uint>)VTableSlot(ptr, 2))(ptr);
 
@@ -728,15 +937,67 @@ internal sealed unsafe class AudioVolumeController
         "win", "gui", "x64", "x86",
     };
 
-    private static bool MatchesProcess(uint processId, string? sourceAppUserModelId)
+    private string? TryGetProcessNameLower(uint processId)
+    {
+        var now = Environment.TickCount64;
+        if (pidNameCache.TryGetValue(processId, out var cached) && now < cached.ExpireTick)
+        {
+            return cached.Name.Length > 0 ? cached.Name : null;
+        }
+
+        if (pidNameCache.Count > 128)
+        {
+            pidNameCache.Clear();
+        }
+
+        // Use lightweight QueryFullProcessImageNameW instead of Process.GetProcessById().ProcessName,
+        // avoiding full-system NtQuerySystemInformation(SystemProcessInformation) snapshots.
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == nint.Zero)
+        {
+            pidNameCache[processId] = (string.Empty, now + 4_000);
+            return null;
+        }
+
+        try
+        {
+            char* buffer = stackalloc char[1024];
+            uint len = 1024;
+            if (!QueryFullProcessImageNameW(handle, 0, buffer, ref len) || len == 0)
+            {
+                pidNameCache[processId] = (string.Empty, now + 4_000);
+                return null;
+            }
+
+            var fullPath = new ReadOnlySpan<char>(buffer, (int)len);
+            var slash = fullPath.LastIndexOfAny('\\', '/');
+            var fileName = slash >= 0 ? fullPath[(slash + 1)..] : fullPath;
+            if (fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                fileName = fileName[..^4];
+            }
+
+            var lower = fileName.ToString().ToLowerInvariant();
+            pidNameCache[processId] = (lower, now + PidNameCacheTtlMs);
+            return lower;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    private bool MatchesProcess(uint processId, string source)
     {
         try
         {
-            using var process = Process.GetProcessById((int)processId);
-            var processName = process.ProcessName.ToLowerInvariant();
-            var source = (sourceAppUserModelId ?? string.Empty).ToLowerInvariant();
+            var processName = TryGetProcessNameLower(processId);
+            if (string.IsNullOrEmpty(processName))
+            {
+                return false;
+            }
 
-            if (source.Contains("cloudmusic") || source.Contains("netease"))
+            if (source.Contains("cloudmusic") || source.Contains("netease") || source.Contains("网易云"))
             {
                 return processName.Contains("cloudmusic") || processName.Contains("netease");
             }
@@ -756,9 +1017,19 @@ internal sealed unsafe class AudioVolumeController
                 return processName.Contains("kugou");
             }
 
+            if (source.Contains("microsoftedge") || source.Contains("msedge"))
+            {
+                return processName.Contains("msedge");
+            }
+
             if (source.Contains("zunemusic"))
             {
                 return processName.Contains("mediaplayer") || processName.Contains("music.ui") || processName.Contains("zunemusic");
+            }
+
+            if (GenericAumidTokens.Contains(processName))
+            {
+                return false;
             }
 
             // Handle both win32 paths/names and packaged MSIX/UWP AUMIDs
@@ -782,9 +1053,15 @@ internal sealed unsafe class AudioVolumeController
                 var sourceName = Path.GetFileNameWithoutExtension(source);
                 if (sourceName.Length >= 3
                     && !GenericAumidTokens.Contains(sourceName)
-                    && (processName.Contains(sourceName) || sourceName.Contains(processName)))
+                    && (processName.Contains(sourceName) || (processName.Length >= 4 && sourceName.Contains(processName))))
                 {
                     return true;
+                }
+
+                // For Win32 full paths, do not split parent directory names into generic tokens.
+                if (source.IndexOfAny(['\\', '/']) >= 0)
+                {
+                    return false;
                 }
             }
 
@@ -795,7 +1072,7 @@ internal sealed unsafe class AudioVolumeController
                     continue;
                 }
 
-                if (processName.Length >= 3 && (processName.Contains(rawToken) || rawToken.Contains(processName)))
+                if (processName.Length >= 3 && (processName.Contains(rawToken) || (processName.Length >= 4 && rawToken.Contains(processName))))
                 {
                     return true;
                 }

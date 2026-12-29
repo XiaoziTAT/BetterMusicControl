@@ -14,35 +14,46 @@ internal sealed class MusicConfigWindow : Window
     private static readonly Vector4 AccentOcean = new(0.18f, 0.68f, 0.96f, 1f);
     private static readonly Vector4 AccentClaude = new(0.91f, 0.50f, 0.23f, 1f);
     private static readonly Vector4 AccentSilver = new(0.62f, 0.72f, 0.86f, 1f);
+    private static readonly Vector4 AccentJokebear = new(0.95f, 0.42f, 0.58f, 1f);
     private static readonly Vector4 WarnColor = new(1f, 0.62f, 0.36f, 1f);
     private static readonly Vector4 ErrorColor = new(1f, 0.48f, 0.44f, 1f);
 
     private readonly Plugin plugin;
-    private IReadOnlyList<SystemFontEntry> systemFonts = [];
+    private volatile IReadOnlyList<SystemFontEntry> systemFonts = [];
+    private volatile bool systemFontsLoaded;
+    private int systemFontScanInProgress;
     private string fontSearchFilter = string.Empty;
     private bool pendingColorSave;
     private string cachedSystemFontKey = string.Empty;
     private string? cachedSystemFontResolved;
     private string cachedCustomFontPath = string.Empty;
     private bool cachedCustomFontValid;
+    private bool editingCustomFontPath;
+    private string customFontPathBuffer = string.Empty;
     private bool editingQuickLaunchCustomPath;
     private string quickLaunchCustomPathBuffer = string.Empty;
+    private bool editingQuickLaunchCustomArgs;
     private string quickLaunchOverrideTargetKey = string.Empty;
     private bool editingQuickLaunchOverridePath;
     private string quickLaunchOverridePathBuffer = string.Empty;
-    private bool drawnThisFrame;
+    private bool hasWindowRect;
+    private bool collapsedThisFrame;
     private Vector2 lastWindowPos;
     private Vector2 lastWindowSize;
 
-    public bool ContainsScreenPoint(Vector2 pt) =>
-        IsOpen
-        && drawnThisFrame
-        && lastWindowSize.X > 1f
-        && lastWindowSize.Y > 1f
-        && pt.X >= lastWindowPos.X
-        && pt.X <= lastWindowPos.X + lastWindowSize.X
-        && pt.Y >= lastWindowPos.Y
-        && pt.Y <= lastWindowPos.Y + lastWindowSize.Y;
+    public bool ContainsScreenPoint(Vector2 pt)
+    {
+        if (!IsOpen || !hasWindowRect || lastWindowSize.X <= 1f || lastWindowSize.Y <= 1f)
+        {
+            return false;
+        }
+
+        var height = collapsedThisFrame ? MathF.Max(26f, ImGui.GetFrameHeight() + 4f) : lastWindowSize.Y;
+        return pt.X >= lastWindowPos.X
+            && pt.X <= lastWindowPos.X + lastWindowSize.X
+            && pt.Y >= lastWindowPos.Y
+            && pt.Y <= lastWindowPos.Y + height;
+    }
 
     public MusicConfigWindow(Plugin plugin)
         : base("BetterMusicControl · 设置###BetterMusicControlConfig")
@@ -59,12 +70,14 @@ internal sealed class MusicConfigWindow : Window
 
     public override void PreDraw()
     {
-        drawnThisFrame = false;
+        collapsedThisFrame = true;
     }
 
     public override void OnClose()
     {
-        drawnThisFrame = false;
+        hasWindowRect = false;
+        collapsedThisFrame = false;
+        CommitPendingCustomFontEdit();
         CommitPendingQuickLaunchEdits();
         if (pendingColorSave)
         {
@@ -75,7 +88,8 @@ internal sealed class MusicConfigWindow : Window
 
     public override void Draw()
     {
-        drawnThisFrame = true;
+        hasWindowRect = true;
+        collapsedThisFrame = false;
         lastWindowPos = ImGui.GetWindowPos();
         lastWindowSize = ImGui.GetWindowSize();
         var config = plugin.Config;
@@ -91,6 +105,9 @@ internal sealed class MusicConfigWindow : Window
             return;
         }
 
+        var fontsTabOpen = false;
+        var playerTabOpen = false;
+
         using (var tab = ImRaii.TabItem("外观###TabAppearance"))
         {
             if (tab)
@@ -104,6 +121,7 @@ internal sealed class MusicConfigWindow : Window
         {
             if (tab)
             {
+                fontsTabOpen = true;
                 ImGui.Spacing();
                 DrawFontsTab(config);
             }
@@ -122,9 +140,20 @@ internal sealed class MusicConfigWindow : Window
         {
             if (tab)
             {
+                playerTabOpen = true;
                 ImGui.Spacing();
                 DrawPlayerTab(config);
             }
+        }
+
+        if (!fontsTabOpen && editingCustomFontPath)
+        {
+            CommitPendingCustomFontEdit();
+        }
+
+        if (!playerTabOpen && (editingQuickLaunchCustomPath || editingQuickLaunchOverridePath || editingQuickLaunchCustomArgs))
+        {
+            CommitPendingQuickLaunchEdits();
         }
     }
 
@@ -136,6 +165,7 @@ internal sealed class MusicConfigWindow : Window
         var isDeepSeekSkin = config.ThemeStyle == OverlayThemeStyle.DeepSeekWhale;
         var isClaudeSkin = config.ThemeStyle == OverlayThemeStyle.ClaudeOjousama;
         var isGptSkin = config.ThemeStyle == OverlayThemeStyle.GptDragon;
+        var isJokebearSkin = config.ThemeStyle == OverlayThemeStyle.Jokebear;
         var isTransparentSkin = config.ThemeStyle == OverlayThemeStyle.TransparentLyric;
         var isNetEaseSkin = config.ThemeStyle == OverlayThemeStyle.NetEaseRed;
         var isCustomSkin = config.ThemeStyle == OverlayThemeStyle.Custom;
@@ -197,6 +227,17 @@ internal sealed class MusicConfigWindow : Window
         if (ImGui.IsItemHovered())
         {
             ImGui.SetTooltip("亮银魔法白龙主题：成年白龙娘银翼龙尾环抱悬浮窗，全套定制秘银符文图标。");
+        }
+
+        if (DrawSkinButton("自嘲熊绘本###SkinJokebear", isJokebearSkin, AccentJokebear))
+        {
+            config.ApplyJokebearPreset();
+            ApplySkinChange();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("自嘲熊简笔画手账主题：复古马卡龙视窗 + 全套重绘熊耳简笔画按键，歌词/控制/迷你/歌单 5 种不同姿态自嘲熊！");
         }
 
         ImGui.SameLine();
@@ -341,10 +382,14 @@ internal sealed class MusicConfigWindow : Window
             }
 
             ImGui.SameLine();
-            if (ImGui.Button("刷新###RefreshSystemFonts"))
+            var scanningFonts = Volatile.Read(ref systemFontScanInProgress) != 0;
+            using (ImRaii.Disabled(scanningFonts))
             {
-                systemFonts = SystemFontCatalog.ScanInstalledFonts();
-                cachedSystemFontKey = string.Empty;
+                if (ImGui.Button(scanningFonts ? "扫描中…###RefreshSystemFonts" : "刷新###RefreshSystemFonts"))
+                {
+                    TriggerSystemFontScanAsync();
+                    cachedSystemFontKey = string.Empty;
+                }
             }
 
             if (!string.Equals(cachedSystemFontKey, config.SystemFontFile, StringComparison.OrdinalIgnoreCase))
@@ -360,24 +405,32 @@ internal sealed class MusicConfigWindow : Window
         }
         else if (config.FontSource == OverlayFontSource.CustomFile)
         {
-            var customPath = config.CustomFontPath;
+            if (!editingCustomFontPath)
+            {
+                customFontPathBuffer = config.CustomFontPath ?? string.Empty;
+            }
+
+            var customPath = customFontPathBuffer;
             if (ImGui.InputTextWithHint("字体路径###CustomFontPath", @"支持 .ttf / .otf / .ttc", ref customPath, 512))
             {
-                config.CustomFontPath = customPath;
+                customFontPathBuffer = customPath;
+                editingCustomFontPath = true;
             }
 
             if (ImGui.IsItemDeactivatedAfterEdit())
             {
-                config.CustomFontPath = OverlayFontManager.NormalizeFontPath(config.CustomFontPath);
-                RefreshCustomFontValidation(config.CustomFontPath);
-                plugin.SaveConfig();
-                plugin.RequestFontRebuild(immediate: true);
+                CommitPendingCustomFontEdit();
+            }
+            else if (editingCustomFontPath && !ImGui.IsItemActive())
+            {
+                CommitPendingCustomFontEdit();
             }
 
             ImGui.SameLine();
             if (ImGui.Button("应用###ApplyCustomFont"))
             {
-                config.CustomFontPath = OverlayFontManager.NormalizeFontPath(config.CustomFontPath);
+                editingCustomFontPath = false;
+                config.CustomFontPath = OverlayFontManager.NormalizeFontPath(customFontPathBuffer);
                 RefreshCustomFontValidation(config.CustomFontPath);
                 plugin.SaveConfig();
                 plugin.RequestFontRebuild(immediate: true, forceReload: true);
@@ -541,7 +594,8 @@ internal sealed class MusicConfigWindow : Window
                     config,
                     VectorRenderTuning.IsDarkThemeSurface(config),
                     MathF.Round(config.PrimaryFontSize * config.UiScale),
-                    ImGui.GetMainViewport().Size.Y);
+                    ImGui.GetMainViewport().Size.Y,
+                    includeSummary: true);
                 ImGui.SameLine();
                 ImGui.TextDisabled(previewTuning.Summary);
             }
@@ -752,7 +806,7 @@ internal sealed class MusicConfigWindow : Window
             if (ImGui.SliderInt("黑胶大小###MiniVinylSize", ref miniVinylSize, 48, 240, "%d px"))
             {
                 config.MiniVinylSize = Math.Clamp(miniVinylSize, 48, 240);
-                plugin.OverlayWindow.RequestSizeApply();
+                plugin.OverlayWindow.RequestSizeApply(prewarmFonts: false);
             }
 
             SaveAfterEdit();
@@ -794,19 +848,27 @@ internal sealed class MusicConfigWindow : Window
         if (ImGui.SliderInt("悬浮窗宽度###WindowWidth", ref width, 400, 900))
         {
             config.WindowWidth = Math.Clamp(width, 400, 900);
-            plugin.OverlayWindow.RequestSizeApply();
+            plugin.OverlayWindow.RequestSizeApply(prewarmFonts: false);
         }
 
-        SaveAfterEdit();
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            plugin.OverlayWindow.RequestFontPrewarm();
+            plugin.SaveConfig();
+        }
 
         var height = config.WindowHeight;
         if (ImGui.SliderInt("悬浮窗高度###WindowHeight", ref height, 110, 220))
         {
             config.WindowHeight = Math.Clamp(height, 110, 220);
-            plugin.OverlayWindow.RequestSizeApply();
+            plugin.OverlayWindow.RequestSizeApply(prewarmFonts: false);
         }
 
-        SaveAfterEdit();
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            plugin.OverlayWindow.RequestFontPrewarm();
+            plugin.SaveConfig();
+        }
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -1013,13 +1075,19 @@ internal sealed class MusicConfigWindow : Window
                 if (ImGui.InputTextWithHint("启动参数###QuickLaunchCustomArgs", "可选，留空即可", ref customArgs, 256))
                 {
                     config.QuickLaunchCustomArgs = customArgs;
+                    editingQuickLaunchCustomArgs = true;
                 }
 
-                SaveAfterEdit();
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    editingQuickLaunchCustomArgs = false;
+                    config.QuickLaunchCustomArgs = config.QuickLaunchCustomArgs?.Trim() ?? string.Empty;
+                    plugin.SaveConfig();
+                }
             }
             else if (!string.Equals(resolved.Key, PlayerLauncher.CustomKey, StringComparison.OrdinalIgnoreCase))
             {
-                if (editingQuickLaunchCustomPath)
+                if (editingQuickLaunchCustomPath || editingQuickLaunchCustomArgs)
                 {
                     CommitPendingQuickLaunchEdits();
                 }
@@ -1043,7 +1111,7 @@ internal sealed class MusicConfigWindow : Window
 
                 var editedOverride = quickLaunchOverridePathBuffer;
                 if (ImGui.InputTextWithHint(
-                        "自定义路径###QuickLaunchOverridePath",
+                        $"自定义路径###QuickLaunchOverridePath_{resolved.Key}",
                         "留空自动检测",
                         ref editedOverride,
                         512))
@@ -1285,7 +1353,7 @@ internal sealed class MusicConfigWindow : Window
         }
     }
 
-    private void RefreshCustomFontValidation(string path)
+    private void RefreshCustomFontValidation(string? path)
     {
         cachedCustomFontPath = path ?? string.Empty;
         cachedCustomFontValid = OverlayFontManager.IsValidFontFile(cachedCustomFontPath);
@@ -1293,10 +1361,50 @@ internal sealed class MusicConfigWindow : Window
 
     private void EnsureSystemFontsLoaded()
     {
-        if (systemFonts.Count == 0)
+        if (!systemFontsLoaded)
         {
-            systemFonts = SystemFontCatalog.ScanInstalledFonts();
+            TriggerSystemFontScanAsync();
         }
+    }
+
+    private void TriggerSystemFontScanAsync()
+    {
+        if (Interlocked.CompareExchange(ref systemFontScanInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var scanned = SystemFontCatalog.ScanInstalledFonts();
+                systemFonts = scanned;
+            }
+            catch
+            {
+            }
+            finally
+            {
+                systemFontsLoaded = true;
+                Interlocked.Exchange(ref systemFontScanInProgress, 0);
+            }
+        });
+    }
+
+    private void CommitPendingCustomFontEdit()
+    {
+        if (!editingCustomFontPath)
+        {
+            return;
+        }
+
+        editingCustomFontPath = false;
+        var config = plugin.Config;
+        config.CustomFontPath = OverlayFontManager.NormalizeFontPath(customFontPathBuffer);
+        RefreshCustomFontValidation(config.CustomFontPath);
+        plugin.SaveConfig();
+        plugin.RequestFontRebuild(immediate: true);
     }
 
     private void CommitPendingQuickLaunchEdits()
@@ -1308,6 +1416,13 @@ internal sealed class MusicConfigWindow : Window
         {
             editingQuickLaunchCustomPath = false;
             config.QuickLaunchCustomPath = PlayerLauncher.NormalizeExecutablePath(quickLaunchCustomPathBuffer);
+            changed = true;
+        }
+
+        if (editingQuickLaunchCustomArgs)
+        {
+            editingQuickLaunchCustomArgs = false;
+            config.QuickLaunchCustomArgs = config.QuickLaunchCustomArgs?.Trim() ?? string.Empty;
             changed = true;
         }
 

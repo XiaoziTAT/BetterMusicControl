@@ -40,6 +40,7 @@ internal sealed class NetEasePlaybackLogReader
     private static readonly byte[] EncodeTable = CreateEncodeTable();
     private static readonly byte EncodedNewline = EncodeTable[0x0a];
 
+    private readonly object pollLock = new();
     private string? logPath;
     private long offset;
     private byte[] carry = [];
@@ -66,7 +67,32 @@ internal sealed class NetEasePlaybackLogReader
     public readonly record struct PlaybackStartEvent(DateTime EventUtc, string SongId);
     public readonly record struct LogEvents(SeekEvent? Seek, PlaybackStartEvent? Start);
 
-    public string CurrentMode { get; private set; } = string.Empty;
+    private string currentMode = string.Empty;
+    private bool? smtcEnabled;
+
+    public string CurrentMode
+    {
+        get
+        {
+            lock (pollLock)
+            {
+                return currentMode;
+            }
+        }
+        private set => currentMode = value;
+    }
+
+    public bool? SmtcEnabled
+    {
+        get
+        {
+            lock (pollLock)
+            {
+                return smtcEnabled;
+            }
+        }
+        private set => smtcEnabled = value;
+    }
 
     /// <summary>
     /// Returns the continuously tracked playback position for NetEase based on
@@ -82,6 +108,26 @@ internal sealed class NetEasePlaybackLogReader
         out TimeSpan position,
         out TimeSpan duration,
         bool allowUnknownSongId = false)
+    {
+        lock (pollLock)
+        {
+            return TryGetTrackedPositionUnlocked(
+                expectedSongId,
+                smtcIsPlaying,
+                minEventUptimeMs,
+                out position,
+                out duration,
+                allowUnknownSongId);
+        }
+    }
+
+    private bool TryGetTrackedPositionUnlocked(
+        string? expectedSongId,
+        bool smtcIsPlaying,
+        long minEventUptimeMs,
+        out TimeSpan position,
+        out TimeSpan duration,
+        bool allowUnknownSongId)
     {
         position = TimeSpan.Zero;
         duration = TimeSpan.Zero;
@@ -197,6 +243,14 @@ internal sealed class NetEasePlaybackLogReader
 
     public void Initialize()
     {
+        lock (pollLock)
+        {
+            InitializeUnlocked();
+        }
+    }
+
+    private void InitializeUnlocked()
+    {
         try
         {
             var path = FindLogPath();
@@ -209,6 +263,7 @@ internal sealed class NetEasePlaybackLogReader
             offset = 0;
             carry = [];
             CurrentMode = string.Empty;
+            SmtcEnabled = null;
             ResetTrackedPlayback();
             SeedFromLogTail(path);
             initialized = true;
@@ -221,11 +276,19 @@ internal sealed class NetEasePlaybackLogReader
 
     public LogEvents Poll()
     {
+        lock (pollLock)
+        {
+            return PollUnlocked();
+        }
+    }
+
+    private LogEvents PollUnlocked()
+    {
         try
         {
             if (!initialized)
             {
-                Initialize();
+                InitializeUnlocked();
                 if (!initialized)
                 {
                     return default;
@@ -336,22 +399,30 @@ internal sealed class NetEasePlaybackLogReader
                     CurrentMode = mode;
                 }
 
+                if (TryParseSmtcEnableLine(line, out var smtcEnabled))
+                {
+                    SmtcEnabled = smtcEnabled;
+                }
+
                 ApplyTimelineLine(line, nowUptime);
 
-                var match = SeekRegex.Match(line);
-                if (match.Success
-                    && double.TryParse(
-                        match.Groups[1].Value,
-                        NumberStyles.Float,
-                        CultureInfo.InvariantCulture,
-                        out var seconds)
-                    && double.IsFinite(seconds)
-                    && seconds >= 0
-                    && seconds <= 86_400)
+                if (line.Contains("setPlayingPosition", StringComparison.Ordinal))
                 {
-                    latestSeek = new SeekEvent(TimeSpan.FromSeconds(seconds), EventTimeOf(line));
-                    latestStart = null;
-                    continue;
+                    var match = SeekRegex.Match(line);
+                    if (match.Success
+                        && double.TryParse(
+                            match.Groups[1].Value,
+                            NumberStyles.Float,
+                            CultureInfo.InvariantCulture,
+                            out var seconds)
+                        && double.IsFinite(seconds)
+                        && seconds >= 0
+                        && seconds <= 86_400)
+                    {
+                        latestSeek = new SeekEvent(TimeSpan.FromSeconds(seconds), EventTimeOf(line));
+                        latestStart = null;
+                        continue;
+                    }
                 }
 
                 if (TryParseStartLine(line, out var songId))
@@ -479,6 +550,24 @@ internal sealed class NetEasePlaybackLogReader
 
                     read = lastNl;
                 }
+                else
+                {
+                    // Trim truncated trailing partial line (which may split a multi-byte UTF-8 sequence).
+                    var lastNl = -1;
+                    for (var idx = read - 1; idx >= 0; idx--)
+                    {
+                        if (buffer[idx] == EncodedNewline)
+                        {
+                            lastNl = idx;
+                            break;
+                        }
+                    }
+
+                    if (lastNl >= 0)
+                    {
+                        read = lastNl;
+                    }
+                }
 
                 var decoded = Decode(buffer.AsSpan(0, read));
                 var lines = decoded.Split('\n');
@@ -524,19 +613,43 @@ internal sealed class NetEasePlaybackLogReader
                     }
                 }
 
-                if (CurrentMode.Length > 0 && (foundTimelineStart || timelineChunkCount >= maxTimelineChunks))
+                if (!SmtcEnabled.HasValue)
+                {
+                    bool? latestSmtc = null;
+                    for (var li = startPos > 0 ? 1 : 0; li < lines.Length; li++)
+                    {
+                        if (TryParseSmtcEnableLine(lines[li], out var smtcEnabled))
+                        {
+                            latestSmtc = smtcEnabled;
+                        }
+                    }
+
+                    if (latestSmtc.HasValue)
+                    {
+                        SmtcEnabled = latestSmtc;
+                    }
+                }
+
+                if (CurrentMode.Length > 0
+                    && SmtcEnabled.HasValue
+                    && (foundTimelineStart || timelineChunkCount >= maxTimelineChunks))
                 {
                     break;
                 }
 
-                if (startPos <= 0)
+                if (startPos <= 0 || remaining <= toRead)
                 {
                     break;
                 }
 
-                // Overlap by 1 KB so a mode-switch line straddling two 2 MB chunks is not split.
-                const int overlapBytes = 1024;
-                var advance = Math.Max(1, toRead - overlapBytes);
+                // Overlap by 16 KB so large JSON start/mode lines straddling 2 MB chunks are not split.
+                const int overlapBytes = 16 * 1024;
+                if (toRead <= overlapBytes)
+                {
+                    break;
+                }
+
+                var advance = toRead - overlapBytes;
                 endPos -= advance;
                 remaining -= advance;
             }
@@ -800,6 +913,38 @@ internal sealed class NetEasePlaybackLogReader
             _ => string.Empty,
         };
         return mode.Length > 0;
+    }
+
+    private static bool TryParseSmtcEnableLine(string line, out bool enabled)
+    {
+        enabled = false;
+        const string marker = "[SMTCWrapper] SMTC enable=";
+        var idx = line.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        var valueIdx = idx + marker.Length;
+        if (valueIdx >= line.Length)
+        {
+            return false;
+        }
+
+        var ch = line[valueIdx];
+        if (ch == '1')
+        {
+            enabled = true;
+            return true;
+        }
+
+        if (ch == '0')
+        {
+            enabled = false;
+            return true;
+        }
+
+        return false;
     }
 
     private static DateTime EventTimeOf(string line)

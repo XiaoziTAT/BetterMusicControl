@@ -16,29 +16,29 @@ internal static class WindowsSqlite
     private const int Row = 100;
     private const int Done = 101;
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_open_v2(byte[] filename, out nint database, int flags, nint vfs);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_close(nint database);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_prepare_v2(
         nint database, byte[] sql, int byteCount, out nint statement, out nint tail);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_step(nint statement);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_finalize(nint statement);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern nint sqlite3_column_text(nint statement, int column);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_column_bytes(nint statement, int column);
 
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Winapi)]
     private static extern int sqlite3_column_count(nint statement);
 
     internal static string BuildImmutableSqliteUri(string databasePath)
@@ -107,9 +107,7 @@ internal static class WindowsSqlite
                             continue;
                         }
 
-                        var buffer = new byte[length];
-                        Marshal.Copy(pointer, buffer, 0, length);
-                        row[column] = Encoding.UTF8.GetString(buffer);
+                        row[column] = Marshal.PtrToStringUTF8(pointer, length) ?? string.Empty;
                     }
 
                     rows.Add(row);

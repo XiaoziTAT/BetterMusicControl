@@ -61,9 +61,17 @@ internal sealed class QqMusicNativeAdapter : IDisposable
                 return false;
             }
 
-            if (target is { } cached && TryReadAt(cached, out snapshot))
+            if (target is { } cached)
             {
-                return true;
+                if (TryReadAt(cached, out snapshot, out var targetAlive))
+                {
+                    return true;
+                }
+
+                if (targetAlive)
+                {
+                    return false;
+                }
             }
 
             target = null;
@@ -80,14 +88,9 @@ internal sealed class QqMusicNativeAdapter : IDisposable
                 return false;
             }
 
-            if (TryReadAt(discovered, out snapshot))
-            {
-                target = discovered;
-                Volatile.Write(ref processId, discovered.ProcessId);
-                return true;
-            }
-
-            return false;
+            target = discovered;
+            Volatile.Write(ref processId, discovered.ProcessId);
+            return TryReadAt(discovered, out snapshot, out _);
         }
     }
 
@@ -526,9 +529,10 @@ internal sealed class QqMusicNativeAdapter : IDisposable
         }
     }
 
-    private bool TryReadAt(Target current, out QqMusicNativeSnapshot snapshot)
+    private bool TryReadAt(Target current, out QqMusicNativeSnapshot snapshot, out bool targetAlive)
     {
         snapshot = default;
+        targetAlive = false;
         try
         {
             if (!TryOpenTarget(current, out var process))
@@ -536,6 +540,7 @@ internal sealed class QqMusicNativeAdapter : IDisposable
                 return false;
             }
 
+            targetAlive = true;
             using (process)
             {
                 var first = ReadSongId(process, current, out var restored);

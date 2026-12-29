@@ -457,7 +457,15 @@ internal readonly record struct KugouPlayerModuleLayout(
             return 0;
         }
 
-        var pdataBytes = image.Slice(pdata.PointerToRawData, pdata.SizeOfRawData);
+        var pdataLength = pdata.VirtualSize > 0
+            ? Math.Min(pdata.VirtualSize, pdata.SizeOfRawData)
+            : pdata.SizeOfRawData;
+        if (pdataLength < 12)
+        {
+            return 0;
+        }
+
+        var pdataBytes = image.Slice(pdata.PointerToRawData, pdataLength);
         var resolvedSlots = new HashSet<int>();
 
         foreach (var anchor in SeekAnchorStrings)
@@ -735,6 +743,14 @@ internal readonly record struct KugouPlayerModuleLayout(
         out int beginAddress,
         out int endAddress)
     {
+        if (rva < 0)
+        {
+            beginAddress = 0;
+            endAddress = 0;
+            return false;
+        }
+
+        var target = (uint)rva;
         var count = pdataBytes.Length / 12;
         var low = 0;
         var high = count - 1;
@@ -742,20 +758,25 @@ internal readonly record struct KugouPlayerModuleLayout(
         {
             var mid = (low + high) >>> 1;
             var off = mid * 12;
-            var begin = BinaryPrimitives.ReadInt32LittleEndian(pdataBytes.Slice(off, 4));
-            var end = BinaryPrimitives.ReadInt32LittleEndian(pdataBytes.Slice(off + 4, 4));
-            if (rva < begin)
+            var begin = BinaryPrimitives.ReadUInt32LittleEndian(pdataBytes.Slice(off, 4));
+            var end = BinaryPrimitives.ReadUInt32LittleEndian(pdataBytes.Slice(off + 4, 4));
+            // Trailing zero-padded entries after the real .pdata table always lie to the right.
+            if (begin == 0 && end == 0)
             {
                 high = mid - 1;
             }
-            else if (rva >= end)
+            else if (target < begin)
+            {
+                high = mid - 1;
+            }
+            else if (target >= end)
             {
                 low = mid + 1;
             }
             else
             {
-                beginAddress = begin;
-                endAddress = end;
+                beginAddress = (int)begin;
+                endAddress = (int)end;
                 return true;
             }
         }

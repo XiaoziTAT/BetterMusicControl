@@ -37,12 +37,16 @@ internal static class NetEaseSeekBridge
     private const uint LwaAlpha = 0x00000002;
     private const uint LsfwLock = 1;
     private const uint LsfwUnlock = 2;
+    private const uint SeeMaskNoCloseProcess = 0x00000040;
     private const uint SeeMaskNoAsync = 0x00000100;
     private const uint SeeMaskFlagNoUi = 0x00000400;
+    private const uint ForwarderExitWaitMs = 500;
     private static readonly IntPtr HwndTopmost = new(-1);
 
     private static readonly object Guard = new();
+    private static readonly object SendSerializeLock = new();
     private static GuardContext? activeContext;
+    private static Thread? guardThread;
     private static bool isShutDown;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -67,6 +71,12 @@ internal static class NetEaseSeekBridge
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ShellExecuteExW(ref ShellExecuteInfo executeInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -183,6 +193,14 @@ internal static class NetEaseSeekBridge
             sendDirect = activeContext is { } ctx
                 ? HasOriginallyVisibleMainWindow(ctx)
                 : HasVisibleNetEaseWindow();
+            if (sendDirect && activeContext is { } blindingCtx)
+            {
+                // Restore the blinded main window before sending direct mode switch so
+                // switchPlayingMode's paintable-window requirement is satisfied.
+                RestoreAll(blindingCtx);
+                activeContext = null;
+                Monitor.PulseAll(Guard);
+            }
         }
 
         return sendDirect ? TrySendDirect(json) : TrySend(json);
@@ -254,101 +272,144 @@ internal static class NetEaseSeekBridge
     {
         var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
 
-        lock (Guard)
+        // Serialize consecutive orpheus:// --webcmd launches and wait for the
+        // short-lived forwarder process to finish handing off its IPC message
+        // so back-to-back commands (e.g. playingList/clear -> play/song ->
+        // addToNext) never collide on NetEase's single-instance IPC check.
+        lock (SendSerializeLock)
         {
-            if (isShutDown)
+            var spawnedProcess = IntPtr.Zero;
+            try
             {
-                return false;
-            }
-
-            var processIds = GetNetEaseProcessIds();
-            if (processIds.Count == 0)
-            {
-                return false;
-            }
-
-            // NetEase's white border/frame windows (OrpheusShadow) are
-            // re-shown by the client after webcmd. Mute them before sending and
-            // never un-mute them (they are not part of the normal content).
-            MuteShadowWindows(processIds);
-
-            var isNew = activeContext is null;
-            var context = activeContext ??= new GuardContext
-            {
-                ForegroundBefore = GetForegroundWindow(),
-            };
-            lock (context.Sync)
-            {
-                foreach (var pid in processIds)
+                lock (Guard)
                 {
-                    context.ProcessIds.Add(pid);
+                    if (isShutDown)
+                    {
+                        return false;
+                    }
+
+                    var processIds = GetNetEaseProcessIds();
+                    if (processIds.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    // NetEase's white border/frame windows (OrpheusShadow) are
+                    // re-shown by the client after webcmd. Mute them before sending and
+                    // never un-mute them (they are not part of the normal content).
+                    MuteShadowWindows(processIds);
+
+                    var isNew = activeContext is null;
+                    var context = activeContext ??= new GuardContext
+                    {
+                        ForegroundBefore = GetForegroundWindow(),
+                    };
+                    lock (context.Sync)
+                    {
+                        foreach (var pid in processIds)
+                        {
+                            context.ProcessIds.Add(pid);
+                        }
+                    }
+
+                    if (isNew)
+                    {
+                        CaptureInitialWindows(context);
+                    }
+
+                    BlindWindows(context);
+                    context.LastSeekTicks = Environment.TickCount64;
+                    if (!context.LockedForeground && LockSetForegroundWindow(LsfwLock))
+                    {
+                        context.LockedForeground = true;
+                    }
+
+                    // Keep the game as the shell owner and request a non-activating
+                    // launch. The protocol handler may still briefly notify Explorer,
+                    // so the guard immediately restores the original foreground when
+                    // the taskbar or a CloudMusic window wins focus.
+                    if (!TryShellExecuteNoActivate(context.ForegroundBefore, uri, out spawnedProcess))
+                    {
+                        if (isNew && !context.GuardStarted)
+                        {
+                            RestoreAll(context);
+                            activeContext = null;
+                        }
+
+                        return false;
+                    }
+
+                    if (!context.GuardStarted)
+                    {
+                        context.GuardStarted = true;
+                        var guard = new Thread(() => GuardLoop(context))
+                        {
+                            IsBackground = true,
+                            Name = "MediaControlOverlay.NetEaseSeekGuard",
+                        };
+                        guardThread = guard;
+                        guard.Start();
+                    }
+
+                    RestoreFocusIfStolen(context);
+                }
+
+                // Wait outside Guard lock so GuardLoop can keep blinding &
+                // restoring focus freely while the forwarder delivers IPC.
+                WaitForForwarderExit(spawnedProcess);
+                return true;
+            }
+            finally
+            {
+                if (spawnedProcess != IntPtr.Zero)
+                {
+                    CloseHandle(spawnedProcess);
                 }
             }
-
-            if (isNew)
-            {
-                CaptureInitialWindows(context);
-            }
-
-            BlindWindows(context);
-            context.LastSeekTicks = Environment.TickCount64;
-            if (!context.LockedForeground && LockSetForegroundWindow(LsfwLock))
-            {
-                context.LockedForeground = true;
-            }
-
-            // Keep the game as the shell owner and request a non-activating
-            // launch. The protocol handler may still briefly notify Explorer,
-            // so the guard immediately restores the original foreground when
-            // the taskbar or a CloudMusic window wins focus.
-            if (!TryShellExecuteNoActivate(context.ForegroundBefore, uri))
-            {
-                if (isNew && !context.GuardStarted)
-                {
-                    RestoreAll(context);
-                    activeContext = null;
-                }
-
-                return false;
-            }
-
-            if (!context.GuardStarted)
-            {
-                context.GuardStarted = true;
-                var guard = new Thread(() => GuardLoop(context))
-                {
-                    IsBackground = true,
-                    Name = "MediaControlOverlay.NetEaseSeekGuard",
-                };
-                guard.Start();
-            }
-
-            RestoreFocusIfStolen(context);
-
-            return true;
         }
     }
 
     private static bool TrySendDirect(string json)
     {
-        lock (Guard)
+        lock (SendSerializeLock)
         {
-            if (isShutDown)
+            lock (Guard)
             {
-                return false;
+                if (isShutDown)
+                {
+                    return false;
+                }
+            }
+
+            var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+            var spawnedProcess = IntPtr.Zero;
+            try
+            {
+                if (!TryShellExecuteNoActivate(GetForegroundWindow(), uri, out spawnedProcess))
+                {
+                    return false;
+                }
+
+                WaitForForwarderExit(spawnedProcess);
+                return true;
+            }
+            finally
+            {
+                if (spawnedProcess != IntPtr.Zero)
+                {
+                    CloseHandle(spawnedProcess);
+                }
             }
         }
-
-        var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
-        return TryShellExecuteNoActivate(GetForegroundWindow(), uri);
     }
 
-    private static bool TryShellExecuteNoActivate(IntPtr owner, string uri)
+    private static bool TryShellExecuteNoActivate(IntPtr owner, string uri, out IntPtr processHandle)
     {
+        processHandle = IntPtr.Zero;
         var executeInfo = new ShellExecuteInfo
         {
             CbSize = Marshal.SizeOf<ShellExecuteInfo>(),
-            FMask = SeeMaskNoAsync | SeeMaskFlagNoUi,
+            FMask = SeeMaskNoCloseProcess | SeeMaskNoAsync | SeeMaskFlagNoUi,
             Hwnd = owner,
             Verb = "open",
             File = uri,
@@ -357,12 +418,45 @@ internal static class NetEaseSeekBridge
 
         try
         {
-            return ShellExecuteExW(ref executeInfo)
+            var ok = ShellExecuteExW(ref executeInfo)
                 && executeInfo.HInstApp.ToInt64() > 32;
+            if (ok)
+            {
+                processHandle = executeInfo.Process;
+                return true;
+            }
+
+            if (executeInfo.Process != IntPtr.Zero)
+            {
+                CloseHandle(executeInfo.Process);
+            }
+
+            return false;
         }
         catch
         {
+            if (executeInfo.Process != IntPtr.Zero)
+            {
+                CloseHandle(executeInfo.Process);
+            }
+
             return false;
+        }
+    }
+
+    private static void WaitForForwarderExit(IntPtr processHandle)
+    {
+        if (processHandle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            WaitForSingleObject(processHandle, ForwarderExitWaitMs);
+        }
+        catch
+        {
         }
     }
 
@@ -389,24 +483,45 @@ internal static class NetEaseSeekBridge
     {
         try
         {
-            var processes = Process.GetProcessesByName("cloudmusic");
-            var found = false;
-            foreach (var process in processes)
+            var pids = new HashSet<uint>();
+            foreach (var process in Process.GetProcessesByName("cloudmusic"))
             {
                 using (process)
                 {
-                    if (found)
-                    {
-                        continue;
-                    }
-
-                    var handle = process.MainWindowHandle;
-                    if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle))
-                    {
-                        found = true;
-                    }
+                    pids.Add((uint)process.Id);
                 }
             }
+
+            if (pids.Count == 0)
+            {
+                return false;
+            }
+
+            var found = false;
+            EnumWindows(
+                (handle, _) =>
+                {
+                    GetWindowThreadProcessId(handle, out var pid);
+                    if (!pids.Contains(pid))
+                    {
+                        return true;
+                    }
+
+                    if (!IsWindowVisible(handle) || IsIconic(handle))
+                    {
+                        return true;
+                    }
+
+                    var cls = GetWindowClassName(handle);
+                    if (cls is "OrpheusBrowserHost" or "MiniPlayer")
+                    {
+                        found = true;
+                        return false;
+                    }
+
+                    return true;
+                },
+                IntPtr.Zero);
 
             return found;
         }
@@ -425,6 +540,7 @@ internal static class NetEaseSeekBridge
             {
                 RestoreAll(context);
                 activeContext = null;
+                Monitor.PulseAll(Guard);
             }
         }
     }
@@ -439,6 +555,7 @@ internal static class NetEaseSeekBridge
 
     public static void Shutdown()
     {
+        Thread? threadToJoin;
         lock (Guard)
         {
             isShutDown = true;
@@ -446,6 +563,20 @@ internal static class NetEaseSeekBridge
             {
                 RestoreAll(context);
                 activeContext = null;
+            }
+
+            threadToJoin = guardThread;
+            Monitor.PulseAll(Guard);
+        }
+
+        if (threadToJoin is not null && threadToJoin != Thread.CurrentThread)
+        {
+            try
+            {
+                threadToJoin.Join(300);
+            }
+            catch
+            {
             }
         }
     }
@@ -456,10 +587,15 @@ internal static class NetEaseSeekBridge
         {
             while (true)
             {
-                Thread.Sleep(40);
                 lock (Guard)
                 {
-                    if (!ReferenceEquals(activeContext, context))
+                    if (!ReferenceEquals(activeContext, context) || isShutDown)
+                    {
+                        return;
+                    }
+
+                    Monitor.Wait(Guard, 40);
+                    if (!ReferenceEquals(activeContext, context) || isShutDown)
                     {
                         return;
                     }
@@ -805,18 +941,23 @@ internal static class NetEaseSeekBridge
             // Fall back to identifying NetEase's top-level windows below.
         }
 
-        // Some hosts cannot enumerate other processes by name in their
-        // sandboxed process view, while their windows are still enumerable.
-        // NetEase's top-level classes are stable enough to recover its PID.
+        if (result.Count > 0)
+        {
+            return result;
+        }
+
+        // Fallback only when Process.GetProcessesByName found nothing:
+        // recover NetEase PID via top-level window classes with a single reused StringBuilder.
         try
         {
+            var className = new StringBuilder(96);
             EnumWindows(
                 (handle, _) =>
                 {
-                    var className = new StringBuilder(96);
+                    className.Clear();
                     GetClassNameW(handle, className, className.Capacity);
                     var name = className.ToString();
-                    if (name is "OrpheusBrowserHost" or "MiniPlayer" or "DesktopLyrics" or "icon"
+                    if (name is "OrpheusBrowserHost"
                         || name.StartsWith("OrpheusShadow", StringComparison.OrdinalIgnoreCase))
                     {
                         GetWindowThreadProcessId(handle, out var processId);

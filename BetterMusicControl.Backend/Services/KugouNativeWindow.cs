@@ -93,6 +93,30 @@ internal static class KugouNativeWindow
     [DllImport("user32.dll")]
     private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);
 
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
+    internal const int MaxReplaceQueueTracks = 500;
+
+    internal static (int SliceStart, int SliceCount, int AdjustedStart) ComputeWebQueueSlice(
+        int totalWebTracks,
+        int mappedStart)
+    {
+        if (totalWebTracks <= 0)
+        {
+            return (0, 0, -1);
+        }
+
+        var clampedStart = Math.Clamp(mappedStart, 0, totalWebTracks - 1);
+        if (totalWebTracks <= MaxReplaceQueueTracks)
+        {
+            return (0, totalWebTracks, clampedStart);
+        }
+
+        var sliceStart = Math.Clamp(clampedStart - MaxReplaceQueueTracks / 2, 0, totalWebTracks - MaxReplaceQueueTracks);
+        return (sliceStart, MaxReplaceQueueTracks, clampedStart - sliceStart);
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect
     {
@@ -218,16 +242,7 @@ internal static class KugouNativeWindow
         // Bound payload size cleanly for very large playlists (500+ songs) by
         // taking a contiguous window centered around the clicked track so
         // WM_COPYDATA stays instant on every machine.
-        const int maxTracks = 500;
-        var sliceStart = 0;
-        var sliceCount = webTracks.Count;
-        if (webTracks.Count > maxTracks)
-        {
-            sliceStart = Math.Clamp(mappedStart - maxTracks / 2, 0, webTracks.Count - maxTracks);
-            sliceCount = maxTracks;
-        }
-
-        var adjustedStart = mappedStart - sliceStart;
+        var (sliceStart, sliceCount, adjustedStart) = ComputeWebQueueSlice(webTracks.Count, mappedStart);
         var files = new List<Dictionary<string, object>>(sliceCount);
         for (var i = 0; i < sliceCount; i++)
         {
@@ -457,6 +472,23 @@ internal static class KugouNativeWindow
         return nint.Zero;
     }
 
+    private static double GetWindowDpiScale(nint window)
+    {
+        try
+        {
+            var dpi = GetDpiForWindow(window);
+            if (dpi is >= 72 and <= 480)
+            {
+                return dpi / 96.0;
+            }
+        }
+        catch
+        {
+        }
+
+        return 1.0;
+    }
+
     public static bool TryControl(int processId, MediaControlKind command)
     {
         if (processId <= 0)
@@ -466,25 +498,30 @@ internal static class KugouNativeWindow
 
         var mainWindow = FindMainWindow(processId);
         if (mainWindow == nint.Zero
-            || !TryGetEffectiveClientSize(mainWindow, out var width, out var height)
-            || width < 480
-            || height < 200)
+            || !TryGetEffectiveClientSize(mainWindow, out var width, out var height))
+        {
+            return false;
+        }
+
+        var dpiScale = GetWindowDpiScale(mainWindow);
+        if (width < (int)Math.Round(480 * dpiScale)
+            || height < (int)Math.Round(200 * dpiScale))
         {
             return false;
         }
 
         // Footer transport controls in KuGou 20.1.x: previous / play-pause /
-        // next, vertically 39 px above the bottom of the client area.
+        // next, vertically 39 logical px above the bottom of the client area.
         var center = width / 2;
-        var y = height - 39;
+        var y = height - (int)Math.Round(39 * dpiScale);
         var x = command switch
         {
             MediaControlKind.PlayPause or MediaControlKind.Play or MediaControlKind.Pause => center,
-            MediaControlKind.Next => center + 54,
-            MediaControlKind.Previous => center - 52,
+            MediaControlKind.Next => center + (int)Math.Round(54 * dpiScale),
+            MediaControlKind.Previous => center - (int)Math.Round(52 * dpiScale),
             _ => -1,
         };
-        return x > 0 && Click(mainWindow, x, y);
+        return x > 0 && y > 0 && Click(mainWindow, x, y);
     }
 
     private static bool Click(nint window, int x, int y)
@@ -567,17 +604,18 @@ internal static class KugouNativeWindow
             return false;
         }
 
-        if (width < 480 || height < 200)
+        var dpiScale = GetWindowDpiScale(mainWindow);
+        if (width < (int)Math.Round(480 * dpiScale) || height < (int)Math.Round(200 * dpiScale))
         {
             return false;
         }
 
-        // KuGou 20.1.x anchors this icon 254 px from the right and 39 px from
+        // KuGou 20.1.x anchors this icon 254 logical px from the right and 39 logical px from
         // the bottom. If a future layout moves it, no popup appears and the
         // method fails closed without clicking random content.
-        var x = width - 254;
-        var y = height - 39;
-        return Click(mainWindow, x, y);
+        var x = width - (int)Math.Round(254 * dpiScale);
+        var y = height - (int)Math.Round(39 * dpiScale);
+        return x > 0 && y > 0 && Click(mainWindow, x, y);
     }
 
     private static bool TryGetEffectiveClientSize(nint window, out int width, out int height)

@@ -53,9 +53,26 @@ internal static class LyricWrapLayout
         var bestSplit = maxFit;
         var bestScore = float.NegativeInfinity;
 
+        // Precompute O(N) cumulative visual-width estimates calibrated to exact totalW
+        // so candidate scoring executes in microseconds instead of 50-100 GDI+ MeasureString calls.
+        var len = normalized.Length;
+        Span<float> cumWeight = len <= 256 ? stackalloc float[len + 1] : new float[len + 1];
+        cumWeight[0] = 0f;
+        for (var i = 0; i < len; i++)
+        {
+            cumWeight[i + 1] = cumWeight[i] + EstimateCharWeight(normalized[i]);
+        }
+
+        var weightToPx = cumWeight[len] > 0.001f ? totalW / cumWeight[len] : 0f;
+
+        // Track top-3 candidate split indices by fast heuristic score, then verify them
+        // with exact measureWidth so final typographic decisions remain 100% accurate.
+        int top0 = -1, top1 = -1, top2 = -1;
+        float sc0 = float.NegativeInfinity, sc1 = float.NegativeInfinity, sc2 = float.NegativeInfinity;
+
         for (var k = minSplit; k <= maxFit; k++)
         {
-            if (k >= normalized.Length)
+            if (k >= len)
             {
                 break;
             }
@@ -69,9 +86,75 @@ internal static class LyricWrapLayout
                 continue;
             }
 
-            // Skip breaks right after spaces (prefer breaking AT the space boundary itself so trim is clean).
-            var firstRaw = normalized[..k];
-            var firstTrimmed = firstRaw.TrimEnd();
+            var firstEnd = k;
+            while (firstEnd > 0 && char.IsWhiteSpace(normalized[firstEnd - 1])) firstEnd--;
+            var secondStart = k;
+            while (secondStart < len && char.IsWhiteSpace(normalized[secondStart])) secondStart++;
+            if (firstEnd == 0 || secondStart >= len)
+            {
+                continue;
+            }
+
+            var estFirstW = cumWeight[firstEnd] * weightToPx;
+            if (estFirstW > maxWidth * 1.06f)
+            {
+                continue;
+            }
+
+            var estSecondW = (cumWeight[len] - cumWeight[secondStart]) * weightToPx;
+            var score = ScoreSplit(
+                normalized,
+                firstEnd,
+                secondStart,
+                leftChar,
+                rightChar,
+                estFirstW,
+                estSecondW,
+                maxWidth,
+                targetFirstW);
+
+            if (score > sc0)
+            {
+                sc2 = sc1; top2 = top1;
+                sc1 = sc0; top1 = top0;
+                sc0 = score; top0 = k;
+            }
+            else if (score > sc1)
+            {
+                sc2 = sc1; top2 = top1;
+                sc1 = score; top1 = k;
+            }
+            else if (score > sc2)
+            {
+                sc2 = score; top2 = k;
+            }
+        }
+
+        Span<int> candidates = [top0, top1, top2, maxFit];
+        for (var ci = 0; ci < candidates.Length; ci++)
+        {
+            var k = candidates[ci];
+            if (k <= 0 || k >= len)
+            {
+                continue;
+            }
+
+            var duplicate = false;
+            for (var prev = 0; prev < ci; prev++)
+            {
+                if (candidates[prev] == k)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+
+            if (duplicate)
+            {
+                continue;
+            }
+
+            var firstTrimmed = normalized[..k].TrimEnd();
             var secondTrimmed = normalized[k..].TrimStart();
             if (firstTrimmed.Length == 0 || secondTrimmed.Length == 0)
             {
@@ -85,63 +168,19 @@ internal static class LyricWrapLayout
             }
 
             var secondW = measureWidth(secondTrimmed);
-            var score = 0f;
-
-            // Strongly prefer breaks where BOTH rows fit without needing an ellipsis.
-            if (secondW <= maxWidth + 0.5f)
+            var exactScore = ScoreSplit(
+                normalized,
+                firstTrimmed.Length,
+                len - secondTrimmed.Length,
+                normalized[k - 1],
+                normalized[k],
+                firstW,
+                secondW,
+                maxWidth,
+                targetFirstW);
+            if (exactScore > bestScore)
             {
-                score += 120f;
-            }
-            else
-            {
-                // When truncation is unavoidable, reward packing more content into row 1.
-                score -= (secondW - maxWidth) / MathF.Max(1f, maxWidth) * 60f;
-            }
-
-            // Distance from ideal visual balance point.
-            var balanceErr = MathF.Abs(firstW - targetFirstW) / MathF.Max(1f, maxWidth);
-            score -= balanceErr * 48f;
-
-            // Avoid tiny 1-2 character orphan lines on row 2.
-            if (secondTrimmed.Length <= 2 && firstTrimmed.Length > 4)
-            {
-                score -= 28f;
-            }
-
-            // Kinsoku rules: never start row 2 with closing punctuation; never leave opening bracket at row 1 end.
-            if (TrailingPunctuation.IndexOf(secondTrimmed[0]) >= 0)
-            {
-                score -= 70f;
-            }
-
-            if (OpeningBrackets.IndexOf(firstTrimmed[^1]) >= 0)
-            {
-                score -= 60f;
-            }
-
-            // Avoid slicing inside an ASCII word (e.g. "beaut-iful").
-            if (IsAsciiWordChar(leftChar) && IsAsciiWordChar(rightChar))
-            {
-                score -= 55f;
-            }
-
-            // Reward natural clause/word breaks.
-            if (ClausePunctuation.IndexOf(firstTrimmed[^1]) >= 0)
-            {
-                score += 26f;
-            }
-            else if (char.IsWhiteSpace(leftChar) || char.IsWhiteSpace(rightChar))
-            {
-                score += 18f;
-            }
-            else if (IsCjk(leftChar) != IsCjk(rightChar))
-            {
-                score += 6f;
-            }
-
-            if (score > bestScore)
-            {
-                bestScore = score;
+                bestScore = exactScore;
                 bestSplit = k;
             }
         }
@@ -258,6 +297,79 @@ internal static class LyricWrapLayout
         }
 
         return text.Replace("\r", string.Empty).Replace("\n", " ").Trim();
+    }
+
+    private static float ScoreSplit(
+        string normalized,
+        int firstLen,
+        int secondStart,
+        char leftChar,
+        char rightChar,
+        float firstW,
+        float secondW,
+        float maxWidth,
+        float targetFirstW)
+    {
+        var score = 0f;
+        if (secondW <= maxWidth + 0.5f)
+        {
+            score += 120f;
+        }
+        else
+        {
+            score -= (secondW - maxWidth) / MathF.Max(1f, maxWidth) * 60f;
+        }
+
+        var balanceErr = MathF.Abs(firstW - targetFirstW) / MathF.Max(1f, maxWidth);
+        score -= balanceErr * 48f;
+
+        var secondLen = normalized.Length - secondStart;
+        if (secondLen <= 2 && firstLen > 4)
+        {
+            score -= 28f;
+        }
+
+        var firstLast = normalized[firstLen - 1];
+        var secondFirst = normalized[secondStart];
+        if (TrailingPunctuation.IndexOf(secondFirst) >= 0)
+        {
+            score -= 70f;
+        }
+
+        if (OpeningBrackets.IndexOf(firstLast) >= 0)
+        {
+            score -= 60f;
+        }
+
+        if (IsAsciiWordChar(leftChar) && IsAsciiWordChar(rightChar))
+        {
+            score -= 55f;
+        }
+
+        if (ClausePunctuation.IndexOf(firstLast) >= 0)
+        {
+            score += 26f;
+        }
+        else if (char.IsWhiteSpace(leftChar) || char.IsWhiteSpace(rightChar))
+        {
+            score += 18f;
+        }
+        else if (IsCjk(leftChar) != IsCjk(rightChar))
+        {
+            score += 6f;
+        }
+
+        return score;
+    }
+
+    private static float EstimateCharWeight(char c)
+    {
+        if (c > 0x024F) return 1.00f; // CJK / fullwidth / symbols
+        if (char.IsWhiteSpace(c)) return 0.30f;
+        if (c is 'i' or 'l' or 'I' or '!' or '.' or ',' or ':' or ';' or '\'' or '|') return 0.28f;
+        if (c is 'm' or 'w' or 'M' or 'W') return 0.80f;
+        if (char.IsUpper(c)) return 0.66f;
+        return 0.54f;
     }
 
     private static bool IsAsciiWordChar(char c) =>

@@ -37,6 +37,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     internal DeepSeekSkinAssets DeepSeekAssets { get; private set; } = null!;
     internal ClaudeSkinAssets ClaudeAssets { get; private set; } = null!;
     internal GptSkinAssets GptAssets { get; private set; } = null!;
+    internal JokebearSkinAssets JokebearAssets { get; private set; } = null!;
     internal MusicOverlayWindow OverlayWindow { get; private set; } = null!;
     internal MusicPlaylistWindow PlaylistWindow { get; private set; } = null!;
     internal MusicConfigWindow ConfigWindow { get; private set; } = null!;
@@ -49,8 +50,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private readonly ConcurrentQueue<Action> mainThreadActions = new();
     private int disposedFlag;
     private volatile bool isDisposed;
-    private bool uiHooksRegistered;
-    private bool commandsRegistered;
+    private bool frameworkUpdateRegistered;
+    private bool uiDrawRegistered;
+    private bool openConfigUiRegistered;
+    private bool openMainUiRegistered;
+    private bool primaryCommandRegistered;
+    private bool aliasCommandRegistered;
 
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
@@ -80,13 +85,20 @@ public sealed class Plugin : IAsyncDalamudPlugin
     public bool PlaylistLoading { get; private set; }
     public bool PlaylistBusy { get; private set; }
     private int playlistLoadVersion;
+    private int playlistActionVersion;
     private int userPlaylistsLoadVersion;
     private long nextUserPlaylistsRefreshTick;
     private int userPlaylistsRefreshInFlight;
     private int playlistTracksRefreshInFlight;
+    private string lastUserPlaylistsJson = string.Empty;
+    private string lastPlaylistJson = string.Empty;
+    private string lastPlaylistJsonScope = string.Empty;
     private int consecutiveEmptyUserPlaylistsRefresh;
     private string lastUserPlaylistsSource = string.Empty;
-    private string lastPlaylistSyncTrackKey = string.Empty;
+    private string lastPlaylistSyncSourceId = string.Empty;
+    private string lastPlaylistSyncTitle = string.Empty;
+    private string lastPlaylistSyncArtist = string.Empty;
+    private MediaSnapshot? lastPlaylistSyncSnapshot;
     private CancellationTokenSource? playbackVerificationCts;
     private float optimisticVolumePercent = -1f;
     private long optimisticVolumeUntilTick;
@@ -218,13 +230,59 @@ public sealed class Plugin : IAsyncDalamudPlugin
             {
                 EmbeddedDependencies.PreloadSharedAssemblies(pluginDirectory);
                 var client = new BackendClient(cacheDirectory, pluginDirectory);
-                Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(pluginDirectory));
-                return client;
+                try
+                {
+                    Volatile.Write(ref dependencyReport, EmbeddedDependencies.GetRuntimeReport(pluginDirectory));
+                    return client;
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
+                }
             }, cancellationToken);
 
-            await Task.WhenAll(maskTask, backendTask).ConfigureAwait(false);
-            preparedIconMasks = await maskTask.ConfigureAwait(false);
-            preparedBackend = await backendTask.ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(maskTask, backendTask).ConfigureAwait(false);
+                preparedIconMasks = await maskTask.ConfigureAwait(false);
+                preparedBackend = await backendTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                if (backendTask.IsCompletedSuccessfully)
+                {
+                    try
+                    {
+                        backendTask.Result.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+                else if (!backendTask.IsCompleted)
+                {
+                    _ = backendTask.ContinueWith(
+                        static t =>
+                        {
+                            if (t.IsCompletedSuccessfully)
+                            {
+                                try
+                                {
+                                    t.Result.Dispose();
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+
+                throw;
+            }
 
             if (Volatile.Read(ref notifiedDownload) != 0)
             {
@@ -237,6 +295,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 {
                     if (isDisposed)
                     {
+                        preparedBackend?.Dispose();
+                        preparedBackend = null;
                         return;
                     }
 
@@ -253,6 +313,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
                         ClaudeAssets = new ClaudeSkinAssets(TextureProvider);
                         GptAssets = new GptSkinAssets(TextureProvider);
+                        JokebearAssets = new JokebearSkinAssets(TextureProvider);
 
                         OverlayWindow = new MusicOverlayWindow(this);
                         PlaylistWindow = new MusicPlaylistWindow(this);
@@ -266,10 +327,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         OverlayWindow.IsOpen = Config.OverlayEnabled;
 
                         Framework.Update += OnFrameworkUpdate;
+                        frameworkUpdateRegistered = true;
                         PluginInterface.UiBuilder.Draw += DrawUi;
+                        uiDrawRegistered = true;
                         PluginInterface.UiBuilder.OpenConfigUi += OpenConfigUi;
+                        openConfigUiRegistered = true;
                         PluginInterface.UiBuilder.OpenMainUi += ToggleOverlayUi;
-                        uiHooksRegistered = true;
+                        openMainUiRegistered = true;
 
                         var cmdInfo = new CommandInfo(OnCommand)
                         {
@@ -282,14 +346,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
                                 + "  - /music config - 打开插件设置窗口",
                         };
                         CommandManager.AddHandler(PrimaryCommand, cmdInfo);
+                        primaryCommandRegistered = true;
                         CommandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
                         {
                             HelpMessage = "同 /music：" + CommandParser.Usage,
                             ShowInHelp = false,
                         });
-                        commandsRegistered = true;
+                        aliasCommandRegistered = true;
 
                         refreshPump = new RefreshPump(RefreshOnceAsync, () => Config.RefreshIntervalMs);
+                        backend?.SetSessionChangedCallback(() => refreshPump?.Pulse());
                         refreshPump.Start();
 
                         if (Config.QuickLaunchEnabled
@@ -301,7 +367,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     }
                     catch
                     {
-                        CleanupUiAndServicesOnCallerThread();
+                        CleanupUiAndServicesOnFrameworkThread();
                         throw;
                     }
                 },
@@ -309,13 +375,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            preparedBackend?.Dispose();
             await DisposeAsync().ConfigureAwait(false);
             throw;
         }
         catch (Exception ex)
         {
-            preparedBackend?.Dispose();
             if (Volatile.Read(ref notifiedDownload) != 0)
             {
                 var detail = ex.Message;
@@ -326,11 +390,36 @@ public sealed class Plugin : IAsyncDalamudPlugin
             await DisposeAsync().ConfigureAwait(false);
             throw;
         }
+        finally
+        {
+            preparedBackend?.Dispose();
+            preparedBackend = null;
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        CleanupUiAndServicesOnCallerThread();
+        isDisposed = true;
+        refreshPump?.Cancel();
+
+        if (mainThreadId != 0 && Environment.CurrentManagedThreadId == mainThreadId)
+        {
+            CleanupUiAndServicesOnFrameworkThread();
+        }
+        else
+        {
+            try
+            {
+                await Framework.Run(CleanupUiAndServicesOnFrameworkThread)
+                    .WaitAsync(TimeSpan.FromSeconds(2))
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                CleanupUiAndServicesOnFrameworkThread();
+            }
+        }
+
         var pump = Interlocked.Exchange(ref refreshPump!, null);
         if (pump is not null)
         {
@@ -352,7 +441,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private void CleanupUiAndServicesOnCallerThread()
+    private void CleanupUiAndServicesOnFrameworkThread()
     {
         if (Interlocked.Exchange(ref disposedFlag, 1) != 0)
         {
@@ -362,6 +451,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         isDisposed = true;
         Interlocked.Increment(ref generation);
         Interlocked.Increment(ref playlistLoadVersion);
+        Interlocked.Increment(ref playlistActionVersion);
         Interlocked.Increment(ref userPlaylistsLoadVersion);
         CancelPlaybackVerification();
         firstRefreshCompleted.TrySetResult();
@@ -374,22 +464,61 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
         }
 
-        if (uiHooksRegistered)
+        if (frameworkUpdateRegistered)
         {
-            uiHooksRegistered = false;
-            Framework.Update -= OnFrameworkUpdate;
-            PluginInterface.UiBuilder.Draw -= DrawUi;
-            PluginInterface.UiBuilder.OpenConfigUi -= OpenConfigUi;
-            PluginInterface.UiBuilder.OpenMainUi -= ToggleOverlayUi;
+            frameworkUpdateRegistered = false;
+            try
+            {
+                Framework.Update -= OnFrameworkUpdate;
+            }
+            catch
+            {
+            }
+        }
+
+        if (uiDrawRegistered)
+        {
+            uiDrawRegistered = false;
+            try
+            {
+                PluginInterface.UiBuilder.Draw -= DrawUi;
+            }
+            catch
+            {
+            }
+        }
+
+        if (openConfigUiRegistered)
+        {
+            openConfigUiRegistered = false;
+            try
+            {
+                PluginInterface.UiBuilder.OpenConfigUi -= OpenConfigUi;
+            }
+            catch
+            {
+            }
+        }
+
+        if (openMainUiRegistered)
+        {
+            openMainUiRegistered = false;
+            try
+            {
+                PluginInterface.UiBuilder.OpenMainUi -= ToggleOverlayUi;
+            }
+            catch
+            {
+            }
         }
 
         while (mainThreadActions.TryDequeue(out _))
         {
         }
 
-        if (commandsRegistered)
+        if (primaryCommandRegistered)
         {
-            commandsRegistered = false;
+            primaryCommandRegistered = false;
             try
             {
                 CommandManager.RemoveHandler(PrimaryCommand);
@@ -397,7 +526,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
             catch
             {
             }
+        }
 
+        if (aliasCommandRegistered)
+        {
+            aliasCommandRegistered = false;
             try
             {
                 CommandManager.RemoveHandler(AliasCommand);
@@ -410,6 +543,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
         WindowSystem.RemoveAllWindows();
         OverlayWindow?.Dispose();
         PlaylistWindow?.Dispose();
+        GptAssets?.Dispose();
+        JokebearAssets?.Dispose();
         IconAtlas?.Dispose();
         VectorTextCache?.Dispose();
         FontManager?.Dispose();
@@ -428,7 +563,15 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private void OnFrameworkUpdate(IFramework _) => DrainMainThreadActions();
+    private void OnFrameworkUpdate(IFramework _)
+    {
+        if (isDisposed)
+        {
+            return;
+        }
+
+        DrainMainThreadActions();
+    }
 
     private void DrainMainThreadActions()
     {
@@ -463,6 +606,22 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void DrawUi()
     {
+        if (isDisposed)
+        {
+            return;
+        }
+
+        DrawUiTickBody();
+        if (isDisposed)
+        {
+            return;
+        }
+
+        DrawUiWindowsBody();
+    }
+
+    private void DrawUiTickBody()
+    {
         DrainMainThreadActions();
         MaybeRefreshUserPlaylists();
         ApplyAdaptiveLayoutIfNeeded();
@@ -472,8 +631,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var hideForCombat = Config.HideInCombat && Condition[ConditionFlag.InCombat];
         OverlayWindow.SuppressedByGameState = hideForCombat;
         PlaylistWindow.SuppressedByGameState = hideForCombat;
-        WindowSystem.Draw();
     }
+
+    private void DrawUiWindowsBody() => WindowSystem.Draw();
 
     public void ApplyAdaptiveLayoutIfNeeded(bool force = false)
     {
@@ -706,7 +866,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             }
 
             Directory.CreateDirectory(dir);
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
                 FileName = dir,
                 UseShellExecute = true,
@@ -752,9 +912,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 return false;
             }
 
+            var launchedDisplayName = result.TargetDisplayName ?? resolved.DisplayName;
+            Volatile.Write(ref quickLaunchStatus, $"正在连接 {launchedDisplayName}…");
+            Volatile.Write(ref quickLaunchStatusUntilTick, Environment.TickCount64 + 17_000);
+
             if (isStartupAutoLaunch)
             {
-                Chat($"BetterMusicControl: 未检测到运行中的音乐播放器，已在后台自动启动 {result.TargetDisplayName ?? resolved.DisplayName}。");
+                Chat($"BetterMusicControl: 未检测到运行中的音乐播放器，已在后台自动启动 {launchedDisplayName}。");
             }
             else
             {
@@ -765,8 +929,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
             // For KuGou, cold launch restores the last track paused without registering Windows SMTC
             // until playback begins; automatically send Play once KuGou's UI finishes initializing so
             // it immediately begins playing and binds SMTC + kgplayer.dll cleanly.
-            var isKugouTarget = string.Equals(resolved.Key, "kugou", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(resolved.ProcessName, "KuGou", StringComparison.OrdinalIgnoreCase);
+            var targetKey = result.TargetKey ?? resolved.Key;
+            var targetProcessName = result.TargetProcessName ?? resolved.ProcessName;
+            var isKugouTarget = string.Equals(targetKey, "kugou", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(targetProcessName, "KuGou", StringComparison.OrdinalIgnoreCase);
             var autoPlayAttempts = 0;
             long nextAutoPlayTick = 0;
             var waitUntil = Environment.TickCount64 + 16_000;
@@ -786,6 +952,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         // Give KuGou's freshly opened kugou_ui ~1.2s to finish binding its footer bar.
                         nextAutoPlayTick = nowTick + 1_200;
                         Volatile.Write(ref quickLaunchStatus, "酷狗已启动，正在自动开始播放…");
+                        Volatile.Write(ref quickLaunchStatusUntilTick, nowTick + 10_000);
                     }
                     else if (nowTick >= nextAutoPlayTick)
                     {
@@ -1241,9 +1408,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
         PlaylistError = string.Empty;
         PlaylistLoading = true;
         PlaylistBusy = false;
+        Interlocked.Increment(ref playlistActionVersion);
         UserPlaylistsLoading = SupportsUserPlaylists(Current.SourceAppUserModelId);
         lastUserPlaylistsSource = Current.SourceAppUserModelId;
-        lastPlaylistSyncTrackKey = BuildTrackSyncKey(Current);
+        lastPlaylistSyncSnapshot = Current;
+        lastPlaylistSyncSourceId = Current.SourceAppUserModelId ?? string.Empty;
+        lastPlaylistSyncTitle = Current.Title ?? string.Empty;
+        lastPlaylistSyncArtist = Current.Artist ?? string.Empty;
         consecutiveEmptyUserPlaylistsRefresh = 0;
         nextUserPlaylistsRefreshTick = Environment.TickCount64 + 2500;
         var (pos, size) = OverlayWindow.LastWindowRect;
@@ -1275,20 +1446,22 @@ public sealed class Plugin : IAsyncDalamudPlugin
         PlaylistOpen = false;
         nextUserPlaylistsRefreshTick = 0;
         consecutiveEmptyUserPlaylistsRefresh = 0;
-        lastPlaylistSyncTrackKey = string.Empty;
+        lastPlaylistSyncSnapshot = null;
+        lastPlaylistSyncSourceId = string.Empty;
+        lastPlaylistSyncTitle = string.Empty;
+        lastPlaylistSyncArtist = string.Empty;
+        lastUserPlaylistsJson = string.Empty;
+        lastPlaylistJson = string.Empty;
+        lastPlaylistJsonScope = string.Empty;
         PlaylistLoading = false;
         PlaylistBusy = false;
         UserPlaylistsLoading = false;
         PlaylistError = string.Empty;
         CancelPlaybackVerification();
         Interlocked.Increment(ref playlistLoadVersion);
+        Interlocked.Increment(ref playlistActionVersion);
         Interlocked.Increment(ref userPlaylistsLoadVersion);
     }
-
-    private static string BuildTrackSyncKey(MediaSnapshot snapshot) =>
-        (snapshot.SourceAppUserModelId ?? string.Empty)
-        + "\u001f" + (snapshot.Title ?? string.Empty)
-        + "\u001f" + (snapshot.Artist ?? string.Empty);
 
     private void MaybeRefreshUserPlaylists()
     {
@@ -1300,74 +1473,88 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var now = Environment.TickCount64;
         var current = Current;
         var source = current.SourceAppUserModelId;
-        if (!string.Equals(source, lastUserPlaylistsSource, StringComparison.Ordinal))
+        if (!ReferenceEquals(current, lastPlaylistSyncSnapshot))
         {
-            // Player preference/session changed while the playlist window was
-            // open. Reset stale playlists/queue from the previous player and
-            // load the new player's queue & sidebar immediately.
-            lastUserPlaylistsSource = source;
-            lastPlaylistSyncTrackKey = BuildTrackSyncKey(current);
-            consecutiveEmptyUserPlaylistsRefresh = 0;
-            CancelPlaybackVerification();
-            SelectedUserPlaylistId = string.Empty;
-            SelectedUserPlaylistName = string.Empty;
-            Playlist = null;
-            PlaylistError = string.Empty;
-            PlaylistLoading = true;
-            PlaylistScrollOffset = 0;
-            PlaylistWindow.SyncScrollVisual(0);
-            var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
-            _ = LoadPlaylistAsync(queueVersion);
-
-            var sidebarVersion = Interlocked.Increment(ref userPlaylistsLoadVersion);
-            if (SupportsUserPlaylists(source))
+            lastPlaylistSyncSnapshot = current;
+            if (!string.Equals(source, lastUserPlaylistsSource, StringComparison.Ordinal))
             {
-                UserPlaylists = null;
-                UserPlaylistsLoading = true;
-                nextUserPlaylistsRefreshTick = now + 2500;
-                _ = LoadUserPlaylistsAsync(sidebarVersion, backgroundRefresh: false);
-            }
-            else
-            {
-                UserPlaylists = null;
-                UserPlaylistsLoading = false;
-                nextUserPlaylistsRefreshTick = 0;
-            }
+                // Player preference/session changed while the playlist window was
+                // open. Reset stale playlists/queue from the previous player and
+                // load the new player's queue & sidebar immediately.
+                lastUserPlaylistsSource = source;
+                lastPlaylistSyncSourceId = source ?? string.Empty;
+                lastPlaylistSyncTitle = current.Title ?? string.Empty;
+                lastPlaylistSyncArtist = current.Artist ?? string.Empty;
+                consecutiveEmptyUserPlaylistsRefresh = 0;
+                CancelPlaybackVerification();
+                SelectedUserPlaylistId = string.Empty;
+                SelectedUserPlaylistName = string.Empty;
+                Playlist = null;
+                PlaylistError = string.Empty;
+                PlaylistLoading = true;
+                PlaylistBusy = false;
+                Interlocked.Increment(ref playlistActionVersion);
+                PlaylistScrollOffset = 0;
+                PlaylistWindow.SyncScrollVisual(0);
+                var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
+                _ = LoadPlaylistAsync(queueVersion);
 
-            return;
-        }
-
-        // Keep the active-track highlight synchronized when tracks advance while
-        // the playlist window remains open.
-        var trackKey = BuildTrackSyncKey(current);
-        var verificationPending = Volatile.Read(ref playbackVerificationCts) is not null;
-        if (!string.Equals(trackKey, lastPlaylistSyncTrackKey, StringComparison.Ordinal))
-        {
-            lastPlaylistSyncTrackKey = trackKey;
-            if (!PlaylistLoading && !PlaylistBusy && Playlist is { Items.Count: > 0 } activeList)
-            {
-                var matched = activeList.Items.FindIndex(item => TrackMatches(current, item));
-                if (matched >= 0)
+                var sidebarVersion = Interlocked.Increment(ref userPlaylistsLoadVersion);
+                if (SupportsUserPlaylists(source))
                 {
-                    activeList.CurrentIndex = matched;
+                    UserPlaylists = null;
+                    UserPlaylistsLoading = true;
+                    nextUserPlaylistsRefreshTick = now + 2500;
+                    _ = LoadUserPlaylistsAsync(sidebarVersion, backgroundRefresh: false);
                 }
-                else if (!verificationPending)
+                else
                 {
-                    if (string.IsNullOrEmpty(SelectedUserPlaylistId))
+                    UserPlaylists = null;
+                    UserPlaylistsLoading = false;
+                    nextUserPlaylistsRefreshTick = 0;
+                }
+
+                return;
+            }
+
+            // Keep the active-track highlight synchronized when tracks advance while
+            // the playlist window remains open (zero per-frame allocations).
+            var curSrc = source ?? string.Empty;
+            var curTitle = current.Title ?? string.Empty;
+            var curArtist = current.Artist ?? string.Empty;
+            var verificationPending = Volatile.Read(ref playbackVerificationCts) is not null;
+            if (!string.Equals(curSrc, lastPlaylistSyncSourceId, StringComparison.Ordinal)
+                || !string.Equals(curTitle, lastPlaylistSyncTitle, StringComparison.Ordinal)
+                || !string.Equals(curArtist, lastPlaylistSyncArtist, StringComparison.Ordinal))
+            {
+                lastPlaylistSyncSourceId = curSrc;
+                lastPlaylistSyncTitle = curTitle;
+                lastPlaylistSyncArtist = curArtist;
+                if (!PlaylistLoading && !PlaylistBusy && Playlist is { Items.Count: > 0 } activeList)
+                {
+                    var matched = activeList.Items.FindIndex(item => TrackMatches(current, item));
+                    if (matched >= 0)
                     {
-                        var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
-                        _ = LoadPlaylistAsync(queueVersion, preserveExistingOnRefresh: true);
+                        activeList.CurrentIndex = matched;
                     }
-                    else
+                    else if (!verificationPending)
                     {
-                        // Trigger an immediate ID-based background sync (handles QQ/KuGou
-                        // tracks whose DB title differs slightly from SMTC title) instead
-                        // of blinking CurrentIndex to -1 for 2.5 seconds.
-                        _ = LoadUserPlaylistTracksAsync(
-                            Volatile.Read(ref playlistLoadVersion),
-                            SelectedUserPlaylistId,
-                            SelectedUserPlaylistName,
-                            backgroundRefresh: true);
+                        if (string.IsNullOrEmpty(SelectedUserPlaylistId))
+                        {
+                            var queueVersion = Interlocked.Increment(ref playlistLoadVersion);
+                            _ = LoadPlaylistAsync(queueVersion, preserveExistingOnRefresh: true);
+                        }
+                        else
+                        {
+                            // Trigger an immediate ID-based background sync (handles QQ/KuGou
+                            // tracks whose DB title differs slightly from SMTC title) instead
+                            // of blinking CurrentIndex to -1 for 2.5 seconds.
+                            _ = LoadUserPlaylistTracksAsync(
+                                Volatile.Read(ref playlistLoadVersion),
+                                SelectedUserPlaylistId,
+                                SelectedUserPlaylistName,
+                                backgroundRefresh: true);
+                        }
                     }
                 }
             }
@@ -1430,11 +1617,28 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 return;
             }
 
+            if (backgroundRefresh
+                && !string.IsNullOrWhiteSpace(json)
+                && UserPlaylists is not null
+                && string.Equals(json, lastUserPlaylistsJson, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             UserPlaylistsSnapshot? loaded = null;
             if (!string.IsNullOrWhiteSpace(json))
             {
                 loaded = JsonSerializer.Deserialize<UserPlaylistsSnapshot>(json);
                 NormalizeUserPlaylists(loaded);
+            }
+
+            if (loaded is not null)
+            {
+                lastUserPlaylistsJson = json;
+            }
+            else if (!backgroundRefresh)
+            {
+                lastUserPlaylistsJson = string.Empty;
             }
 
             RunOnMainThread(() =>
@@ -1520,6 +1724,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
         Playlist = null;
         PlaylistError = string.Empty;
         PlaylistLoading = true;
+        PlaylistBusy = false;
+        Interlocked.Increment(ref playlistActionVersion);
         PlaylistScrollOffset = 0;
         PlaylistWindow.SyncScrollVisual(0);
         var version = Interlocked.Increment(ref playlistLoadVersion);
@@ -1539,6 +1745,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
         Playlist = null;
         PlaylistError = string.Empty;
         PlaylistLoading = true;
+        PlaylistBusy = false;
+        Interlocked.Increment(ref playlistActionVersion);
         PlaylistScrollOffset = 0;
         PlaylistWindow.SyncScrollVisual(0);
         var version = Interlocked.Increment(ref playlistLoadVersion);
@@ -1572,11 +1780,31 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 return;
             }
 
+            if (backgroundRefresh
+                && !string.IsNullOrWhiteSpace(json)
+                && Playlist is not null
+                && string.Equals(lastPlaylistJsonScope, playlistId, StringComparison.Ordinal)
+                && string.Equals(json, lastPlaylistJson, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             PlaylistSnapshot? loaded = null;
             if (!string.IsNullOrWhiteSpace(json))
             {
                 loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
                 NormalizePlaylist(loaded);
+            }
+
+            if (loaded is not null)
+            {
+                lastPlaylistJsonScope = playlistId;
+                lastPlaylistJson = json;
+            }
+            else if (!backgroundRefresh)
+            {
+                lastPlaylistJsonScope = string.Empty;
+                lastPlaylistJson = string.Empty;
             }
 
             RunOnMainThread(() =>
@@ -1782,6 +2010,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var playlistId = SelectedUserPlaylistId;
         var playlistName = SelectedUserPlaylistName;
         var version = Volatile.Read(ref playlistLoadVersion);
+        var actionVersion = Interlocked.Increment(ref playlistActionVersion);
         PlaylistBusy = true;
         PlaylistError = string.Empty;
         BeginOptimisticTrackSwitch();
@@ -1799,12 +2028,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             RunOnMainThread(() =>
             {
+                if (actionVersion == Volatile.Read(ref playlistActionVersion))
+                {
+                    PlaylistBusy = false;
+                }
+
                 if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
                 {
                     return;
                 }
 
-                PlaylistBusy = false;
                 if (accepted)
                 {
                     if (Playlist is not null && Playlist.Items.Count > 0)
@@ -1826,12 +2059,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
             var message = "播放歌单失败: " + exception.Message;
             RunOnMainThread(() =>
             {
+                if (actionVersion == Volatile.Read(ref playlistActionVersion))
+                {
+                    PlaylistBusy = false;
+                }
+
                 if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
                 {
                     return;
                 }
 
-                PlaylistBusy = false;
                 PlaylistError = message;
             });
         }
@@ -1859,6 +2096,15 @@ public sealed class Plugin : IAsyncDalamudPlugin
             var current = Current;
             var json = await client.GetPlaylistAsync(current.Title, current.Artist).ConfigureAwait(false);
             if (version != Volatile.Read(ref playlistLoadVersion))
+            {
+                return;
+            }
+
+            if (backgroundRefresh
+                && !string.IsNullOrWhiteSpace(json)
+                && Playlist is not null
+                && string.Equals(lastPlaylistJsonScope, "__queue__", StringComparison.Ordinal)
+                && string.Equals(json, lastPlaylistJson, StringComparison.Ordinal))
             {
                 return;
             }
@@ -1893,6 +2139,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             var loaded = JsonSerializer.Deserialize<PlaylistSnapshot>(json);
             NormalizePlaylist(loaded);
+            if (loaded is not null && loaded.Items.Count > 0)
+            {
+                lastPlaylistJsonScope = "__queue__";
+                lastPlaylistJson = json;
+            }
+            else if (!backgroundRefresh)
+            {
+                lastPlaylistJsonScope = string.Empty;
+                lastPlaylistJson = string.Empty;
+            }
             RunOnMainThread(() =>
             {
                 if (version != Volatile.Read(ref playlistLoadVersion)
@@ -1975,6 +2231,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         var version = Volatile.Read(ref playlistLoadVersion);
+        var actionVersion = Interlocked.Increment(ref playlistActionVersion);
         var selectedPlaylistId = SelectedUserPlaylistId;
         var browsingUserPlaylist = !string.IsNullOrEmpty(selectedPlaylistId);
         var requestedItem = Playlist?.Items.FirstOrDefault(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
@@ -2018,12 +2275,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             RunOnMainThread(() =>
             {
+                if (actionVersion == Volatile.Read(ref playlistActionVersion))
+                {
+                    PlaylistBusy = false;
+                }
+
                 if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
                 {
                     return;
                 }
 
-                PlaylistBusy = false;
                 if (accepted)
                 {
                     if (Playlist is not null)
@@ -2061,12 +2322,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
             var message = "播放选定歌曲失败: " + exception.Message;
             RunOnMainThread(() =>
             {
+                if (actionVersion == Volatile.Read(ref playlistActionVersion))
+                {
+                    PlaylistBusy = false;
+                }
+
                 if (version != Volatile.Read(ref playlistLoadVersion) || !PlaylistOpen)
                 {
                     return;
                 }
 
-                PlaylistBusy = false;
                 PlaylistError = message;
             });
         }
@@ -2077,15 +2342,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
         CancelPlaybackVerification();
         var cts = new CancellationTokenSource();
         playbackVerificationCts = cts;
-        _ = VerifyPlaybackAsync(requestedItem, version, previousIndex, cts.Token);
+        _ = VerifyPlaybackAsync(requestedItem, version, previousIndex, cts);
     }
 
     private async Task VerifyPlaybackAsync(
         PlaylistItem requestedItem,
         int version,
         int previousIndex,
-        CancellationToken token)
+        CancellationTokenSource cts)
     {
+        var token = cts.Token;
         try
         {
             // NetEase can need a short moment to switch playlists and update
@@ -2130,6 +2396,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
         catch (OperationCanceledException)
         {
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref playbackVerificationCts, null, cts) == cts)
+            {
+                try
+                {
+                    cts.Dispose();
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
@@ -2182,7 +2461,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var before = Volatile.Read(ref currentSnapshot);
         var clamped = before.Duration > TimeSpan.Zero
             ? TimeSpan.FromTicks(Math.Clamp(position.Ticks, 0, before.Duration.Ticks))
-            : TimeSpan.Zero;
+            : position < TimeSpan.Zero
+                ? TimeSpan.Zero
+                : position;
         if (before.HasSession && before.Duration > TimeSpan.Zero)
         {
             Volatile.Write(ref currentSnapshot, before with
@@ -2222,8 +2503,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
         var target = Math.Clamp(volumePercent, 0f, 100f);
         var requestVersion = Interlocked.Increment(ref volumeFeedbackVersion);
         var before = Volatile.Read(ref currentSnapshot);
-        Volatile.Write(ref optimisticVolumePercent, target);
         Volatile.Write(ref optimisticVolumeUntilTick, Environment.TickCount64 + 1800);
+        Volatile.Write(ref optimisticVolumePercent, target);
         if (before.HasSession)
         {
             Volatile.Write(ref currentSnapshot, before with { VolumePercent = target, HasVolume = true });

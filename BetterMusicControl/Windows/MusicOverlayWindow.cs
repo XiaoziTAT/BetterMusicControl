@@ -36,6 +36,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private bool stylePushed;
     private IDisposable? preDrawFontScope;
+    private IFontHandle? preDrawFontHandle;
+    private int cachedGameAxisAtlasVersion = -1;
+    private float cachedGameAxisGlobalScale = -1f;
+    private int cachedGameAxisPrimaryReqPx = -1;
+    private int cachedGameAxisSecondaryReqPx = -1;
+    private float cachedGameAxisPrimaryPx;
+    private float cachedGameAxisSecondaryPx;
     private bool applySize = true;
     private bool prewarmRequested;
     private int lastObservedAtlasVersion = -1;
@@ -70,7 +77,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private bool seekDragging;
     private float seekPreviewSeconds;
-    private string seekDraggingTrackKey = string.Empty;
     private Vector2 pendingWindowDrag;
     private bool cardResizeDragging;
     private Vector2 cardResizeStartMouse;
@@ -102,7 +108,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private Vector4 modernSurfaceTint = new(0.07f, 0.76f, 0.43f, 1f);
 
     private string currentLyricText = string.Empty;
-    private string currentLyricKey = string.Empty;
+    private bool currentLyricIsTimed;
+    private string currentLyricSongTitle = string.Empty;
+    private int currentLyricIndex = -1;
     private string previousLyricText = string.Empty;
     private string previousDualLine1 = string.Empty;
     private string previousDualLine2 = string.Empty;
@@ -111,13 +119,28 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private float previousDualStartY;
     private bool previousLyricWasDual;
     private float lyricTransitionProgress = 1f;
-    private float lyricMarqueeStartedAt;
+    private double lyricMarqueeStartedAt;
+    private int lastIdleDrawnFrame = -1;
     private float activeLyricAvailableSeconds;
     private float lastPrimaryMarqueeOffset;
     private float previousLyricScrollOffset;
     private bool previousLyricWasAdaptive;
 
-    private string cachedDualWrapKey = string.Empty;
+    private readonly record struct DualWrapCacheKey(
+        string Text,
+        int WidthBucket,
+        int PrimarySize,
+        int ArtistSize,
+        int AvailH,
+        OverlayFontSource FontSource,
+        string ResolvedFontPath,
+        bool UseVector,
+        int WeightHundredths,
+        int OutlineHundredths,
+        int AtlasVersion);
+
+    private bool hasCachedDualWrap;
+    private DualWrapCacheKey cachedDualWrapKey;
     private WrappedLyricLines cachedDualWrapLines;
     private float cachedDualLyricSize;
     private float cachedDualArtistSize;
@@ -129,6 +152,14 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private float lastRenderedDualRowGap;
     private float lastRenderedDualStartY;
     private bool lastRenderedWasDual;
+
+    private string lastPrewarmedTitle = string.Empty;
+    private string lastPrewarmedSubtitle = string.Empty;
+    private int lastPrewarmedStyleHash;
+    private string seekDragSourceId = string.Empty;
+    private string seekDragTitle = string.Empty;
+    private string seekDragArtist = string.Empty;
+    private bool seekDragAborted;
 
     private float playPauseMorph;
     private bool lastKnownPlaying;
@@ -146,13 +177,24 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private string lastMarqueePrimary = string.Empty;
     private string lastMarqueeSecondary = string.Empty;
-    private float marqueeStartedAt;
+    private double marqueeStartedAt;
     private string lastIdleSecondaryMarquee = string.Empty;
-    private float idleSecondaryMarqueeStartedAt;
+    private double idleSecondaryMarqueeStartedAt;
     private int cachedPosSeconds = -1;
     private string cachedPosText = "00:00";
     private int cachedDurSeconds = -1;
     private string cachedDurText = "00:00";
+    private int cachedTimeMeasureAtlasVersion = -1;
+    private float cachedTimeMeasureFontSize = -1f;
+    private string cachedPosWidthKey = string.Empty;
+    private float cachedPosWidth;
+    private string cachedDurWidthKey = string.Empty;
+    private float cachedDurWidth;
+
+    private double frameNowTime;
+    private float frameNowTimeF;
+    private float frameViewportHeight = 1080f;
+    private TimeSpan frameSmoothPosition;
 
     private long lastTimelineSampleTick = -1;
     private long lastTimelineSamplePosTicks = -1;
@@ -167,7 +209,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     // playback timeline stays untouched so lyrics and seek remain 100% accurate).
     private const float ProgressRewindDurationSeconds = 0.36f;
     private bool progressTrackInitialized;
-    private string lastProgressTrackKey = string.Empty;
+    private string lastProgressSourceId = string.Empty;
+    private string lastProgressTitle = string.Empty;
+    private string lastProgressArtist = string.Empty;
     private long lastObservedTrackSwitchNonce;
     private float currentVisualProgress;
     private float lastVisualProgress;
@@ -224,6 +268,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private bool IsDeepSeekWhale => plugin.Config.ThemeStyle == OverlayThemeStyle.DeepSeekWhale;
     private bool IsClaude => plugin.Config.ThemeStyle == OverlayThemeStyle.ClaudeOjousama;
     private bool IsGpt => plugin.Config.ThemeStyle == OverlayThemeStyle.GptDragon;
+    private bool IsJokebear => plugin.Config.ThemeStyle == OverlayThemeStyle.Jokebear;
 
     private bool IsCustomTheme => plugin.Config.ThemeStyle is OverlayThemeStyle.Custom
         or OverlayThemeStyle.TransparentLyric
@@ -232,25 +277,28 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         || IsDeepSeekWhale
         || IsGpt
         || (IsCustomTheme && IsDarkSurface(plugin.Config.CustomBackgroundColor));
-    private Vector4 AccentColor => IsGpt
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GptSkinAssets.PlatinumSilver)
-        : IsClaude
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ClaudeSkinAssets.Coral)
-        : IsGeminiAnime
-        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GeminiSkinAssets.RoyalViolet)
-        : (IsDeepSeekWhale
-            ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : DeepSeekSkinAssets.GlacierAqua)
-            : ((IsCustomTheme || plugin.Config.UseCustomAccentInPreset)
-                ? plugin.Config.CustomAccentColor
-                : ModernAccent));
-    private Vector4 InkColor => IsGpt ? GptSkinAssets.MirrorSilver : IsClaude ? ClaudeSkinAssets.Cocoa : IsGeminiAnime
+    private static readonly Vector4 NetEaseRedDefaultAccent = new(0.92f, 0.23f, 0.25f, 1f);
+
+    private Vector4 AccentColor => plugin.Config.ThemeStyle switch
+    {
+        OverlayThemeStyle.Jokebear => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : JokebearSkinAssets.BlushCoral,
+        OverlayThemeStyle.GptDragon => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GptSkinAssets.PlatinumSilver,
+        OverlayThemeStyle.ClaudeOjousama => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ClaudeSkinAssets.Coral,
+        OverlayThemeStyle.GeminiAnime => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GeminiSkinAssets.RoyalViolet,
+        OverlayThemeStyle.DeepSeekWhale => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : DeepSeekSkinAssets.GlacierAqua,
+        OverlayThemeStyle.NetEaseRed => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : NetEaseRedDefaultAccent,
+        OverlayThemeStyle.TransparentLyric => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ModernAccent,
+        OverlayThemeStyle.Custom => plugin.Config.CustomAccentColor,
+        _ => plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : ModernAccent,
+    };
+    private Vector4 InkColor => IsJokebear ? JokebearSkinAssets.InkBlack : IsGpt ? GptSkinAssets.MirrorSilver : IsClaude ? ClaudeSkinAssets.Cocoa : IsGeminiAnime
         ? GeminiSkinAssets.DeepIndigo
         : (IsDeepSeekWhale
             ? DeepSeekSkinAssets.FoamWhite
             : (IsCustomTheme
                 ? plugin.Config.CustomPrimaryTextColor
                 : (IsDark ? DarkInk : LightInk)));
-    private Vector4 MutedColor => IsGpt ? GptSkinAssets.SilverMist : IsClaude ? ClaudeSkinAssets.Mocha : IsGeminiAnime
+    private Vector4 MutedColor => IsJokebear ? JokebearSkinAssets.PencilGray : IsGpt ? GptSkinAssets.SilverMist : IsClaude ? ClaudeSkinAssets.Mocha : IsGeminiAnime
         ? GeminiSkinAssets.DustyViolet
         : (IsDeepSeekWhale
             ? DeepSeekSkinAssets.IceMist
@@ -288,10 +336,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         cachedModernBackdropExists = false;
     }
 
-    public void RequestSizeApply()
+    public void RequestSizeApply(bool prewarmFonts = true)
     {
         applySize = true;
-        prewarmRequested = true;
+        if (prewarmFonts)
+        {
+            prewarmRequested = true;
+        }
     }
 
     public void RequestFontPrewarm() => prewarmRequested = true;
@@ -320,7 +371,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var primaryRawSize = MathF.Round(config.PrimaryFontSize * scale);
         var secondaryRawSize = MathF.Round(config.SecondaryFontSize * scale);
 
-        var idleTopBound = 10f * scale;
+        var idleTopBound = (IsJokebear ? 18f : 10f) * scale;
         var idleBottomBound = cardHeight - 26f * scale;
         var idleAvailH = MathF.Max(24f * scale, idleBottomBound - idleTopBound);
         var idleLayout = ComputeTwoLineLayout(primaryRawSize, secondaryRawSize, idleAvailH, minGap: 8f * scale, maxGap: 18f * scale, scale);
@@ -329,11 +380,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var controlsCenterY = 63f * scale + extraHeight * 0.48f;
         var controlsTopY = controlsCenterY - 20f * scale - 4f * scale;
 
-        var transitionTop = 6f * scale + extraHeight * 0.10f;
+        var headerShiftPre = extraHeight * 0.14f;
+        var transitionTop = (IsJokebear ? 15f : 6f) * scale + extraHeight * (IsJokebear ? 0.08f : 0.10f);
         var transitionAvailH = MathF.Max(22f * scale, controlsTopY - transitionTop);
         var transitionLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, transitionAvailH, minGap: 6f * scale, maxGap: 13f * scale, scale);
 
-        var headerTop = 6f * scale + extraHeight * 0.14f;
+        var headerTop = (IsJokebear ? 15f : 6f) * scale + headerShiftPre * (IsJokebear ? 0.55f : 1f);
         var headerAvailH = MathF.Max(22f * scale, controlsTopY - headerTop);
         var headerLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailH, minGap: 6f * scale, maxGap: 13f * scale, scale);
 
@@ -368,7 +420,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         miniWantExpanded = IsMiniMode && plugin.Config.OverlayLocked && plugin.Current.HasSession;
         miniExpandProgress = (!IsMiniMode || miniWantExpanded) ? 1f : 0f;
         miniExpandEased = miniExpandProgress;
-        modernHoverProgress = miniExpandProgress;
+        modernHoverProgress = IsMiniMode ? miniExpandProgress : 0f;
         miniAnchorInitialized = false;
         applySize = true;
     }
@@ -376,23 +428,24 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     public void ClearInteractionState()
     {
         seekDragging = false;
+        seekDragAborted = false;
         seekPreviewSeconds = 0f;
-        seekDraggingTrackKey = string.Empty;
+        seekDragSourceId = string.Empty;
+        seekDragTitle = string.Empty;
+        seekDragArtist = string.Empty;
         pendingWindowDrag = Vector2.Zero;
         cardResizeDragging = false;
         lastDrawnFrame = -1;
+        lastIdleDrawnFrame = -1;
         modernVolumeDragging = false;
         modernVolumePreview = 0f;
-        modernHoverProgress = 0f;
         modernHoverEntering = false;
-        miniExpandProgress = 0f;
-        miniExpandEased = 0f;
         miniHoverAccumulator = 0f;
         miniLeaveAccumulator = 0f;
         miniWantExpanded = IsMiniMode && plugin.Config.OverlayLocked && plugin.Current.HasSession;
         miniExpandProgress = (!IsMiniMode || miniWantExpanded) ? 1f : 0f;
         miniExpandEased = miniExpandProgress;
-        modernHoverProgress = miniExpandProgress;
+        modernHoverProgress = IsMiniMode ? miniExpandProgress : 0f;
         // Preserve miniAnchorCenter when hiding & reopening in Mini mode so a right-anchored
         // vinyl does not jump leftward to the expanded top-left corner on reopen.
         if (!IsMiniMode)
@@ -411,15 +464,25 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         previousDualLine1 = string.Empty;
         previousDualLine2 = string.Empty;
         previousLyricWasDual = false;
-        cachedDualWrapKey = string.Empty;
+        hasCachedDualWrap = false;
+        lastPrewarmedStyleHash = 0;
         lastRenderedWasDual = false;
         lastRenderedDualLine1 = string.Empty;
         lastRenderedDualLine2 = string.Empty;
-        currentLyricKey = string.Empty;
+        currentLyricIsTimed = false;
+        currentLyricSongTitle = string.Empty;
+        currentLyricIndex = -1;
+        currentLyricText = string.Empty;
         activeLyricAvailableSeconds = 0f;
         lastPrimaryMarqueeOffset = 0f;
         previousLyricScrollOffset = 0f;
         previousLyricWasAdaptive = false;
+        progressTrackInitialized = false;
+        progressRewindActive = false;
+        progressRewindT = 1f;
+        progressOriginFlash = 0f;
+        progressOriginFlashTriggered = false;
+        lastObservedTrackSwitchNonce = plugin.TrackSwitchNonce;
         vinylTogglePulse = 0f;
         vinylTrackWave = 0f;
         eqActivityAnim = 0f;
@@ -498,7 +561,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             // Window was suppressed/hidden for one or more frames (combat, cutscene, GPose, etc.):
             // cancel any in-flight drag so releasing the mouse while hidden never fires a stale seek/volume change later.
             seekDragging = false;
-            seekDraggingTrackKey = string.Empty;
+            seekDragSourceId = string.Empty;
+            seekDragTitle = string.Empty;
+            seekDragArtist = string.Empty;
             modernVolumeDragging = false;
             pendingWindowDrag = Vector2.Zero;
             cardResizeDragging = false;
@@ -508,7 +573,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         PrepareWindowLayoutBeforeBegin();
         ApplyOptions();
-        preDrawFontScope = PushFont(SmallFont);
+        preDrawFontHandle = SmallFont is { Available: true } ? SmallFont : null;
+        preDrawFontScope = PushFont(preDrawFontHandle);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, plugin.Config.CornerRadius * plugin.LayoutScale);
         // Hide ImGui's font-scale-dependent native grip; we draw a crisp scale-locked grip in DrawOverlay().
@@ -529,6 +595,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         preDrawFontScope?.Dispose();
         preDrawFontScope = null;
+        preDrawFontHandle = null;
     }
 
     public override void Draw()
@@ -543,6 +610,14 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             miniAnchorCenter = lastWindowPos + localCenter;
             miniAnchorInitialized = true;
             lastAppliedMiniDirection = plugin.Config.MiniExpandDirection;
+        }
+        else if (IsMiniMode && miniAnchorInitialized && miniExpandProgress >= 0.995f && pendingWindowDrag == Vector2.Zero)
+        {
+            // Resync anchor before DrawOverlay so native card dragging in expanded Mini mode
+            // has zero 1-frame vinyl/halo/hitbox tearing.
+            var curScale = plugin.LayoutScale;
+            var localCenter = ComputeMiniLocalCenter(1f, lastWindowSize.X, lastWindowSize.Y, curScale, miniAnchoredRight);
+            miniAnchorCenter = lastWindowPos + localCenter;
         }
 
         DrawOverlay();
@@ -577,6 +652,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 : (vinylSide, 20f * scale, chibiSide, 10f * scale);
         }
 
+        if (theme == OverlayThemeStyle.Jokebear)
+        {
+            // Space for BOTH Pose 2 (lounging lyrics bear on top-right roof)
+            // and Pose 1 (headphones vibing bear on right corner when expanded).
+            var chibiSide = 62f * scale;
+            var vinylSide = 16f * scale;
+            var topPad = 68f * scale;
+            return mirrored
+                ? (chibiSide, topPad, vinylSide, 14f * scale)
+                : (vinylSide, topPad, chibiSide, 14f * scale);
+        }
+
         if (theme == OverlayThemeStyle.DeepSeekWhale || theme == OverlayThemeStyle.ClaudeOjousama)
         {
             // Rooftop layout: sleek symmetric sides + rooftop lounge space above card
@@ -607,6 +694,15 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var haloPad = MathF.Ceiling(20f * scale * haloBoost);
             var top = MathF.Max(haloPad + 6f * scale, chibiH * 0.84f + 14f * scale);
             var side = MathF.Max(haloPad, chibiH * GptSkinAssets.MiniChibiAspect * 0.5f + miniDisc * 0.12f - miniDisc * 0.5f + 16f * scale);
+            return (side, top, haloPad);
+        }
+
+        if (theme == OverlayThemeStyle.Jokebear)
+        {
+            var bearH = Math.Clamp(miniDisc * 0.84f, 56f * scale, 134f * scale);
+            var haloPad = MathF.Ceiling(20f * scale * haloBoost);
+            var top = MathF.Max(haloPad + 6f * scale, bearH * 0.82f + 14f * scale);
+            var side = MathF.Max(haloPad, bearH * JokebearSkinAssets.MiniAspect * 0.5f - miniDisc * 0.5f + 16f * scale);
             return (side, top, haloPad);
         }
 
@@ -703,7 +799,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             if (pendingWindowDrag != Vector2.Zero && lastWindowSize.X > 1f)
             {
-                lastWindowPos += pendingWindowDrag;
+                lastWindowPos = ClampCardWindowPosToViewport(
+                    lastWindowPos + pendingWindowDrag,
+                    fullCardWidth,
+                    fullCardHeight,
+                    pad.Left,
+                    pad.Top);
                 ImGui.SetNextWindowPos(lastWindowPos, ImGuiCond.Always);
                 pendingWindowDrag = Vector2.Zero;
             }
@@ -761,7 +862,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var draggedThisFrame = false;
         if (pendingWindowDrag != Vector2.Zero)
         {
-            miniAnchorCenter += pendingWindowDrag;
+            miniAnchorCenter = ClampMiniAnchorToViewport(miniAnchorCenter + pendingWindowDrag, miniDiscSize * 0.5f);
             pendingWindowDrag = Vector2.Zero;
             draggedThisFrame = true;
         }
@@ -883,9 +984,17 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         var animating = miniExpandProgress > 0.001f && miniExpandProgress < 0.999f;
         var progressChanged = MathF.Abs(miniExpandProgress - prevProgress) > 0.0001f;
-        var targetPos = new Vector2(
+        var rawTargetPos = new Vector2(
             MathF.Round(miniAnchorCenter.X - localCenter.X),
             MathF.Round(miniAnchorCenter.Y - localCenter.Y));
+        var visibleW = miniDiscSize + (fullCardWidth - miniDiscSize) * miniExpandEased;
+        var visibleH = miniDiscSize + (fullCardHeight - miniDiscSize) * miniExpandEased;
+        var targetPos = ClampCardWindowPosToViewport(
+            rawTargetPos,
+            visibleW,
+            visibleH,
+            framePadLeft,
+            framePadTop);
 
         if (applySize || animating || progressChanged || draggedThisFrame || miniExpandProgress <= 0.001f)
         {
@@ -893,6 +1002,43 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             ImGui.SetNextWindowPos(targetPos, ImGuiCond.Always);
             applySize = false;
         }
+    }
+
+    private static Vector2 ClampCardWindowPosToViewport(
+        Vector2 windowPos,
+        float cardWidth,
+        float cardHeight,
+        float padLeft,
+        float padTop)
+    {
+        var vp = ImGui.GetMainViewport();
+        if (vp.WorkSize.X <= 1f || vp.WorkSize.Y <= 1f)
+        {
+            return windowPos;
+        }
+
+        var minCardX = vp.WorkPos.X;
+        var maxCardX = MathF.Max(minCardX, vp.WorkPos.X + vp.WorkSize.X - cardWidth);
+        var minCardY = vp.WorkPos.Y;
+        var maxCardY = MathF.Max(minCardY, vp.WorkPos.Y + vp.WorkSize.Y - cardHeight);
+        var clampedCardX = Math.Clamp(windowPos.X + padLeft, minCardX, maxCardX);
+        var clampedCardY = Math.Clamp(windowPos.Y + padTop, minCardY, maxCardY);
+        return new Vector2(MathF.Round(clampedCardX - padLeft), MathF.Round(clampedCardY - padTop));
+    }
+
+    private static Vector2 ClampMiniAnchorToViewport(Vector2 anchorCenter, float discRadius)
+    {
+        var vp = ImGui.GetMainViewport();
+        if (vp.WorkSize.X <= 1f || vp.WorkSize.Y <= 1f)
+        {
+            return anchorCenter;
+        }
+
+        var minX = vp.WorkPos.X + discRadius;
+        var maxX = MathF.Max(minX, vp.WorkPos.X + vp.WorkSize.X - discRadius);
+        var minY = vp.WorkPos.Y + discRadius;
+        var maxY = MathF.Max(minY, vp.WorkPos.Y + vp.WorkSize.Y - discRadius);
+        return new Vector2(Math.Clamp(anchorCenter.X, minX, maxX), Math.Clamp(anchorCenter.Y, minY, maxY));
     }
 
     private void PersistWindowSize()
@@ -988,6 +1134,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (atlasVersion != lastObservedAtlasVersion)
         {
             lastObservedAtlasVersion = atlasVersion;
+            hasCachedDualWrap = false;
             prewarmRequested = true;
         }
 
@@ -1021,6 +1168,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         var scale = plugin.LayoutScale;
         var deltaTime = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.05f);
+        frameNowTime = ImGui.GetTime();
+        frameNowTimeF = (float)frameNowTime;
+        frameViewportHeight = ImGui.GetMainViewport().Size.Y;
+        frameSmoothPosition = ComputeSmoothPosition(state, frameNowTime);
         var isMini = IsMiniMode;
 
         // Track standby <-> connected state transitions to fire the bespoke skin awakening choreography.
@@ -1058,7 +1209,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (!state.HasSession)
         {
             seekDragging = false;
-            seekDraggingTrackKey = string.Empty;
+            seekDragSourceId = string.Empty;
+            seekDragTitle = string.Empty;
+            seekDragArtist = string.Empty;
             modernVolumeDragging = false;
             hasRenderedStandbyFrame = true;
             var standbyCopy = GetModernCopy(state);
@@ -1195,7 +1348,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                         cardSize,
                         scale,
                         surfaceAlpha * chibiReveal,
-                        (float)ImGui.GetTime(),
+                        frameNowTimeF,
                         hoverSmooth,
                         eqActivityAnim,
                         mirrored: isMini && miniAnchoredRight);
@@ -1244,14 +1397,22 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         // Theme-matched vinyl awakening burst (stars, bubbles, spark corona, acoustic rings)
         if (connectionAnimActive)
         {
-            ConnectionTransitionEffects.DrawVinylAwakeningBurst(
-                drawList,
-                plugin.Config.ThemeStyle,
-                coverRect.Pos + coverRect.Size * 0.5f,
-                coverRect.Size.X * 0.5f,
-                scale,
-                connectionAnimProgress,
-                AccentColor);
+            drawList.PushClipRectFullScreen();
+            try
+            {
+                ConnectionTransitionEffects.DrawVinylAwakeningBurst(
+                    drawList,
+                    plugin.Config.ThemeStyle,
+                    coverRect.Pos + coverRect.Size * 0.5f,
+                    coverRect.Size.X * 0.5f,
+                    scale,
+                    connectionAnimProgress,
+                    AccentColor);
+            }
+            finally
+            {
+                drawList.PopClipRect();
+            }
         }
 
         if (!isMini)
@@ -1307,66 +1468,90 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 var dragW = cardEnd.X - resizeReserve - dragLeft;
                 if (dragW > 12f * scale)
                 {
-                    DrawDragRegion(new Vector2(dragLeft, cardPos.Y), new Vector2(dragW, cardSize.Y), "StandbyBodyDrag");
+                    DrawDragRegion(new Vector2(dragLeft, cardPos.Y), new Vector2(dragW, cardSize.Y), "##StandbyBodyDrag");
                 }
 
                 if (!plugin.Config.QuickLaunchEnabled)
                 {
-                    DrawDragRegion(coverRect.Pos, coverRect.Size, "StandbyVinylDrag");
+                    DrawDragRegion(coverRect.Pos, coverRect.Size, "##StandbyVinylDrag");
                 }
             }
             else if (!plugin.Config.QuickLaunchEnabled)
             {
-                DrawDragRegion(coverRect.Pos, coverRect.Size, "MiniVinylDrag");
+                DrawDragRegion(coverRect.Pos, coverRect.Size, "##MiniVinylDrag");
             }
         }
         else if (isMini)
         {
             // Allow dragging the collapsed mini vinyl disc freely when unlocked.
-            DrawDragRegion(coverRect.Pos, coverRect.Size, "MiniVinylDrag");
+            DrawDragRegion(coverRect.Pos, coverRect.Size, "##MiniVinylDrag");
         }
 
         if (IsGeminiAnime)
         {
-            DrawGeminiBreakoutOrnaments(
-                drawList,
-                cardPos,
-                cardSize,
-                coverRect.Pos + coverRect.Size * 0.5f,
-                coverRect.Size.X,
-                scale,
-                surfaceAlpha,
-                isMini,
-                mirrored: isMini && miniAnchoredRight,
-                playing: isPlayingNow);
+            drawList.PushClipRectFullScreen();
+            try
+            {
+                DrawGeminiBreakoutOrnaments(
+                    drawList,
+                    cardPos,
+                    cardSize,
+                    coverRect.Pos + coverRect.Size * 0.5f,
+                    coverRect.Size.X,
+                    scale,
+                    surfaceAlpha,
+                    isMini,
+                    mirrored: isMini && miniAnchoredRight,
+                    playing: isPlayingNow);
+            }
+            finally
+            {
+                drawList.PopClipRect();
+            }
         }
         else if (IsDeepSeekWhale)
         {
-            DrawDeepSeekBreakoutOrnaments(
-                drawList,
-                cardPos,
-                cardSize,
-                coverRect.Pos + coverRect.Size * 0.5f,
-                coverRect.Size.X,
-                scale,
-                surfaceAlpha,
-                isMini,
-                mirrored: isMini && miniAnchoredRight,
-                playing: isPlayingNow);
+            drawList.PushClipRectFullScreen();
+            try
+            {
+                DrawDeepSeekBreakoutOrnaments(
+                    drawList,
+                    cardPos,
+                    cardSize,
+                    coverRect.Pos + coverRect.Size * 0.5f,
+                    coverRect.Size.X,
+                    scale,
+                    surfaceAlpha,
+                    isMini,
+                    mirrored: isMini && miniAnchoredRight,
+                    playing: isPlayingNow);
+            }
+            finally
+            {
+                drawList.PopClipRect();
+            }
         }
         else if (IsClaude)
         {
-            DrawClaudeBreakoutOrnaments(
-                drawList,
-                cardPos,
-                cardSize,
-                coverRect.Pos + coverRect.Size * 0.5f,
-                coverRect.Size.X,
-                scale,
-                surfaceAlpha,
-                isMini,
-                mirrored: isMini && miniAnchoredRight,
-                playing: isPlayingNow);
+            drawList.PushClipRectFullScreen();
+            try
+            {
+                DrawClaudeBreakoutOrnaments(
+                    drawList,
+                    cardPos,
+                    cardSize,
+                    coverRect.Pos + coverRect.Size * 0.5f,
+                    coverRect.Size.X,
+                    scale,
+                    surfaceAlpha,
+                    isMini,
+                    mirrored: isMini && miniAnchoredRight,
+                    playing: isPlayingNow);
+            }
+            finally
+            {
+                drawList.PopClipRect();
+            }
         }
         else if (IsGpt)
         {
@@ -1382,9 +1567,23 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 mirrored: isMini && miniAnchoredRight,
                 playing: isPlayingNow);
         }
+        else if (IsJokebear)
+        {
+            DrawJokebearBreakoutOrnaments(
+                drawList,
+                cardPos,
+                cardSize,
+                coverRect.Pos + coverRect.Size * 0.5f,
+                coverRect.Size.X,
+                scale,
+                surfaceAlpha,
+                isMini,
+                mirrored: isMini && miniAnchoredRight);
+        }
 
         if (!string.IsNullOrWhiteSpace(state.Error)
             && state.Error.StartsWith("刷新失败", StringComparison.Ordinal)
+            && ImGui.IsWindowHovered()
             && !ImGui.IsAnyItemHovered()
             && ImGui.IsMouseHoveringRect(cardPos, cardEnd))
         {
@@ -1523,7 +1722,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool mirrored,
         bool playing)
     {
-        var time = (float)ImGui.GetTime();
+        var time = frameNowTimeF;
 
         // 1. Sleek Y2K "✦ GEMINI" pill badge straddling the top border of the expanded card
         if (surfaceAlpha > 0.02f)
@@ -1613,7 +1812,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool mirrored,
         bool playing)
     {
-        var time = (float)ImGui.GetTime();
+        var time = frameNowTimeF;
 
         // 1. Sleek frosted ocean-glass "DEEPSEEK" pill badge straddling the top roof opposite the lounging Whale-chan
         if (surfaceAlpha > 0.02f)
@@ -1698,7 +1897,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool mirrored,
         bool playing)
     {
-        var time = (float)ImGui.GetTime();
+        var time = frameNowTimeF;
 
         // 1. Black satin "CLAUDE" pill with gold piping straddling the roof
         if (surfaceAlpha > 0.02f)
@@ -1772,7 +1971,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool mirrored,
         bool playing)
     {
-        var time = (float)ImGui.GetTime();
+        var time = frameNowTimeF;
         draw.PushClipRectFullScreen();
         try
         {
@@ -1816,9 +2015,97 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
-    private TimeSpan GetSmoothPosition(MediaSnapshot state)
+    private void DrawJokebearBreakoutOrnaments(
+        ImDrawListPtr draw,
+        Vector2 cardPos,
+        Vector2 cardSize,
+        Vector2 vinylCenter,
+        float vinylDiameter,
+        float scale,
+        float surfaceAlpha,
+        bool isMini,
+        bool mirrored)
     {
-        var now = ImGui.GetTime();
+        var time = frameNowTimeF;
+        draw.PushClipRectFullScreen();
+        try
+        {
+            // Distinct pose per mode:
+            // - Lyrics idle mode (not mini, unhovered): Pose 2 (lounging chin-resting bear on roof)
+            // - Expanded controls mode (hovered or mini expanded): Pose 1 (headphones vibing bear on right corner)
+            // - Mini collapsed mode: Pose 3 (peeking bow bear gripping the top of the sketch vinyl)
+            if (isMini)
+            {
+                var controlsReveal = SmoothStep(SubProgress(miniExpandProgress, 0.28f, 1.0f));
+                if (controlsReveal > 0.01f && surfaceAlpha > 0.01f)
+                {
+                    plugin.JokebearAssets.DrawControlsBear(
+                        draw,
+                        cardPos,
+                        cardSize,
+                        scale,
+                        surfaceAlpha * controlsReveal,
+                        time,
+                        eqActivityAnim,
+                        mirrored);
+                }
+
+                var miniReveal = 1f - SmoothStep(SubProgress(miniExpandProgress, 0.0f, 0.42f));
+                if (miniReveal > 0.01f)
+                {
+                    plugin.JokebearAssets.DrawMiniBear(
+                        draw,
+                        vinylCenter,
+                        vinylDiameter,
+                        scale,
+                        miniReveal,
+                        time,
+                        eqActivityAnim);
+                }
+            }
+            else if (surfaceAlpha > 0.01f)
+            {
+                var hoverBlend = SmoothStep(modernHoverProgress);
+                var lyricsAlpha = (1f - hoverBlend) * surfaceAlpha;
+                var controlsAlpha = hoverBlend * surfaceAlpha;
+
+                if (lyricsAlpha > 0.01f)
+                {
+                    plugin.JokebearAssets.DrawLyricsBear(
+                        draw,
+                        cardPos,
+                        cardSize,
+                        scale,
+                        lyricsAlpha,
+                        time,
+                        eqActivityAnim,
+                        mirrored);
+                }
+
+                if (controlsAlpha > 0.01f)
+                {
+                    plugin.JokebearAssets.DrawControlsBear(
+                        draw,
+                        cardPos,
+                        cardSize,
+                        scale,
+                        controlsAlpha,
+                        time,
+                        eqActivityAnim,
+                        mirrored);
+                }
+            }
+        }
+        finally
+        {
+            draw.PopClipRect();
+        }
+    }
+
+    private TimeSpan GetSmoothPosition(MediaSnapshot state) => frameSmoothPosition;
+
+    private TimeSpan ComputeSmoothPosition(MediaSnapshot state, double now)
+    {
         var maxInterpolationSeconds = Math.Max(2.0, plugin.Config.RefreshIntervalMs / 1000.0 + 1.5);
         if (state.PositionSampledAtTick != lastTimelineSampleTick
             || state.Position.Ticks != lastTimelineSamplePosTicks)
@@ -1870,9 +2157,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var liveTarget = state.HasSession && state.Duration > TimeSpan.Zero
             ? Math.Clamp((float)(liveSmooth.TotalSeconds / state.Duration.TotalSeconds), 0f, 1f)
             : 0f;
-        var trackKey = (state.SourceAppUserModelId ?? string.Empty)
-            + "\u001f" + (state.Title ?? string.Empty)
-            + "\u001f" + (state.Artist ?? string.Empty);
+        var curSrc = state.SourceAppUserModelId ?? string.Empty;
+        var curTitle = state.Title ?? string.Empty;
+        var curArtist = state.Artist ?? string.Empty;
 
         var switchNonce = plugin.TrackSwitchNonce;
         if (switchNonce != lastObservedTrackSwitchNonce)
@@ -1888,7 +2175,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
         else if (progressTrackInitialized && !seekDragging)
         {
-            var trackChanged = !string.Equals(trackKey, lastProgressTrackKey, StringComparison.Ordinal);
+            var trackChanged = !string.Equals(curSrc, lastProgressSourceId, StringComparison.Ordinal)
+                || !string.Equals(curTitle, lastProgressTitle, StringComparison.Ordinal)
+                || !string.Equals(curArtist, lastProgressArtist, StringComparison.Ordinal);
             var sameTrackRestarted = !trackChanged && lastVisualProgress > 0.12f && liveTarget < 0.02f;
             if ((trackChanged && lastVisualProgress > 0.015f && liveTarget < lastVisualProgress - 0.03f)
                 || sameTrackRestarted)
@@ -1903,7 +2192,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
         }
 
-        lastProgressTrackKey = trackKey;
+        lastProgressSourceId = curSrc;
+        lastProgressTitle = curTitle;
+        lastProgressArtist = curArtist;
         progressTrackInitialized = state.HasSession;
 
         if (!state.HasSession)
@@ -2073,7 +2364,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             return;
         }
 
-        var clamped = Math.Clamp(alpha, 0f, 1f);
+        var scale256 = (uint)(Math.Clamp(alpha, 0f, 1f) * 256f + 0.5f);
         var vertices = draw.VtxBuffer;
         var data = vertices.Data;
         var count = vertices.Size;
@@ -2087,7 +2378,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var vertex = data + index;
             var color = vertex->Col;
             var sourceAlpha = (color >> 24) & 0xFFu;
-            var targetAlpha = (uint)MathF.Round(sourceAlpha * clamped);
+            var targetAlpha = (sourceAlpha * scale256 + 128u) >> 8;
             vertex->Col = (color & 0x00FFFFFFu) | (targetAlpha << 24);
         }
     }
@@ -2194,7 +2485,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 borderOpacity,
                 scale,
                 hoverEased,
-                (float)ImGui.GetTime(),
+                frameNowTimeF,
                 isPlaylist: false);
             return;
         }
@@ -2210,9 +2501,27 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 borderOpacity,
                 scale,
                 hoverEased,
-                (float)ImGui.GetTime(),
+                frameNowTimeF,
                 eqActivityAnim,
                 isPlaylist: false);
+            return;
+        }
+
+        if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleWindowCard(
+                draw,
+                pos,
+                size,
+                radius,
+                bgOpacity,
+                borderOpacity,
+                scale,
+                hoverEased,
+                frameNowTimeF,
+                eqActivityAnim,
+                isPlaylist: false,
+                dotGridTexture: plugin.JokebearAssets.GetDotGridTexture());
             return;
         }
 
@@ -2227,9 +2536,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 borderOpacity,
                 scale,
                 hoverEased,
-                (float)ImGui.GetTime(),
+                frameNowTimeF,
                 eqActivityAnim,
-                isPlaylist: false);
+                isPlaylist: false,
+                magicCircleTexture: plugin.GptAssets.GetMagicCircleTexture());
             return;
         }
 
@@ -2244,7 +2554,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 borderOpacity,
                 scale,
                 hoverEased,
-                (float)ImGui.GetTime(),
+                frameNowTimeF,
                 eqActivityAnim,
                 isPlaylist: false);
             return;
@@ -2460,7 +2770,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 var wasDrag = vinylLaunchDraggingWindow;
                 vinylLaunchTracking = false;
                 vinylLaunchDraggingWindow = false;
-                if (!wasDrag && insideCircle && !plugin.QuickLaunchInProgress)
+                if (!wasDrag
+                    && insideCircle
+                    && ImGui.IsMouseReleased(ImGuiMouseButton.Left)
+                    && !plugin.QuickLaunchInProgress)
                 {
                     vinylLaunchPulse = 1f;
                     _ = plugin.LaunchQuickPlayerAsync();
@@ -2543,10 +2856,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var artRadius = baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.5f * discScale;
         var detailScale = scale * discRatio;
 
-        var outerSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 2.5f), 96, 240);
-        var innerSegs = Math.Clamp((int)MathF.Ceiling(artRadius * 2.5f), 72, 180);
-        var sheenSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 0.65f), 20, 56);
+        // Sagitta-calibrated circle segment counts (<0.09px chord error at all disc sizes 48..240px)
+        var outerSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 1.15f), 40, 84);
+        var grooveSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 0.85f), 32, 64);
+        var innerSegs = Math.Clamp((int)MathF.Ceiling(artRadius * 1.15f), 32, 64);
+        var sheenSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 0.35f), 12, 24);
         var strokeBoost = MathF.Sqrt(MathF.Max(0.5f, discRatio));
+        var nowTime = frameNowTimeF;
 
         if (IsGeminiAnime)
         {
@@ -2556,7 +2872,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 outerRadius,
                 scale,
                 strokeBoost,
-                (float)ImGui.GetTime(),
+                nowTime,
                 MathF.Max(eqActivityAnim, launchInteractive ? (0.35f + vinylLaunchHover * 0.65f) : 0f),
                 isMini ? (1f - miniExpandEased * 0.5f) : MathF.Max(hoverEased * 0.45f, vinylLaunchHover * 0.65f));
         }
@@ -2568,7 +2884,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 outerRadius,
                 scale,
                 strokeBoost,
-                (float)ImGui.GetTime(),
+                nowTime,
                 MathF.Max(eqActivityAnim, launchInteractive ? (0.35f + vinylLaunchHover * 0.65f) : 0f),
                 isMini ? (1f - miniExpandEased * 0.5f) : MathF.Max(hoverEased * 0.45f, vinylLaunchHover * 0.65f));
         }
@@ -2580,7 +2896,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 outerRadius,
                 scale,
                 strokeBoost,
-                (float)ImGui.GetTime(),
+                nowTime,
                 MathF.Max(eqActivityAnim, launchInteractive ? (0.35f + vinylLaunchHover * 0.65f) : 0f),
                 isMini ? (1f - miniExpandEased * 0.5f) : MathF.Max(hoverEased * 0.45f, vinylLaunchHover * 0.65f));
         }
@@ -2592,13 +2908,25 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 outerRadius,
                 scale,
                 strokeBoost,
-                (float)ImGui.GetTime(),
+                nowTime,
                 MathF.Max(eqActivityAnim, launchInteractive ? (0.35f + vinylLaunchHover * 0.65f) : 0f),
                 isMini ? (1f - miniExpandEased * 0.5f) : MathF.Max(hoverEased * 0.55f, vinylLaunchHover * 0.70f));
         }
+        else if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleVinylHalo(
+                draw,
+                center,
+                outerRadius,
+                scale,
+                strokeBoost,
+                nowTime,
+                MathF.Max(eqActivityAnim, launchInteractive ? (0.35f + vinylLaunchHover * 0.65f) : 0f),
+                isMini ? (1f - miniExpandEased * 0.5f) : MathF.Max(hoverEased * 0.50f, vinylLaunchHover * 0.65f),
+                dashedHaloTexture: plugin.JokebearAssets.GetDashedHaloTexture());
+        }
 
         var accent = AccentColor;
-        var nowTime = (float)ImGui.GetTime();
         if (eqActivityAnim > 0.01f || launchInteractive)
         {
             var breath = 0.5f + 0.5f * MathF.Sin(nowTime * (plugin.QuickLaunchInProgress ? 5.2f : 2.4f));
@@ -2610,7 +2938,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             draw.AddCircleFilled(
                 center,
                 auraRadius,
-                ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, auraAlpha)),
+                ColorPack.Rgba(accent, auraAlpha),
                 outerSegs);
         }
 
@@ -2621,7 +2949,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             draw.AddCircle(
                 center,
                 pr,
-                ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, vinylLaunchPulse * 0.58f)),
+                ColorPack.Rgba(accent, vinylLaunchPulse * 0.58f),
                 outerSegs,
                 1.9f * scale * strokeBoost);
         }
@@ -2634,7 +2962,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             draw.AddCircle(
                 center,
                 waveRadius,
-                ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, waveSignal * 0.34f)),
+                ColorPack.Rgba(accent, waveSignal * 0.34f),
                 outerSegs,
                 1.5f * scale * strokeBoost);
         }
@@ -2658,7 +2986,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             // Physical vinyl rim edge thickness during mid-flip
             var edgeShift = (showingLaunchFront ? 1f : -1f) * 3.8f * scale * flipSin;
-            var edgeCol = IsGpt
+            var edgeCol = IsJokebear
+                ? new Vector4(JokebearSkinAssets.PastelPink.X, JokebearSkinAssets.PastelPink.Y, JokebearSkinAssets.PastelPink.Z, 0.92f)
+                : IsGpt
                 ? new Vector4(GptSkinAssets.MirrorSilver.X, GptSkinAssets.MirrorSilver.Y, GptSkinAssets.MirrorSilver.Z, 0.90f)
                 : IsClaude
                 ? new Vector4(ClaudeSkinAssets.Gold.X, ClaudeSkinAssets.Gold.Y, ClaudeSkinAssets.Gold.Z, 0.85f)
@@ -2674,7 +3004,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             draw.AddCircleFilled(
                 center + new Vector2(0f, shadowOffset),
                 outerRadius + (1.4f + hoverEased * 0.8f) * scale * strokeBoost,
-                ImGui.GetColorU32(new Vector4(0.02f, 0.04f, 0.08f, shadowAlpha)),
+                ColorPack.Rgba(0.02f, 0.04f, 0.08f, shadowAlpha),
                 outerSegs);
         }
 
@@ -2693,20 +3023,25 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 var texture = textureHandle.GetWrapOrDefault();
                 if (texture != null)
                 {
-                    var r = artRadius * radiusScale;
-                    var right = new Vector2(cos * flipScaleX, sin) * r;
-                    var down = new Vector2(-sin * flipScaleX, cos) * r;
+                    // Clamp quad extent to artRadius when zooming (radiusScale > 1) and contract UVs
+                    // inward so rotated square corners never protrude outside the circular vinyl rim.
+                    var quadRadius = radiusScale > 1f ? artRadius : artRadius * radiusScale;
+                    var uvHalf = radiusScale > 1f ? 0.5f / radiusScale : 0.5f;
+                    var uvMin = 0.5f - uvHalf;
+                    var uvMax = 0.5f + uvHalf;
+                    var right = new Vector2(cos * flipScaleX, sin) * quadRadius;
+                    var down = new Vector2(-sin * flipScaleX, cos) * quadRadius;
                     draw.AddImageQuad(
                         texture.Handle,
                         center - right - down,
                         center + right - down,
                         center + right + down,
                         center - right + down,
-                        new Vector2(0f, 0f),
-                        new Vector2(1f, 0f),
-                        new Vector2(1f, 1f),
-                        new Vector2(0f, 1f),
-                        ImGui.GetColorU32(new Vector4(1f, 1f, 1f, alpha)));
+                        new Vector2(uvMin, uvMin),
+                        new Vector2(uvMax, uvMin),
+                        new Vector2(uvMax, uvMax),
+                        new Vector2(uvMin, uvMax),
+                        ColorPack.Rgba(1f, 1f, 1f, alpha));
                     return true;
                 }
             }
@@ -2717,12 +3052,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             return false;
         }
 
-        var vinylBaseColor = IsGpt
+        var vinylBaseColor = IsJokebear
+            ? JokebearSkinAssets.SketchVinyl
+            : IsGpt
             ? GptSkinAssets.SilverVinyl
             : IsGeminiAnime
             ? GeminiSkinAssets.NavyVinyl
             : (IsDeepSeekWhale ? DeepSeekSkinAssets.AbyssVinyl : (IsClaude ? ClaudeSkinAssets.CocoaVinyl : new Vector4(0.055f, 0.062f, 0.076f, 1f)));
-        var rimColor = IsGpt
+        var rimColor = IsJokebear
+            ? new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, 0.94f)
+            : IsGpt
             ? new Vector4(GptSkinAssets.PlatinumSilver.X, GptSkinAssets.PlatinumSilver.Y, GptSkinAssets.PlatinumSilver.Z, 0.86f + MathF.Max(hoverEased, vinylLaunchHover) * 0.14f)
             : IsGeminiAnime
             ? new Vector4(0.76f, 0.70f, 1.00f, 0.85f + MathF.Max(hoverEased, vinylLaunchHover) * 0.14f)
@@ -2746,15 +3085,15 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             else
             {
                 draw.AddCircleFilled(center, outerRadius, ImGui.GetColorU32(vinylBaseColor), outerSegs);
-                draw.AddCircle(center, artRadius + ringThickness * 0.24f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.055f)), outerSegs, grooveStroke);
-                draw.AddCircle(center, artRadius + ringThickness * 0.50f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.062f)), outerSegs, grooveStroke);
-                draw.AddCircle(center, artRadius + ringThickness * 0.76f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.044f)), outerSegs, grooveStroke);
+                draw.AddCircle(center, artRadius + ringThickness * 0.24f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.055f)), grooveSegs, grooveStroke);
+                draw.AddCircle(center, artRadius + ringThickness * 0.50f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.062f)), grooveSegs, grooveStroke);
+                draw.AddCircle(center, artRadius + ringThickness * 0.76f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.044f)), grooveSegs, grooveStroke);
                 draw.AddCircle(center, outerRadius - 0.6f * scale * strokeBoost, ImGui.GetColorU32(rimColor), outerSegs, 1.35f * scale * strokeBoost);
             }
 
             // Center launch medallion in skin-harmonized accent color + subtle glossy rim + HD Link icon
             var medBright = vinylLaunchHover * 0.08f - vinylLaunchPress * 0.06f;
-            var medBase = IsGpt ? GptSkinAssets.AstralSlate : accent;
+            var medBase = IsJokebear ? JokebearSkinAssets.PastelPink : IsGpt ? GptSkinAssets.AstralSlate : accent;
             var medColor = new Vector4(
                 Math.Clamp(medBase.X + medBright, 0f, 1f),
                 Math.Clamp(medBase.Y + medBright, 0f, 1f),
@@ -2774,7 +3113,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             var linkIconSize = MathF.Max(14f * detailScale, artRadius * 1.06f);
             var linkRot = plugin.QuickLaunchInProgress ? MathF.Sin(nowTime * 4.5f) * 0.16f : 0f;
-            if (IsGpt)
+            if (IsJokebear)
+            {
+                JokebearSkinAssets.DrawDoodleIcon(
+                    draw,
+                    JokebearDoodleIcon.Link,
+                    center,
+                    linkIconSize * 1.15f * MathF.Max(0.25f, flipScaleX),
+                    scale,
+                    new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, 0.95f),
+                    doodleIconAtlas: plugin.JokebearAssets.GetDoodleIconAtlas());
+            }
+            else if (IsGpt)
             {
                 // Bespoke Silver Dragon Summoning Sigil on the standby scrying-mirror vinyl!
                 GptSkinAssets.DrawArcaneIcon(
@@ -2851,37 +3201,50 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
             else
             {
-                draw.AddCircle(center, (outerRadius + artRadius) * 0.5f, ImGui.GetColorU32(vinylBaseColor), outerSegs, ringThickness);
+                draw.AddCircle(center, (outerRadius + artRadius) * 0.5f, ColorPack.Rgba(vinylBaseColor), outerSegs, ringThickness);
 
-                draw.AddCircle(center, artRadius + ringThickness * 0.20f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.048f)), outerSegs, grooveStroke);
-                draw.AddCircle(center, artRadius + ringThickness * 0.38f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.055f)), outerSegs, grooveStroke);
-                draw.AddCircle(center, artRadius + ringThickness * 0.56f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.045f)), outerSegs, grooveStroke);
-                draw.AddCircle(center, artRadius + ringThickness * 0.74f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.036f)), outerSegs, grooveStroke);
-                if (discRatio > 1.30f)
+                if (IsJokebear)
                 {
-                    draw.AddCircle(center, artRadius + ringThickness * 0.88f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.028f)), outerSegs, grooveStroke);
+                    var inkGroove = ColorPack.Rgba(JokebearSkinAssets.InkBlack, 0.16f);
+                    var pinkGroove = ColorPack.Rgba(JokebearSkinAssets.PastelPink, 0.52f);
+                    var rimU32 = ColorPack.Rgba(rimColor);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.28f, pinkGroove, grooveSegs, grooveStroke * 1.45f);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.56f, inkGroove, grooveSegs, grooveStroke * 1.15f);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.78f, inkGroove, grooveSegs, grooveStroke);
+                    draw.AddCircle(center, outerRadius - 0.8f * scale * strokeBoost, rimU32, outerSegs, 2.0f * scale * strokeBoost);
+                    draw.AddCircle(center, artRadius + 0.5f * scale * strokeBoost, rimU32, innerSegs, 1.8f * scale * strokeBoost);
                 }
+                else
+                {
+                    draw.AddCircle(center, artRadius + ringThickness * 0.20f, ColorPack.Rgba(1f, 1f, 1f, 0.048f), grooveSegs, grooveStroke);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.38f, ColorPack.Rgba(1f, 1f, 1f, 0.055f), grooveSegs, grooveStroke);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.56f, ColorPack.Rgba(1f, 1f, 1f, 0.045f), grooveSegs, grooveStroke);
+                    draw.AddCircle(center, artRadius + ringThickness * 0.74f, ColorPack.Rgba(1f, 1f, 1f, 0.036f), grooveSegs, grooveStroke);
+                    if (discRatio > 1.30f)
+                    {
+                        draw.AddCircle(center, artRadius + ringThickness * 0.88f, ColorPack.Rgba(1f, 1f, 1f, 0.028f), grooveSegs, grooveStroke);
+                    }
 
-                var sheenRadius = artRadius + ringThickness * 0.50f;
-                var sheenShift = MathF.Sin(modernCoverAngle * 2f) * 0.14f + hoverEased * 0.22f;
-                var sheenColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.085f + hoverEased * 0.04f));
-                draw.PathClear();
-                draw.PathArcTo(center, sheenRadius, -2.55f + sheenShift, -1.82f + sheenShift, sheenSegs);
-                draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
-                draw.PathClear();
-                draw.PathArcTo(center, sheenRadius, 0.60f + sheenShift, 1.33f + sheenShift, sheenSegs);
-                draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
+                    var sheenRadius = artRadius + ringThickness * 0.50f;
+                    var sheenShift = MathF.Sin(modernCoverAngle * 2f) * 0.14f + hoverEased * 0.22f;
+                    var sheenColor = ColorPack.Rgba(1f, 1f, 1f, 0.085f + hoverEased * 0.04f);
+                    draw.PathClear();
+                    draw.PathArcTo(center, sheenRadius, -2.55f + sheenShift, -1.82f + sheenShift, sheenSegs);
+                    draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
+                    draw.PathClear();
+                    draw.PathArcTo(center, sheenRadius, 0.60f + sheenShift, 1.33f + sheenShift, sheenSegs);
+                    draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
 
-                draw.AddCircle(center, outerRadius - 0.6f * scale * strokeBoost, ImGui.GetColorU32(rimColor), outerSegs, 1.25f * scale * strokeBoost);
-                draw.AddCircle(center, artRadius + 0.35f * scale * strokeBoost, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.68f)), innerSegs, 1.35f * scale * strokeBoost);
+                    draw.AddCircle(center, outerRadius - 0.6f * scale * strokeBoost, ColorPack.Rgba(rimColor), outerSegs, 1.25f * scale * strokeBoost);
+                    draw.AddCircle(center, artRadius + 0.35f * scale * strokeBoost, ColorPack.Rgba(0f, 0f, 0f, 0.68f), innerSegs, 1.35f * scale * strokeBoost);
+                }
             }
 
             // NetEase Red crimson iris reveal: shrinking spinning launch medallion during early frames
             if (useIrisReveal && irisLaunchScale > 0.02f)
             {
                 var rMed = artRadius * irisLaunchScale;
-                var crimson = new Vector4(0.92f, 0.22f, 0.25f, 0.94f * irisLaunchScale);
-                draw.AddCircleFilled(center, rMed, ImGui.GetColorU32(crimson), 48);
+                draw.AddCircleFilled(center, rMed, ColorPack.Rgba(0.92f, 0.22f, 0.25f, 0.94f * irisLaunchScale), 36);
                 var iconSpin = (1f - irisLaunchScale) * 2.8f;
                 plugin.IconAtlas.TryDraw(
                     draw,
@@ -2892,15 +3255,24 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     rotationRadians: iconSpin,
                     useCrispVector: true,
                     sharpness: GetCurrentIconSharpness(),
-                    animating: true);
+                    animating: true,
+                    baseDrawSize: MathF.Max(14f * detailScale, baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.53f));
             }
 
-            draw.AddCircleFilled(center, 3.0f * detailScale * discScale, ImGui.GetColorU32(new Vector4(0.08f, 0.10f, 0.13f, 0.82f)), 32);
-            draw.AddCircle(center, 3.0f * detailScale * discScale, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.34f)), 32, 0.9f * scale * strokeBoost);
+            draw.AddCircleFilled(center, 3.0f * detailScale * discScale, ColorPack.Rgba(0.08f, 0.10f, 0.13f, 0.82f), 16);
+            draw.AddCircle(center, 3.0f * detailScale * discScale, ColorPack.Rgba(1f, 1f, 1f, 0.34f), 16, 0.9f * scale * strokeBoost);
 
             if (!drewImage && !(useIrisReveal && irisLaunchScale > 0.35f))
             {
-                if (!plugin.IconAtlas.TryDraw(draw, HdIcon.Music, center, 22f * detailScale * discScale, new Vector4(0.9f, 0.94f, 1f, 0.88f), scaleX: flipScaleX))
+                if (!plugin.IconAtlas.TryDraw(
+                        draw,
+                        HdIcon.Music,
+                        center,
+                        22f * detailScale * discScale,
+                        new Vector4(0.9f, 0.94f, 1f, 0.88f),
+                        animating: use3DFlip || MathF.Abs(discScale - 1f) > 0.005f,
+                        baseDrawSize: 22f * detailScale,
+                        scaleX: flipScaleX))
                 {
                     draw.AddText(ImGui.GetFont(), 15f * detailScale, center - new Vector2(7f, 11f) * detailScale, ImGui.GetColorU32(new Vector4(0.9f, 0.94f, 1f, 0.85f)), "♪");
                 }
@@ -2944,22 +3316,37 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var activeLyricDuration = usePredictedNext ? state.NextLyricDurationSeconds : state.LyricLineDurationSeconds;
 
         var hasTimedLyric = state.HasSession && !string.IsNullOrWhiteSpace(activeLyricText);
+        var idleResumedAfterGap = lastIdleDrawnFrame >= 0 && lastDrawnFrame - lastIdleDrawnFrame > 1;
+        lastIdleDrawnFrame = lastDrawnFrame;
+
         var primary = hasTimedLyric ? activeLyricText : copy.Title;
         var secondary = copy.Subtitle;
-        var lyricKey = hasTimedLyric
-            ? $"{state.Title}\u001f{activeLyricIndex}\u001f{primary}"
-            : $"title\u001f{primary}";
+        var songTitle = state.Title ?? string.Empty;
+        var lyricChanged = hasTimedLyric != currentLyricIsTimed
+            || !string.Equals(primary, currentLyricText, StringComparison.Ordinal)
+            || (hasTimedLyric && (activeLyricIndex != currentLyricIndex
+                || !string.Equals(songTitle, currentLyricSongTitle, StringComparison.Ordinal)));
 
-        if (!string.Equals(lyricKey, currentLyricKey, StringComparison.Ordinal))
+        if (lyricChanged)
         {
-            if (currentLyricText.Length > 0 && !string.Equals(primary, currentLyricText, StringComparison.Ordinal))
+            if (idleResumedAfterGap)
+            {
+                // Snap directly to the live lyric when returning from hover controls so a
+                // frozen pre-hover / previous-song lyric never flashes and animates out.
+                previousLyricText = string.Empty;
+                previousDualLine1 = string.Empty;
+                previousDualLine2 = string.Empty;
+                previousLyricWasDual = false;
+                previousLyricScrollOffset = 0f;
+                lyricTransitionProgress = 1f;
+            }
+            else if (currentLyricText.Length > 0 && !string.Equals(primary, currentLyricText, StringComparison.Ordinal))
             {
                 previousLyricText = currentLyricText;
                 previousLyricScrollOffset = lastPrimaryMarqueeOffset;
                 previousLyricWasAdaptive = plugin.Config.AutoAdaptiveLyricSpeed
                     && plugin.Config.LyricMode == OverlayLyricMode.Scrolling
-                    && currentLyricKey.Length > 0
-                    && !currentLyricKey.StartsWith("title\u001f", StringComparison.Ordinal);
+                    && currentLyricIsTimed;
                 previousLyricWasDual = lastRenderedWasDual;
                 previousDualLine1 = lastRenderedDualLine1;
                 previousDualLine2 = lastRenderedDualLine2;
@@ -2969,9 +3356,11 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 lyricTransitionProgress = 0f;
             }
 
-            currentLyricKey = lyricKey;
+            currentLyricIsTimed = hasTimedLyric;
+            currentLyricSongTitle = hasTimedLyric ? songTitle : string.Empty;
+            currentLyricIndex = hasTimedLyric ? activeLyricIndex : -1;
             currentLyricText = primary;
-            lyricMarqueeStartedAt = (float)ImGui.GetTime();
+            lyricMarqueeStartedAt = frameNowTime;
             lastPrimaryMarqueeOffset = 0f;
 
             if (hasTimedLyric && activeLyricDuration > 0.25)
@@ -3006,43 +3395,58 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var rightReserve = (IsGeminiAnime ? 50f : IsGpt ? 44f : 18f) * scale;
         var laneWidth = MathF.Max(10f, cardSize.X - rightReserve - textX);
         var draw = ImGui.GetWindowDrawList();
-        var lyricElapsed = MathF.Max(0f, (float)ImGui.GetTime() - lyricMarqueeStartedAt);
+        var lyricElapsed = (float)Math.Max(0.0, frameNowTime - lyricMarqueeStartedAt);
         var secondaryElapsed = UpdateIdleSecondaryMarquee(secondary);
 
-        float primaryRawSize;
-        using (PushFont(PrimaryFont))
-        {
-            primaryRawSize = PrimaryFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.PrimarySizePx;
-        }
-
-        float secondaryRawSize;
-        using (PushFont(BodyFont))
-        {
-            secondaryRawSize = BodyFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.BodySizePx;
-        }
+        var (primaryRawSize, secondaryRawSize) = GetPrimaryAndSecondaryRawSizes();
 
         // Dynamic vertical layout: always keep a clean gap between primary & secondary
         // lines regardless of how large or different the two font sizes are.
-        var idleTopBound = 10f * scale;
+        var idleTopBound = (IsJokebear ? 18f : 10f) * scale;
         var idleBottomBound = cardSize.Y - 26f * scale;
         var idleAvailH = MathF.Max(24f * scale, idleBottomBound - idleTopBound);
         var idleLayout = ComputeTwoLineLayout(primaryRawSize, secondaryRawSize, idleAvailH, minGap: 8f * scale, maxGap: 18f * scale, scale);
         var idlePrimaryY = idleTopBound + MathF.Max(0f, (idleAvailH - idleLayout.TotalHeight) * 0.45f);
         var idleSecondaryY = idlePrimaryY + idleLayout.FirstSize + idleLayout.Gap;
 
-        // Silently pre-warm the hover header's exact vector text textures while idle
-        // so the very first hover frame renders razor-sharp vector text with zero pop.
+        // Silently pre-warm the hover header's exact vector text textures when track or style changes
+        // so the very first hover frame renders razor-sharp vector text with zero pop and zero idle per-frame overhead.
         if (hoverMorph <= 0.01f
             && plugin.Config.UseVectorTextRenderer
             && plugin.Config.FontSource != OverlayFontSource.GameAxis)
         {
-            var headerShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.14f;
-            var controlsCenterYPre = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
-            var headerTopYPre = 6f * scale + headerShiftPre;
-            var headerAvailHPre = MathF.Max(22f * scale, (controlsCenterYPre - 20f * scale - 4f * scale) - headerTopYPre);
-            var hoverHeaderLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailHPre, minGap: 6f * scale, maxGap: 13f * scale, scale);
-            PrewarmVectorLine(copy.Title, hoverHeaderLayout.FirstSize, InkColor, bold: true);
-            PrewarmVectorLine(copy.Subtitle, hoverHeaderLayout.SecondSize, MutedColor, bold: false);
+            var cfg = plugin.Config;
+            var styleHash = HashCode.Combine(
+                (int)MathF.Round(cardSize.Y),
+                (int)MathF.Round(primaryRawSize),
+                (int)MathF.Round(secondaryRawSize),
+                cfg.ThemeStyle,
+                cfg.FontSource,
+                (int)MathF.Round(cfg.FontWeight * 100f),
+                HashCode.Combine(
+                    cfg.VectorRenderAutoTune,
+                    (int)MathF.Round(cfg.VectorTextSharpness * 100f),
+                    (int)MathF.Round(cfg.TextOutlineThickness * 100f),
+                    cfg.TextShadow,
+                    (int)MathF.Round(cfg.TextShadowOpacity * 100f),
+                    lastObservedAtlasVersion,
+                    ImGui.GetColorU32(InkColor),
+                    ImGui.GetColorU32(MutedColor)));
+            if (styleHash != lastPrewarmedStyleHash
+                || !string.Equals(copy.Title, lastPrewarmedTitle, StringComparison.Ordinal)
+                || !string.Equals(copy.Subtitle, lastPrewarmedSubtitle, StringComparison.Ordinal))
+            {
+                lastPrewarmedStyleHash = styleHash;
+                lastPrewarmedTitle = copy.Title;
+                lastPrewarmedSubtitle = copy.Subtitle;
+                var headerShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.14f;
+                var controlsCenterYPre = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
+                var headerTopYPre = (IsJokebear ? 15f : 6f) * scale + headerShiftPre * (IsJokebear ? 0.55f : 1f);
+                var headerAvailHPre = MathF.Max(22f * scale, (controlsCenterYPre - 20f * scale - 4f * scale) - headerTopYPre);
+                var hoverHeaderLayout = ComputeHeaderLayout(primaryRawSize, secondaryRawSize, headerAvailHPre, minGap: 6f * scale, maxGap: 13f * scale, scale);
+                PrewarmVectorLine(copy.Title, hoverHeaderLayout.FirstSize, InkColor, bold: true);
+                PrewarmVectorLine(copy.Subtitle, hoverHeaderLayout.SecondSize, MutedColor, bold: false);
+            }
         }
 
         // Dual-Line Lyrics mode: short lyrics stay in the exact crisp single-line layout;
@@ -3083,38 +3487,34 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             {
                 var exitAlpha = 1f - SmoothStep(exitRaw);
                 var drift = ConnectionTransitionEffects.ComputeOutgoingTextDrift(plugin.Config.ThemeStyle, exitRaw, scale);
-                using (PushFont(PrimaryFont))
-                {
-                    DrawMarqueeText(
-                        draw,
-                        outgoingStandbyTitle,
-                        cardPos + new Vector2(textX + drift.X, idlePrimaryY + drift.Y),
-                        new Vector2(laneWidth, idleLayout.FirstSize + 6f * scale),
-                        idleLayout.FirstSize,
-                        ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, exitAlpha)),
-                        bold: true,
-                        elapsed: 0f,
-                        fixedOffset: 0f,
-                        allowSubpixelY: true);
-                }
+                DrawMarqueeText(
+                    draw,
+                    outgoingStandbyTitle,
+                    cardPos + new Vector2(textX + drift.X, idlePrimaryY + drift.Y),
+                    new Vector2(laneWidth, idleLayout.FirstSize + 6f * scale),
+                    idleLayout.FirstSize,
+                    ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, exitAlpha)),
+                    bold: true,
+                    elapsed: 0f,
+                    fixedOffset: 0f,
+                    allowSubpixelY: true,
+                    fallbackFont: PrimaryFont);
 
                 if (!string.IsNullOrEmpty(outgoingStandbySubtitle))
                 {
                     var mutedOut = MutedColor;
-                    using (PushFont(BodyFont))
-                    {
-                        DrawMarqueeText(
-                            draw,
-                            outgoingStandbySubtitle,
-                            cardPos + new Vector2(textX + drift.X * 0.85f, idleSecondaryY + drift.Y * 0.85f),
-                            new Vector2(laneWidth, idleLayout.SecondSize + 4f * scale),
-                            idleLayout.SecondSize,
-                            ImGui.GetColorU32(new Vector4(mutedOut.X, mutedOut.Y, mutedOut.Z, exitAlpha)),
-                            bold: false,
-                            elapsed: 0f,
-                            fixedOffset: 0f,
-                            allowSubpixelY: true);
-                    }
+                    DrawMarqueeText(
+                        draw,
+                        outgoingStandbySubtitle,
+                        cardPos + new Vector2(textX + drift.X * 0.85f, idleSecondaryY + drift.Y * 0.85f),
+                        new Vector2(laneWidth, idleLayout.SecondSize + 4f * scale),
+                        idleLayout.SecondSize,
+                        ImGui.GetColorU32(new Vector4(mutedOut.X, mutedOut.Y, mutedOut.Z, exitAlpha)),
+                        bold: false,
+                        elapsed: 0f,
+                        fixedOffset: 0f,
+                        allowSubpixelY: true,
+                        fallbackFont: BodyFont);
                 }
             }
 
@@ -3136,7 +3536,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         {
             var dualLyricBlockH = dualLyricSize * 2f + dualRowGap;
             var dualTotalH = dualLyricBlockH + dualArtistGap + dualArtistSize;
-            var dualTopBound = 8f * scale;
+            var dualTopBound = (IsJokebear ? 18f : 8f) * scale;
             var dualAvailH = MathF.Max(24f * scale, (cardSize.Y - 24f * scale) - dualTopBound);
             var dualIdlePrimaryY = dualTopBound + MathF.Max(0f, (dualAvailH - dualTotalH) * 0.44f);
             var dualIdleSecondaryY = dualIdlePrimaryY + dualLyricBlockH + dualArtistGap;
@@ -3144,24 +3544,21 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var morphedDualY = dualIdlePrimaryY + hoverLiftY;
             var morphedDualSecY = dualIdleSecondaryY + hoverLiftY * 0.78f;
 
-            using (PushFont(PrimaryFont))
+            var lineSize = new Vector2(laneWidth, dualLyricSize + 5f * scale);
+
+            // Smoothly fade out the outgoing lyric (whether it was single-line or dual-line).
+            if (previousLyricText.Length > 0 && lyricEased < 0.999f)
             {
-                var lineSize = new Vector2(laneWidth, dualLyricSize + 5f * scale);
-
-                // Smoothly fade out the outgoing lyric (whether it was single-line or dual-line).
-                if (previousLyricText.Length > 0 && lyricEased < 0.999f)
-                {
-                    DrawOutgoingLyric(draw, cardPos, textX, laneWidth, morphedDualY, idleLayout.FirstSize, scale, lyricEased, ink);
-                }
-
-                var inOffsetY = 7f * scale * (1f - lyricEased);
-                var line1Pos = cardPos + new Vector2(textX, morphedDualY + inOffsetY);
-                var line2Pos = cardPos + new Vector2(textX, morphedDualY + dualLyricSize + dualRowGap + inOffsetY);
-
-                var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
-                DrawMarqueeText(draw, dualLines.FirstLine, line1Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY);
-                DrawMarqueeText(draw, dualLines.SecondLine, line2Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY);
+                DrawOutgoingLyric(draw, cardPos, textX, laneWidth, idlePrimaryY + hoverLiftY, idleLayout.FirstSize, scale, lyricEased, ink);
             }
+
+            var inOffsetY = 7f * scale * (1f - lyricEased);
+            var line1Pos = cardPos + new Vector2(textX, morphedDualY + inOffsetY);
+            var line2Pos = cardPos + new Vector2(textX, morphedDualY + dualLyricSize + dualRowGap + inOffsetY);
+
+            var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
+            DrawMarqueeText(draw, dualLines.FirstLine, line1Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
+            DrawMarqueeText(draw, dualLines.SecondLine, line2Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
 
             lastRenderedWasDual = true;
             lastRenderedDualLine1 = dualLines.FirstLine;
@@ -3172,28 +3569,26 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             lastPrimaryMarqueeOffset = 0f;
 
             var eqReserveDual = state.HasSession ? 24f * scale : 0f;
-            using (PushFont(BodyFont))
-            {
-                DrawMarqueeText(
-                    draw,
-                    secondary,
-                    cardPos + new Vector2(textX, morphedDualSecY),
-                    new Vector2(MathF.Max(10f, laneWidth - eqReserveDual), dualArtistSize + 4f * scale),
-                    dualArtistSize,
-                    ImGui.GetColorU32(MutedColor),
-                    bold: false,
-                    secondaryElapsed,
-                    allowSubpixelY: hoverMorph > 0.004f);
+            DrawMarqueeText(
+                draw,
+                secondary,
+                cardPos + new Vector2(textX, morphedDualSecY),
+                new Vector2(MathF.Max(10f, laneWidth - eqReserveDual), dualArtistSize + 4f * scale),
+                dualArtistSize,
+                ImGui.GetColorU32(MutedColor),
+                bold: false,
+                secondaryElapsed,
+                allowSubpixelY: hoverMorph > 0.004f,
+                fallbackFont: BodyFont);
 
-                if (state.HasSession)
-                {
-                    var eqRightOffset = (IsGeminiAnime ? 62f : IsGpt ? 56f : 30f) * scale;
-                    DrawMiniEqualizer(
-                        draw,
-                        new Vector2(cardPos.X + cardSize.X - eqRightOffset, cardPos.Y + morphedDualSecY + dualArtistSize * 0.78f),
-                        scale,
-                        eqActivityAnim);
-                }
+            if (state.HasSession)
+            {
+                var eqRightOffset = (IsGeminiAnime ? 62f : IsGpt ? 56f : 30f) * scale;
+                DrawMiniEqualizer(
+                    draw,
+                    new Vector2(cardPos.X + cardSize.X - eqRightOffset, cardPos.Y + morphedDualSecY + dualArtistSize * 0.78f),
+                    scale,
+                    eqActivityAnim);
             }
 
             DrawIdleProgress(cardPos, cardSize, state, scale, hoverMorph);
@@ -3215,7 +3610,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         // regardless of whether Scrolling or Dual-Line lyric mode is selected.
         var allowMarqueeScroll = !hasTimedLyric || allowScrollingLyric;
 
-        using (PushFont(PrimaryFont))
         {
             var fontSize = primaryFontSize;
             var basePos = cardPos + new Vector2(textX, morphedPrimaryY);
@@ -3228,7 +3622,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             var inPos = basePos + new Vector2(0f, 8f * scale * (1f - lyricEased));
             var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
-            lastPrimaryMarqueeOffset = DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, lyricElapsed, isTimedLyric: allowScrollingLyric, availableDurationSeconds: activeLyricAvailableSeconds, fixedOffset: allowMarqueeScroll ? null : 0f, allowSubpixelY: idleMotionY);
+            lastPrimaryMarqueeOffset = DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, lyricElapsed, isTimedLyric: allowScrollingLyric, availableDurationSeconds: activeLyricAvailableSeconds, fixedOffset: allowMarqueeScroll ? null : 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
         }
 
         lastRenderedWasDual = false;
@@ -3242,7 +3636,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var secondaryFontSize = idleLayout.SecondSize;
         var eqReserve = state.HasSession ? 24f * scale : 0f;
 
-        using (PushFont(BodyFont))
         {
             var fontSize = secondaryFontSize;
             DrawMarqueeText(
@@ -3254,7 +3647,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 ImGui.GetColorU32(MutedColor),
                 bold: false,
                 secondaryElapsed,
-                allowSubpixelY: hoverMorph > 0.004f);
+                allowSubpixelY: hoverMorph > 0.004f,
+                fallbackFont: BodyFont);
 
             if (state.HasSession)
             {
@@ -3290,10 +3684,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (previousLyricWasDual && previousDualLine1.Length > 0 && previousDualFontSize > 1f)
         {
             var lineSize = new Vector2(laneWidth, previousDualFontSize + 5f * scale);
-            DrawMarqueeText(draw, previousDualLine1, cardPos + new Vector2(textX, previousDualStartY + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true);
+            DrawMarqueeText(draw, previousDualLine1, cardPos + new Vector2(textX, previousDualStartY + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
             if (previousDualLine2.Length > 0)
             {
-                DrawMarqueeText(draw, previousDualLine2, cardPos + new Vector2(textX, previousDualStartY + previousDualFontSize + previousDualRowGap + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true);
+                DrawMarqueeText(draw, previousDualLine2, cardPos + new Vector2(textX, previousDualStartY + previousDualFontSize + previousDualRowGap + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
             }
 
             return;
@@ -3311,7 +3705,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             elapsed: 0f,
             isTimedLyric: previousLyricWasAdaptive,
             fixedOffset: previousLyricScrollOffset,
-            allowSubpixelY: true);
+            allowSubpixelY: true,
+            fallbackFont: PrimaryFont);
     }
 
     private void EnsureDualWrapCached(
@@ -3324,15 +3719,38 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     {
         var widthBucket = (int)MathF.Floor(laneWidth);
         var config = plugin.Config;
-        var resolvedFontPath = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis
+        var useVector = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis;
+        var resolvedFontPath = useVector
             ? plugin.VectorTextCache.ResolveFontPath(config)
             : string.Empty;
-        var key = $"{text}\u001f{widthBucket}\u001f{(int)MathF.Round(singlePrimarySize)}\u001f{(int)MathF.Round(singleArtistSize)}\u001f{(int)MathF.Round(idleAvailH)}\u001f{(int)config.FontSource}\u001f{resolvedFontPath}\u001f{(config.UseVectorTextRenderer ? 1 : 0)}\u001f{(int)MathF.Round(config.FontWeight * 100f)}\u001f{(int)MathF.Round(config.TextOutlineThickness * 100f)}";
-        if (string.Equals(key, cachedDualWrapKey, StringComparison.Ordinal))
+        var resolvedOutlinePx = useVector
+            ? VectorRenderTuning.Resolve(
+                config,
+                IsDark,
+                Math.Clamp((int)MathF.Round(singlePrimarySize), 8, 96),
+                frameViewportHeight).OutlineThicknessPx
+            : config.TextOutlineThickness;
+        var atlasVersion = plugin.FontManager.AtlasVersion;
+        var exactHandle = useVector ? null : plugin.FontManager.GetCachedFont(singlePrimarySize, preferMediumFallback: true);
+        var nonVectorReady = useVector || exactHandle is { Available: true } || PrimaryFont is { Available: true };
+        var key = new DualWrapCacheKey(
+            text,
+            widthBucket,
+            (int)MathF.Round(singlePrimarySize),
+            (int)MathF.Round(singleArtistSize),
+            (int)MathF.Round(idleAvailH),
+            config.FontSource,
+            resolvedFontPath,
+            config.UseVectorTextRenderer,
+            (int)MathF.Round(config.FontWeight * 100f),
+            (int)MathF.Round(resolvedOutlinePx * 100f),
+            atlasVersion);
+        if (hasCachedDualWrap && key == cachedDualWrapKey)
         {
             return;
         }
 
+        hasCachedDualWrap = nonVectorReady;
         cachedDualWrapKey = key;
 
         // Leave a small 4px safety margin so GDI+ glyph overhang never grazes the right clip edge.
@@ -3451,7 +3869,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private void DrawMiniEqualizer(ImDrawListPtr draw, Vector2 basePos, float scale, float activity)
     {
         var accent = AccentColor;
-        var time = (float)ImGui.GetTime();
+        var time = frameNowTimeF;
         var barWidth = 2.4f * scale;
         var barGap = 2.2f * scale;
         var maxBarHeight = 10.5f * scale;
@@ -3490,12 +3908,27 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 var barVec = i == 0 ? GptSkinAssets.MoonlightChrome : (i == 1 ? GptSkinAssets.PlatinumSilver : GptSkinAssets.MirrorSilver);
                 barColor = ImGui.GetColorU32(new Vector4(barVec.X, barVec.Y, barVec.Z, 0.72f + activity * 0.28f));
             }
+            else if (IsJokebear)
+            {
+                var barVec = i == 0 ? JokebearSkinAssets.BlushCoral : (i == 1 ? JokebearSkinAssets.SkyRibbon : JokebearSkinAssets.ButterYellow);
+                barColor = ImGui.GetColorU32(new Vector4(barVec.X, barVec.Y, barVec.Z, 0.95f));
+            }
 
             draw.AddRectFilled(
                 new Vector2(x, basePos.Y - height),
                 new Vector2(x + barWidth, basePos.Y),
                 barColor,
                 barWidth * 0.5f);
+            if (IsJokebear)
+            {
+                draw.AddRect(
+                    new Vector2(x, basePos.Y - height),
+                    new Vector2(x + barWidth, basePos.Y),
+                    ColorPack.Rgba(JokebearSkinAssets.InkBlack, 0.88f),
+                    barWidth * 0.5f,
+                    ImDrawFlags.None,
+                    MathF.Max(1.0f, 1.15f * scale));
+            }
         }
     }
 
@@ -3545,6 +3978,25 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 alpha: 0.96f,
                 drawBubbleTip: true,
                 bubbleRadius: 4.3f * scale);
+            DrawProgressRewindFx(draw, left, MathF.Max(1f, right - left), y + thickness * 0.5f, thickness, progress, scale);
+            return;
+        }
+
+        if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleTrack(draw, new Vector2(left, y), new Vector2(right, y + thickness), scale, 0f);
+            if (progress > 0f)
+            {
+                JokebearSkinAssets.DrawDoodleBarFill(
+                    draw,
+                    new Vector2(left, y),
+                    new Vector2(left + (right - left) * progress, y + thickness),
+                    scale,
+                    alpha: 0.98f,
+                    time: frameNowTimeF,
+                    drawTipBear: true);
+            }
+
             DrawProgressRewindFx(draw, left, MathF.Max(1f, right - left), y + thickness * 0.5f, thickness, progress, scale);
             return;
         }
@@ -3701,7 +4153,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var copy = GetModernCopy(state);
         var draw = ImGui.GetWindowDrawList();
         var elapsed = UpdateMarquee(copy.Title, copy.Subtitle);
-        var chibiEdgeMargin = (IsGeminiAnime ? 48f : IsGpt ? 44f : 14f) * scale;
+        var chibiEdgeMargin = (IsGeminiAnime ? 48f : (IsGpt || IsJokebear) ? 46f : 14f) * scale;
         var textX = mirrored ? chibiEdgeMargin : ModernTextX * scale;
         var right = mirrored ? cardSize.X - ModernTextX * scale : cardSize.X - chibiEdgeMargin;
         var hideSize = 24f * scale;
@@ -3714,7 +4166,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var verticalShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
         var controlsCenterYPre = 63f * scale + verticalShiftPre;
         var controlsTopY = controlsCenterYPre - 20f * scale - 4f * scale;
-        var headerTopY = 6f * scale + headerShift;
+        var headerTopY = (IsJokebear ? 15f : 6f) * scale + headerShift * (IsJokebear ? 0.55f : 1f);
         var headerAvailableH = MathF.Max(22f * scale, controlsTopY - headerTopY);
 
         var headerRaw = smoothNoOvershoot
@@ -3724,17 +4176,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var headerSlide = (1f - EaseOutQuart(headerRaw)) * 6f * scale;
         if (headerAlpha > 0.005f)
         {
-            float titleRawH;
-            using (PushFont(PrimaryFont))
-            {
-                titleRawH = PrimaryFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.PrimarySizePx;
-            }
-
-            float subRawH;
-            using (PushFont(BodyFont))
-            {
-                subRawH = BodyFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.BodySizePx;
-            }
+            var (titleRawH, subRawH) = GetPrimaryAndSecondaryRawSizes();
 
             var headerLayout = ComputeHeaderLayout(titleRawH, subRawH, headerAvailableH, minGap: 6f * scale, maxGap: 13f * scale, scale);
             var titleY = headerTopY + 1.5f * scale + MathF.Max(0f, (headerAvailableH - headerLayout.TotalHeight) * 0.30f);
@@ -3742,16 +4184,14 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             var headerVtx = draw.VtxBuffer.Size;
             var headerSliding = headerSlide > 0.04f;
-            using (PushFont(PrimaryFont))
             {
                 var fSize = headerLayout.FirstSize;
-                DrawMarqueeText(draw, copy.Title, cardPos + new Vector2(textX, titleY + headerSlide), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(InkColor), bold: true, elapsed, allowSubpixelY: headerSliding);
+                DrawMarqueeText(draw, copy.Title, cardPos + new Vector2(textX, titleY + headerSlide), new Vector2(headerWidth, fSize + 3f * scale), fSize, ColorPack.Rgba(InkColor), bold: true, elapsed, allowSubpixelY: headerSliding, fallbackFont: PrimaryFont);
             }
 
-            using (PushFont(BodyFont))
             {
                 var fSize = headerLayout.SecondSize;
-                DrawMarqueeText(draw, copy.Subtitle, cardPos + new Vector2(textX, subY + headerSlide * 1.15f), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(MutedColor), bold: false, elapsed, allowSubpixelY: headerSliding);
+                DrawMarqueeText(draw, copy.Subtitle, cardPos + new Vector2(textX, subY + headerSlide * 1.15f), new Vector2(headerWidth, fSize + 3f * scale), fSize, ColorPack.Rgba(MutedColor), bold: false, elapsed, allowSubpixelY: headerSliding, fallbackFont: BodyFont);
             }
 
             ApplyLayerAlpha(draw, headerVtx, headerAlpha);
@@ -3760,9 +4200,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var actionsRaw = SubProgress(revealProgress, 0.16f, 0.88f);
         var actionsAlpha = SmoothStep(actionsRaw);
         var actionsSlideX = (1f - EaseOutCubic(actionsRaw)) * 6f * scale;
-        var hidePosition = cardPos + new Vector2(right - hideSize + actionsSlideX, 8f * scale + headerShift);
-        var settingsPosition = cardPos + new Vector2(right - hideSize - buttonGap - settingsSize + actionsSlideX * 1.15f, 9f * scale + headerShift);
-        var lockPosition = cardPos + new Vector2(right - hideSize - settingsSize - buttonGap * 2f - lockSize + actionsSlideX * 1.3f, 9f * scale + headerShift);
+        var actionTopY = (IsJokebear ? 17f : 8f) * scale + headerShift * (IsJokebear ? 0.55f : 1f);
+        var hidePosition = cardPos + new Vector2(right - hideSize + actionsSlideX, actionTopY);
+        var settingsPosition = cardPos + new Vector2(right - hideSize - buttonGap - settingsSize + actionsSlideX * 1.15f, actionTopY + 1f * scale);
+        var lockPosition = cardPos + new Vector2(right - hideSize - settingsSize - buttonGap * 2f - lockSize + actionsSlideX * 1.3f, actionTopY + 1f * scale);
 
         if (actionsAlpha > 0.005f)
         {
@@ -3861,7 +4302,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     modeSize,
                     scale,
                     hasPlaybackMode,
-                    "播放模式：" + GetPlaybackModeLabel(state.PlaybackMode),
+                    GetPlaybackModeTooltip(state.PlaybackMode),
                     interactive: interactive,
                     deltaTime: deltaTime,
                     disabledTooltip: "当前播放器不可用",
@@ -3986,11 +4427,11 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         if (interactive)
         {
-            DrawDragRegion(coverHitPos, coverHitSize, "ModernDrag");
+            DrawDragRegion(coverHitPos, coverHitSize, "##ModernDrag");
         }
     }
 
-    private void DrawDragRegion(Vector2 pos, Vector2 size, string id)
+    private void DrawDragRegion(Vector2 pos, Vector2 size, string buttonId)
     {
         if (plugin.Config.OverlayLocked || size.X <= 1f || size.Y <= 1f)
         {
@@ -3998,7 +4439,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
 
         ImGui.SetCursorScreenPos(pos);
-        ImGui.InvisibleButton("##" + id, size);
+        ImGui.InvisibleButton(buttonId, size);
         if (ImGui.IsItemActive())
         {
             pendingWindowDrag += ImGui.GetIO().MouseDelta;
@@ -4013,8 +4454,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private void DrawHoverProgress(Vector2 cardPos, Vector2 cardSize, MediaSnapshot state, float scale, bool interactive, float deltaTime, bool mirrored)
     {
         var draw = ImGui.GetWindowDrawList();
-        var left = cardPos.X + ((IsGeminiAnime || IsGpt) && mirrored ? (IsGpt ? 46f : 50f) : 18f) * scale;
-        var right = cardPos.X + cardSize.X - ((IsGeminiAnime || IsGpt) && !mirrored ? (IsGpt ? 46f : 50f) : 18f) * scale;
+        var left = cardPos.X + ((IsGeminiAnime || IsGpt || IsJokebear) && mirrored ? ((IsGpt || IsJokebear) ? 46f : 50f) : 18f) * scale;
+        var right = cardPos.X + cardSize.X - ((IsGeminiAnime || IsGpt || IsJokebear) && !mirrored ? ((IsGpt || IsJokebear) ? 46f : 50f) : 18f) * scale;
         var shownPosition = seekDragging
             ? TimeSpan.FromSeconds(seekPreviewSeconds)
             : (plugin.IsTrackSwitchResetActive(state) ? TimeSpan.Zero : GetSmoothPosition(state));
@@ -4024,18 +4465,40 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var leftTimeW = 34f * scale;
         var rightTimeW = 34f * scale;
 
-        using (PushFont(SmallFont))
+        using (PushFontIfDifferent(SmallFont))
         {
             var fSize = SmallFont is { Available: true } ? ImGui.GetFontSize() : plugin.FontManager.SmallSizePx;
+            var atlasVer = plugin.FontManager.AtlasVersion;
+            if (cachedTimeMeasureAtlasVersion != atlasVer || MathF.Abs(cachedTimeMeasureFontSize - fSize) > 0.05f)
+            {
+                cachedTimeMeasureAtlasVersion = atlasVer;
+                cachedTimeMeasureFontSize = fSize;
+                cachedPosWidthKey = string.Empty;
+                cachedDurWidthKey = string.Empty;
+            }
+
             var timeScale = fSize / MathF.Max(1f, ImGui.GetFontSize());
-            leftTimeW = ImGui.CalcTextSize(leftText).X * timeScale;
-            rightTimeW = ImGui.CalcTextSize(rightText).X * timeScale;
+            if (!string.Equals(cachedPosWidthKey, leftText, StringComparison.Ordinal))
+            {
+                cachedPosWidthKey = leftText;
+                cachedPosWidth = ImGui.CalcTextSize(leftText).X * timeScale;
+            }
+
+            if (!string.Equals(cachedDurWidthKey, rightText, StringComparison.Ordinal))
+            {
+                cachedDurWidthKey = rightText;
+                cachedDurWidth = ImGui.CalcTextSize(rightText).X * timeScale;
+            }
+
+            leftTimeW = cachedPosWidth;
+            rightTimeW = cachedDurWidth;
             // Align digits' optical cap-height center (~0.59 * fSize from line top in CJK fonts)
             // directly onto barCenterY so the progress bar bisects both timestamps dead-center.
             barCenterY = MathF.Round(cardPos.Y + cardSize.Y - MathF.Max(18f * scale, fSize * 0.50f + 10f * scale));
             var timeY = MathF.Round(barCenterY - fSize * 0.59f);
-            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(left, timeY), ImGui.GetColorU32(MutedColor), leftText);
-            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(right - rightTimeW, timeY), ImGui.GetColorU32(MutedColor), rightText);
+            var mutedU32 = ColorPack.Rgba(MutedColor);
+            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(left, timeY), mutedU32, leftText);
+            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(right - rightTimeW, timeY), mutedU32, rightText);
         }
 
         var barLeft = left + MathF.Max(34f * scale, leftTimeW + 7f * scale);
@@ -4056,40 +4519,67 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (interactive)
         {
             ImGui.SetCursorScreenPos(position);
-            using (ImRaii.Disabled(!state.CanSeek))
+            var seekDisabled = !state.CanSeek;
+            if (seekDisabled)
             {
-                ImGui.InvisibleButton("##ModernSeek", size);
+                ImGui.BeginDisabled();
+            }
+
+            ImGui.InvisibleButton("##ModernSeek", size);
+            if (seekDisabled)
+            {
+                ImGui.EndDisabled();
             }
 
             hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             active = ImGui.IsItemActive();
         }
 
-        var trackKey = (state.SourceAppUserModelId ?? string.Empty)
-            + "\u001f" + (state.Title ?? string.Empty)
-            + "\u001f" + (state.Artist ?? string.Empty);
-        if (seekDragging && !string.Equals(trackKey, seekDraggingTrackKey, StringComparison.Ordinal))
+        if (!active)
         {
-            // Active track changed mid-drag: abort drag rather than seeking the new song.
+            seekDragAborted = false;
+        }
+
+        var curSrc = state.SourceAppUserModelId ?? string.Empty;
+        var curTitle = state.Title ?? string.Empty;
+        var curArtist = state.Artist ?? string.Empty;
+        if (seekDragging
+            && (!string.Equals(curSrc, seekDragSourceId, StringComparison.Ordinal)
+                || !string.Equals(curTitle, seekDragTitle, StringComparison.Ordinal)
+                || !string.Equals(curArtist, seekDragArtist, StringComparison.Ordinal)))
+        {
+            // Active track changed mid-drag: abort drag and block re-arming until mouse release.
             seekDragging = false;
-            seekDraggingTrackKey = string.Empty;
+            seekDragAborted = true;
+            seekDragSourceId = string.Empty;
+            seekDragTitle = string.Empty;
+            seekDragArtist = string.Empty;
         }
 
         if (!state.CanSeek)
         {
+            if (seekDragging)
+            {
+                seekDragAborted = true;
+            }
+
             seekDragging = false;
-            seekDraggingTrackKey = string.Empty;
+            seekDragSourceId = string.Empty;
+            seekDragTitle = string.Empty;
+            seekDragArtist = string.Empty;
             if (hovered && state.HasSession && state.Duration > TimeSpan.Zero)
             {
                 SetPaddedTooltip("当前播放器不可用");
             }
         }
 
-        if (state.CanSeek && interactive && active)
+        if (state.CanSeek && interactive && active && !seekDragAborted)
         {
             if (!seekDragging)
             {
-                seekDraggingTrackKey = trackKey;
+                seekDragSourceId = curSrc;
+                seekDragTitle = curTitle;
+                seekDragArtist = curArtist;
             }
 
             seekDragging = true;
@@ -4100,7 +4590,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (seekDragging && (ImGui.IsMouseReleased(ImGuiMouseButton.Left) || !ImGui.IsMouseDown(ImGuiMouseButton.Left)))
         {
             seekDragging = false;
-            seekDraggingTrackKey = string.Empty;
+            seekDragSourceId = string.Empty;
+            seekDragTitle = string.Empty;
+            seekDragArtist = string.Empty;
             _ = plugin.SeekToAsync(TimeSpan.FromSeconds(seekPreviewSeconds));
         }
 
@@ -4131,6 +4623,36 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             if (!seekDragging)
             {
                 DrawProgressRewindFx(draw, position.X, size.X, centerY, thickness, progress, scale);
+            }
+
+            return;
+        }
+
+        if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleTrack(draw, trackMin, trackMax, scale, seekHoverAnim);
+            if (progress > 0f)
+            {
+                JokebearSkinAssets.DrawDoodleBarFill(
+                    draw,
+                    trackMin,
+                    new Vector2(position.X + size.X * progress, trackMax.Y),
+                    scale,
+                    alpha: state.CanSeek ? 0.98f : 0.45f,
+                    time: frameNowTimeF,
+                    drawTipBear: seekHoverAnim <= 0.05f);
+            }
+
+            if (!seekDragging)
+            {
+                DrawProgressRewindFx(draw, position.X, size.X, centerY, thickness, progress, scale);
+            }
+
+            if (seekHoverAnim > 0.02f)
+            {
+                var handle = new Vector2(position.X + size.X * progress, centerY);
+                var kr = (6.4f + (seekDragging ? 1.1f : 0f)) * scale * seekHoverAnim;
+                JokebearSkinAssets.DrawMiniBearHeadKnob(draw, handle, kr, scale, seekHoverAnim);
             }
 
             return;
@@ -4278,9 +4800,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (interactive)
         {
             ImGui.SetCursorScreenPos(new Vector2(iconX + 1f * scale, centerY - 12f * scale));
-            using (ImRaii.Disabled(!state.HasSession))
+            var muteDisabled = !state.HasSession;
+            if (muteDisabled)
             {
-                muteClicked = ImGui.InvisibleButton("##ModernMute", new Vector2(18f * scale, 24f * scale));
+                ImGui.BeginDisabled();
+            }
+
+            muteClicked = ImGui.InvisibleButton("##ModernMute", new Vector2(18f * scale, 24f * scale));
+            if (muteDisabled)
+            {
+                ImGui.EndDisabled();
             }
 
             muteHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
@@ -4304,9 +4833,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (interactive)
         {
             ImGui.SetCursorScreenPos(new Vector2(barLeft - 3f * scale, centerY - 13f * scale));
-            using (ImRaii.Disabled(!state.HasSession))
+            var volDisabled = !state.HasSession;
+            if (volDisabled)
             {
-                ImGui.InvisibleButton("##ModernVolume", new Vector2(barWidth + 6f * scale, 26f * scale));
+                ImGui.BeginDisabled();
+            }
+
+            ImGui.InvisibleButton("##ModernVolume", new Vector2(barWidth + 6f * scale, 26f * scale));
+            if (volDisabled)
+            {
+                ImGui.EndDisabled();
             }
 
             active = ImGui.IsItemActive();
@@ -4326,67 +4862,92 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var trackHeight = (3.6f + 1.2f * volumeHoverAnim) * scale;
         var trackMin = new Vector2(barLeft, centerY - trackHeight * 0.5f);
         var trackMax = new Vector2(barRight, centerY + trackHeight * 0.5f);
-        var trackBg = IsDark
-            ? new Vector4(1f, 1f, 1f, 0.14f + 0.05f * volumeHoverAnim)
-            : new Vector4(0.12f, 0.16f, 0.22f, 0.13f + 0.04f * volumeHoverAnim);
-        draw.AddRectFilled(trackMin, trackMax, ImGui.GetColorU32(trackBg), trackHeight);
-
-        var accent = AccentColor;
-        if (ratio > 0f)
+        if (IsJokebear)
         {
-            if (IsGpt)
+            JokebearSkinAssets.DrawDoodleTrack(draw, trackMin, trackMax, scale, volumeHoverAnim);
+            if (ratio > 0f)
             {
-                GptSkinAssets.DrawSilverLeylineBar(
+                JokebearSkinAssets.DrawDoodleBarFill(
                     draw,
                     trackMin,
                     new Vector2(barLeft + barWidth * ratio, trackMax.Y),
-                    trackHeight,
-                    alpha: state.HasSession && !muted ? 0.95f : 0.35f,
-                    (float)ImGui.GetTime(),
-                    scale);
+                    scale,
+                    alpha: state.HasSession && !muted ? 0.96f : 0.35f,
+                    time: frameNowTimeF,
+                    drawTipBear: false);
             }
-            else if (IsClaude)
+
+            if (volumeHoverAnim > 0.02f)
             {
-                ClaudeSkinAssets.DrawRibbonBar(
-                    draw,
-                    trackMin,
-                    new Vector2(barLeft + barWidth * ratio, trackMax.Y),
-                    trackHeight,
-                    alpha: state.HasSession && !muted ? 0.95f : 0.35f,
-                    (float)ImGui.GetTime());
-            }
-            else if (IsGeminiAnime)
-            {
-                GeminiSkinAssets.DrawStarlightGradientBar(
-                    draw,
-                    trackMin,
-                    new Vector2(barLeft + barWidth * ratio, trackMax.Y),
-                    trackHeight,
-                    alpha: state.HasSession && !muted ? 0.95f : 0.35f);
-            }
-            else
-            {
-                draw.AddRectFilled(
-                    trackMin,
-                    new Vector2(barLeft + barWidth * ratio, trackMax.Y),
-                    ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, state.HasSession && !muted ? 0.95f : 0.35f)),
-                    trackHeight);
+                var handle = new Vector2(barLeft + barWidth * ratio, centerY);
+                var radius = (5.2f + (modernVolumeDragging ? 0.8f : 0f)) * scale * volumeHoverAnim;
+                JokebearSkinAssets.DrawMiniBearHeadKnob(draw, handle, radius, scale, volumeHoverAnim);
             }
         }
-
-        if (volumeHoverAnim > 0.02f)
+        else
         {
-            var handle = new Vector2(barLeft + barWidth * ratio, centerY);
-            var radius = (4.8f + (modernVolumeDragging ? 0.7f : 0f)) * scale * volumeHoverAnim;
-            if (IsGpt)
+            var trackBg = IsDark
+                ? new Vector4(1f, 1f, 1f, 0.14f + 0.05f * volumeHoverAnim)
+                : new Vector4(0.12f, 0.16f, 0.22f, 0.13f + 0.04f * volumeHoverAnim);
+            draw.AddRectFilled(trackMin, trackMax, ImGui.GetColorU32(trackBg), trackHeight);
+
+            var accent = AccentColor;
+            if (ratio > 0f)
             {
-                GptSkinAssets.DrawSilverCrystalHandle(draw, handle, radius * 1.05f, scale, volumeHoverAnim, (float)ImGui.GetTime(), expanded: false);
+                if (IsGpt)
+                {
+                    GptSkinAssets.DrawSilverLeylineBar(
+                        draw,
+                        trackMin,
+                        new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                        trackHeight,
+                        alpha: state.HasSession && !muted ? 0.95f : 0.35f,
+                        (float)ImGui.GetTime(),
+                        scale);
+                }
+                else if (IsClaude)
+                {
+                    ClaudeSkinAssets.DrawRibbonBar(
+                        draw,
+                        trackMin,
+                        new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                        trackHeight,
+                        alpha: state.HasSession && !muted ? 0.95f : 0.35f,
+                        (float)ImGui.GetTime());
+                }
+                else if (IsGeminiAnime)
+                {
+                    GeminiSkinAssets.DrawStarlightGradientBar(
+                        draw,
+                        trackMin,
+                        new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                        trackHeight,
+                        alpha: state.HasSession && !muted ? 0.95f : 0.35f);
+                }
+                else
+                {
+                    draw.AddRectFilled(
+                        trackMin,
+                        new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                        ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, state.HasSession && !muted ? 0.95f : 0.35f)),
+                        trackHeight);
+                }
             }
-            else
+
+            if (volumeHoverAnim > 0.02f)
             {
-                draw.AddCircleFilled(handle, radius + 2.0f * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, 0.20f * volumeHoverAnim)), 28);
-                draw.AddCircleFilled(handle, radius, ImGui.GetColorU32(Vector4.One), 28);
-                draw.AddCircle(handle, radius, ImGui.GetColorU32(accent), 28, 1.8f * scale);
+                var handle = new Vector2(barLeft + barWidth * ratio, centerY);
+                var radius = (4.8f + (modernVolumeDragging ? 0.7f : 0f)) * scale * volumeHoverAnim;
+                if (IsGpt)
+                {
+                    GptSkinAssets.DrawSilverCrystalHandle(draw, handle, radius * 1.05f, scale, volumeHoverAnim, (float)ImGui.GetTime(), expanded: false);
+                }
+                else
+                {
+                    draw.AddCircleFilled(handle, radius + 2.0f * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, 0.20f * volumeHoverAnim)), 28);
+                    draw.AddCircleFilled(handle, radius, ImGui.GetColorU32(Vector4.One), 28);
+                    draw.AddCircle(handle, radius, ImGui.GetColorU32(accent), 28, 1.8f * scale);
+                }
             }
         }
 
@@ -4437,9 +4998,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (interactive)
         {
             ImGui.SetCursorScreenPos(position);
-            using (ImRaii.Disabled(!enabled))
+            var btnDisabled = !enabled;
+            if (btnDisabled)
             {
-                clicked = ImGui.InvisibleButton(buttonId, new Vector2(size, size));
+                ImGui.BeginDisabled();
+            }
+
+            clicked = ImGui.InvisibleButton(buttonId, new Vector2(size, size));
+            if (btnDisabled)
+            {
+                ImGui.EndDisabled();
             }
 
             hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
@@ -4480,7 +5048,23 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (primary)
         {
             var radius = animatedSize * 0.5f;
-            if (IsGpt)
+            if (IsJokebear)
+            {
+                JokebearSkinAssets.DrawDoodlePrimaryButton(
+                    draw,
+                    center,
+                    radius,
+                    scale,
+                    visual.Hover,
+                    visual.Press,
+                    visual.Pulse,
+                    eqActivityAnim,
+                    morphPlayPause ? playPauseMorph : (icon == ModernIcon.Pause ? 1f : 0f),
+                    alpha,
+                    enabled,
+                    frameNowTimeF);
+            }
+            else if (IsGpt)
             {
                 GptSkinAssets.DrawArcanePrimaryButton(
                     draw,
@@ -4508,28 +5092,28 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 if (enabled)
                 {
                     var breath = eqActivityAnim > 0.02f ? (0.5f + 0.5f * MathF.Sin((float)ImGui.GetTime() * 2.8f)) * eqActivityAnim : 0f;
-                    draw.AddCircleFilled(center, radius + (2.0f + visual.Hover * 2.4f + breath * 1.8f) * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.10f : 0.07f) + visual.Hover * 0.11f + breath * 0.06f)), 48);
-                    draw.AddCircleFilled(center + new Vector2(0f, (2.2f - visual.Press * 1.2f) * scale), radius + 0.8f * scale, ImGui.GetColorU32(new Vector4(accent.X * 0.45f, accent.Y * 0.45f, accent.Z * 0.45f, 0.18f + visual.Hover * 0.08f)), 48);
+                    draw.AddCircleFilled(center, radius + (2.0f + visual.Hover * 2.4f + breath * 1.8f) * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.10f : 0.07f) + visual.Hover * 0.11f + breath * 0.06f)), 32);
+                    draw.AddCircleFilled(center + new Vector2(0f, (2.2f - visual.Press * 1.2f) * scale), radius + 0.8f * scale, ImGui.GetColorU32(new Vector4(accent.X * 0.45f, accent.Y * 0.45f, accent.Z * 0.45f, 0.18f + visual.Hover * 0.08f)), 32);
                 }
 
                 if (visual.Pulse > 0.01f && enabled)
                 {
                     var rippleProgress = EaseOutCubic(1f - visual.Pulse);
-                    draw.AddCircle(center, radius * (1.0f + rippleProgress * 0.48f), ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, visual.Pulse * 0.42f)), 48, (1.8f - rippleProgress * 0.6f) * scale);
+                    draw.AddCircle(center, radius * (1.0f + rippleProgress * 0.48f), ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, visual.Pulse * 0.42f)), 32, (1.8f - rippleProgress * 0.6f) * scale);
                 }
 
-                draw.AddCircleFilled(center, radius, ImGui.GetColorU32(circleColor), 48);
+                draw.AddCircleFilled(center, radius, ImGui.GetColorU32(circleColor), 32);
                 if (IsGeminiAnime && enabled)
                 {
-                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(GeminiSkinAssets.StarGold.X, GeminiSkinAssets.StarGold.Y, GeminiSkinAssets.StarGold.Z, 0.72f)), 48, 1.35f * scale);
+                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(GeminiSkinAssets.StarGold.X, GeminiSkinAssets.StarGold.Y, GeminiSkinAssets.StarGold.Z, 0.72f)), 32, 1.35f * scale);
                 }
                 else if (IsDeepSeekWhale && enabled)
                 {
-                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(DeepSeekSkinAssets.FoamWhite.X, DeepSeekSkinAssets.FoamWhite.Y, DeepSeekSkinAssets.FoamWhite.Z, 0.75f)), 48, 1.35f * scale);
+                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(DeepSeekSkinAssets.FoamWhite.X, DeepSeekSkinAssets.FoamWhite.Y, DeepSeekSkinAssets.FoamWhite.Z, 0.75f)), 32, 1.35f * scale);
                 }
                 else if (IsClaude && enabled)
                 {
-                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(ClaudeSkinAssets.Gold.X, ClaudeSkinAssets.Gold.Y, ClaudeSkinAssets.Gold.Z, 0.80f)), 48, 1.35f * scale);
+                    draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(ClaudeSkinAssets.Gold.X, ClaudeSkinAssets.Gold.Y, ClaudeSkinAssets.Gold.Z, 0.80f)), 32, 1.35f * scale);
                 }
 
                 if (morphPlayPause)
@@ -4545,7 +5129,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         else
         {
             var pillRadius = size * (0.52f + visual.Hover * 0.06f - visual.Press * 0.04f) * extraScale;
-            if (IsGpt)
+            if (IsJokebear)
+            {
+                JokebearSkinAssets.DrawDoodleButtonBackplate(draw, center, pillRadius, scale, visual.Hover, visual.Press, visual.Pulse, toggled, enabled);
+                var lift = new Vector2(visual.Press * 0.9f * scale, (visual.Press * 1.1f - visual.Hover * 0.8f) * scale);
+                var iconColor = toggled
+                    ? new Vector4(JokebearSkinAssets.PaperCream.X, JokebearSkinAssets.PaperCream.Y, JokebearSkinAssets.PaperCream.Z, enabled ? 0.98f : 0.45f)
+                    : new Vector4(JokebearSkinAssets.InkBlack.X, JokebearSkinAssets.InkBlack.Y, JokebearSkinAssets.InkBlack.Z, alpha);
+                DrawIcon(draw, icon, center + lift, animatedSize, size, scale, iconColor, isButtonAnimating);
+            }
+            else if (IsGpt)
             {
                 GptSkinAssets.DrawArcaneButtonBackplate(draw, center, pillRadius, scale, visual.Hover, visual.Press, visual.Pulse, toggled, enabled);
                 var iconColor = toggled
@@ -4560,20 +5153,20 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     var toggleBg = (IsDark || IsCustomTheme || IsGeminiAnime || IsClaude || plugin.Config.UseCustomAccentInPreset)
                         ? accent
                         : new Vector4(LightInk.X, LightInk.Y, LightInk.Z, 0.90f + visual.Hover * 0.08f);
-                    draw.AddCircleFilled(center, pillRadius, ImGui.GetColorU32(toggleBg), 36);
+                    draw.AddCircleFilled(center, pillRadius, ImGui.GetColorU32(toggleBg), 24);
                 }
                 else if (enabled && visual.Hover > 0.01f)
                 {
                     var hoverBg = IsDark
                         ? new Vector4(1f, 1f, 1f, visual.Hover * 0.12f + visual.Press * 0.08f)
                         : new Vector4(0.12f, 0.16f, 0.22f, visual.Hover * 0.08f + visual.Press * 0.06f);
-                    draw.AddCircleFilled(center, pillRadius, ImGui.GetColorU32(hoverBg), 36);
+                    draw.AddCircleFilled(center, pillRadius, ImGui.GetColorU32(hoverBg), 24);
                 }
 
                 if (visual.Pulse > 0.01f && enabled)
                 {
                     var rippleProgress = EaseOutCubic(1f - visual.Pulse);
-                    draw.AddCircle(center, size * (0.38f + rippleProgress * 0.30f), ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, visual.Pulse * 0.24f)), 36, 1.35f * scale);
+                    draw.AddCircle(center, size * (0.38f + rippleProgress * 0.30f), ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, visual.Pulse * 0.24f)), 24, 1.35f * scale);
                 }
 
                 var iconColor = toggled
@@ -4642,7 +5235,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
-    private void DrawCrispText(ImDrawListPtr draw, ImFontPtr font, float fontSize, Vector2 pos, uint color, string text)
+    private void DrawCrispText(ImDrawListPtr draw, ImFontPtr font, float fontSize, Vector2 pos, uint color, string text, float boldOffset = 0f)
     {
         var snapped = new Vector2(MathF.Round(pos.X), MathF.Round(pos.Y));
         var currentSize = MathF.Max(1f, ImGui.GetFontSize());
@@ -4669,10 +5262,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (useNative)
         {
             draw.AddText(snapped, color, text);
+            if (boldOffset > 0.01f)
+            {
+                draw.AddText(new Vector2(snapped.X + boldOffset, snapped.Y), color, text);
+            }
         }
         else
         {
             draw.AddText(font, renderSize, snapped, color, text);
+            if (boldOffset > 0.01f)
+            {
+                draw.AddText(font, renderSize, new Vector2(snapped.X + boldOffset, snapped.Y), color, text);
+            }
         }
     }
 
@@ -4705,7 +5306,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             plugin.Config,
             IsDark,
             fontSize,
-            ImGui.GetMainViewport().Size.Y);
+            frameViewportHeight);
 
         uint outlineRgba;
         if (tuning.AutoOutlineColor)
@@ -4761,7 +5362,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool isTimedLyric = false,
         float availableDurationSeconds = 0f,
         float? fixedOffset = null,
-        bool allowSubpixelY = false)
+        bool allowSubpixelY = false,
+        IFontHandle? fallbackFont = null)
     {
         if (laneSize.X <= 1f || string.IsNullOrEmpty(text))
         {
@@ -4788,7 +5390,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 var vecGap = Math.Max(0f, plugin.Config.MarqueeGap);
                 var vecScroll = fixedOffset.HasValue
                     ? new LyricScrollResult(
-                        Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, vecWidth)),
+                        Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, vecWidth + vecGap)),
                         0f,
                         0f,
                         0f,
@@ -4825,7 +5427,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                 {
                     var drawX = (vecMovingX ? (pos.X - vecOffset) : MathF.Round(pos.X - vecOffset)) - vecEntry.PadPx;
                     var drawY = (allowSubpixelY ? (pos.Y - vecEntry.TopTrimPx) : MathF.Round(pos.Y - vecEntry.TopTrimPx)) - vecEntry.PadPx;
-                    var tint = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, alpha));
+                    var tint = ColorPack.Rgba(1f, 1f, 1f, alpha);
                     draw.AddImage(
                         vecEntry.Texture.Handle,
                         new Vector2(drawX, drawY),
@@ -4855,9 +5457,21 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
         }
 
-        var exactFont = plugin.FontManager.GetCachedFont(fontSize, preferMediumFallback: bold);
-        var exactReady = exactFont is { Available: true };
-        using var cachedFont = PushFont(exactFont);
+        IFontHandle? exactFont;
+        if (plugin.Config.FontSource == OverlayFontSource.GameAxis
+            && fallbackFont is { Available: true }
+            && ((ReferenceEquals(fallbackFont, PrimaryFont) && MathF.Abs(fontSize - cachedGameAxisPrimaryPx) < 0.5f)
+                || (ReferenceEquals(fallbackFont, BodyFont) && MathF.Abs(fontSize - cachedGameAxisSecondaryPx) < 0.5f)))
+        {
+            exactFont = fallbackFont;
+        }
+        else
+        {
+            exactFont = plugin.FontManager.GetCachedFont(fontSize, preferMediumFallback: bold);
+        }
+
+        var exactReady = exactFont is not null && (ReferenceEquals(exactFont, preDrawFontHandle) || exactFont.Available);
+        using var cachedFont = PushFontIfDifferent(exactReady ? exactFont : fallbackFont);
 
         // Apply a small controlled second pass for the native fallback path. Vector text
         // receives the same weight through VectorTextSpec, so both paths stay visually close.
@@ -4874,7 +5488,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var gap = Math.Max(0f, plugin.Config.MarqueeGap);
         var scroll = fixedOffset.HasValue
             ? new LyricScrollResult(
-                Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, textWidth)),
+                Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, textWidth + gap)),
                 0f,
                 0f,
                 0f,
@@ -4917,20 +5531,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
             else
             {
-                DrawCrispText(draw, font, fontSize, origin, color, text);
-                if (useFauxBold)
-                {
-                    draw.AddText(font, fontSize, new Vector2(MathF.Round(origin.X) + boldOffset, MathF.Round(origin.Y)), color, text);
-                }
+                DrawCrispText(draw, font, fontSize, origin, color, text, useFauxBold ? boldOffset : 0f);
 
                 if (wrap)
                 {
                     var wrapped = new Vector2(origin.X + textWidth + gap, origin.Y);
-                    DrawCrispText(draw, font, fontSize, wrapped, color, text);
-                    if (useFauxBold)
-                    {
-                        draw.AddText(font, fontSize, new Vector2(MathF.Round(wrapped.X) + boldOffset, MathF.Round(wrapped.Y)), color, text);
-                    }
+                    DrawCrispText(draw, font, fontSize, wrapped, color, text, useFauxBold ? boldOffset : 0f);
                 }
             }
         }
@@ -4947,10 +5553,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (!string.Equals(text, lastIdleSecondaryMarquee, StringComparison.Ordinal))
         {
             lastIdleSecondaryMarquee = text;
-            idleSecondaryMarqueeStartedAt = (float)ImGui.GetTime();
+            idleSecondaryMarqueeStartedAt = frameNowTime;
         }
 
-        return MathF.Max(0f, (float)ImGui.GetTime() - idleSecondaryMarqueeStartedAt);
+        return (float)Math.Max(0.0, frameNowTime - idleSecondaryMarqueeStartedAt);
     }
 
     private float UpdateMarquee(string primary, string secondary)
@@ -4960,21 +5566,65 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         {
             lastMarqueePrimary = primary;
             lastMarqueeSecondary = secondary;
-            marqueeStartedAt = (float)ImGui.GetTime();
+            marqueeStartedAt = frameNowTime;
         }
 
-        return MathF.Max(0f, (float)ImGui.GetTime() - marqueeStartedAt);
+        return (float)Math.Max(0.0, frameNowTime - marqueeStartedAt);
     }
+
+    private (float PrimaryRaw, float SecondaryRaw) GetPrimaryAndSecondaryRawSizes()
+    {
+        if (plugin.Config.FontSource != OverlayFontSource.GameAxis)
+        {
+            return (plugin.FontManager.PrimarySizePx, plugin.FontManager.BodySizePx);
+        }
+
+        var atlasVersion = plugin.FontManager.AtlasVersion;
+        var globalScale = ImGuiHelpers.GlobalScale;
+        var primaryReq = plugin.FontManager.PrimarySizePx;
+        var secondaryReq = plugin.FontManager.BodySizePx;
+        if (cachedGameAxisAtlasVersion != atlasVersion
+            || MathF.Abs(cachedGameAxisGlobalScale - globalScale) > 0.0005f
+            || cachedGameAxisPrimaryReqPx != primaryReq
+            || cachedGameAxisSecondaryReqPx != secondaryReq)
+        {
+            var bothReady = PrimaryFont is { Available: true } && BodyFont is { Available: true };
+            using (PushFontIfDifferent(PrimaryFont))
+            {
+                cachedGameAxisPrimaryPx = PrimaryFont is { Available: true } ? ImGui.GetFontSize() : primaryReq;
+            }
+
+            using (PushFontIfDifferent(BodyFont))
+            {
+                cachedGameAxisSecondaryPx = BodyFont is { Available: true } ? ImGui.GetFontSize() : secondaryReq;
+            }
+
+            if (bothReady)
+            {
+                cachedGameAxisAtlasVersion = atlasVersion;
+                cachedGameAxisGlobalScale = globalScale;
+                cachedGameAxisPrimaryReqPx = primaryReq;
+                cachedGameAxisSecondaryReqPx = secondaryReq;
+            }
+        }
+
+        return (cachedGameAxisPrimaryPx, cachedGameAxisSecondaryPx);
+    }
+
+    private IDisposable PushFontIfDifferent(IFontHandle? handle) =>
+        handle is { Available: true } && !ReferenceEquals(handle, preDrawFontHandle)
+            ? handle.Push()
+            : EmptyScope.Instance;
 
     private static IDisposable PushFont(IFontHandle? handle) =>
         handle is { Available: true } ? handle.Push() : EmptyScope.Instance;
 
-    private static string GetPlaybackModeLabel(string mode) => mode switch
+    private static string GetPlaybackModeTooltip(string mode) => mode switch
     {
-        "single" => "单曲循环",
-        "random" => "随机播放",
-        "order" => "顺序播放",
-        _ => "列表循环",
+        "single" => "播放模式：单曲循环",
+        "random" => "播放模式：随机播放",
+        "order" => "播放模式：顺序播放",
+        _ => "播放模式：列表循环",
     };
 
     private static ModernIcon GetPlaybackModeIcon(string mode) => mode switch
@@ -5080,7 +5730,22 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var error = state.Error ?? string.Empty;
         if (error.Contains("网易云音乐", StringComparison.Ordinal))
         {
-            return ("网易云音乐未开启 SMTC", "设置 → 常规 → 系统 → 开启 SMTC");
+            if (error.Contains("已关闭 SMTC", StringComparison.Ordinal))
+            {
+                return ("网易云音乐未开启 SMTC", "设置 → 系统 → 开启 SMTC 后播放");
+            }
+
+            if (error.Contains("当前播放队列为空", StringComparison.Ordinal))
+            {
+                return ("网易云音乐播放队列为空", "在网易云音乐点播任意歌曲即可连接");
+            }
+
+            if (error.Contains("已开启 SMTC", StringComparison.Ordinal))
+            {
+                return ("网易云音乐等待开始播放", "在网易云音乐点击播放即可连接");
+            }
+
+            return ("网易云音乐暂无媒体会话", "点击播放，或检查 设置 → 系统 → SMTC");
         }
 
         if (error.StartsWith("刷新失败", StringComparison.Ordinal))
@@ -5224,6 +5889,30 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private void DrawIcon(ImDrawListPtr draw, ModernIcon icon, Vector2 center, float buttonSize, float restButtonSize, float scale, Vector4 color, bool animating = false)
     {
+        if (IsJokebear)
+        {
+            var doodleIcon = icon switch
+            {
+                ModernIcon.Previous => JokebearDoodleIcon.Previous,
+                ModernIcon.Next => JokebearDoodleIcon.Next,
+                ModernIcon.Play => JokebearDoodleIcon.Play,
+                ModernIcon.Pause => JokebearDoodleIcon.Pause,
+                ModernIcon.Back => JokebearDoodleIcon.Back,
+                ModernIcon.List => JokebearDoodleIcon.List,
+                ModernIcon.ModeCycle => JokebearDoodleIcon.ModeCycle,
+                ModernIcon.ModeSingle => JokebearDoodleIcon.ModeSingle,
+                ModernIcon.ModeRandom => JokebearDoodleIcon.ModeRandom,
+                ModernIcon.ModeOrder => JokebearDoodleIcon.ModeOrder,
+                ModernIcon.Lock => JokebearDoodleIcon.Lock,
+                ModernIcon.Unlock => JokebearDoodleIcon.Unlock,
+                ModernIcon.Settings => JokebearDoodleIcon.Settings,
+                ModernIcon.Link => JokebearDoodleIcon.Link,
+                _ => JokebearDoodleIcon.Close,
+            };
+            JokebearSkinAssets.DrawDoodleIcon(draw, doodleIcon, center, buttonSize, scale, color, doodleIconAtlas: plugin.JokebearAssets.GetDoodleIconAtlas());
+            return;
+        }
+
         if (IsGpt)
         {
             var arcaneIcon = icon switch
@@ -5442,6 +6131,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private void DrawSpeaker(ImDrawListPtr draw, Vector2 center, float scale, Vector4 color, bool muted, float volumeRatio)
     {
+        if (IsJokebear)
+        {
+            JokebearSkinAssets.DrawDoodleSpeaker(draw, center, scale, color, muted, volumeRatio);
+            return;
+        }
+
         if (IsGpt)
         {
             GptSkinAssets.DrawArcaneSpeaker(draw, center, scale, color, muted, volumeRatio);
@@ -5514,7 +6209,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             plugin.Config,
             IsDark,
             MathF.Round(plugin.Config.PrimaryFontSize * plugin.LayoutScale),
-            ImGui.GetMainViewport().Size.Y).IconSharpness;
+            frameViewportHeight).IconSharpness;
 
     private sealed class ButtonVisualState
     {

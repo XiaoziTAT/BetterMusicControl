@@ -77,7 +77,7 @@ internal sealed class KugouQueueReader
     /// consistent until the DB flush lands (at which point the stamp changes
     /// and live DB reading resumes automatically).
     /// </summary>
-    public void NotifyPendingQueueReplace(IReadOnlyList<KugouPlayTarget> targets)
+    public void NotifyPendingQueueReplace(IReadOnlyList<KugouPlayTarget> targets, int startIndex = 0)
     {
         if (targets is null || targets.Count == 0)
         {
@@ -94,7 +94,9 @@ internal sealed class KugouQueueReader
                     return;
                 }
 
-                var pendingItems = new List<QueueItem>(targets.Count);
+                var clampedIndex = Math.Clamp(startIndex, 0, targets.Count - 1);
+                var webTracks = new List<KugouPlayTarget>(targets.Count);
+                var mappedStart = 0;
                 for (var i = 0; i < targets.Count; i++)
                 {
                     var t = targets[i];
@@ -103,6 +105,24 @@ internal sealed class KugouQueueReader
                         continue;
                     }
 
+                    if (i == clampedIndex)
+                    {
+                        mappedStart = webTracks.Count;
+                    }
+
+                    webTracks.Add(t);
+                }
+
+                if (webTracks.Count == 0)
+                {
+                    return;
+                }
+
+                var (sliceStart, sliceCount, _) = KugouNativeWindow.ComputeWebQueueSlice(webTracks.Count, mappedStart);
+                var pendingItems = new List<QueueItem>(sliceCount);
+                for (var i = 0; i < sliceCount; i++)
+                {
+                    var t = webTracks[sliceStart + i];
                     var mixStr = t.MixSongId.ToString(CultureInfo.InvariantCulture);
                     pendingItems.Add(new QueueItem(
                         $"kg:{mixStr}:{i}",
@@ -147,12 +167,16 @@ internal sealed class KugouQueueReader
                     lastSelectedQueueMixSongId = currentSongText;
                 }
 
-                var activeQueue = main?.SelectQueueItems(currentSongText ?? lastSelectedQueueMixSongId, currentTitle, currentArtist) ?? EmptyQueueItems;
+                var activeQueue = main?.SelectQueueItems(currentSongText, currentTitle, currentArtist, lastSelectedQueueMixSongId) ?? EmptyQueueItems;
 
                 if (pendingQueueReplace is { } pending)
                 {
                     var expired = Environment.TickCount64 >= pending.ExpiresAtTick;
-                    var dbFlushedToPending = activeQueue.Count > 0 && QueueItemsMatch(activeQueue, pending.Items);
+                    var dbStampAdvanced = main is not null
+                        && activeQueue.Count > 0
+                        && main.Stamp != pending.BaselineStamp;
+                    var dbFlushedToPending = activeQueue.Count > 0
+                        && (QueueItemsMatch(activeQueue, pending.Items) || dbStampAdvanced);
                     var pendingIndex = FindIndex(pending.Items, currentSongText, currentTitle, currentArtist);
                     var switchedExternallyInPlayer = activeQueue.Count > 0
                         && pendingIndex < 0
@@ -226,7 +250,7 @@ internal sealed class KugouQueueReader
                     lastSelectedQueueMixSongId = currentSongText;
                 }
 
-                var activeQueue = main.SelectQueueItems(currentSongText ?? lastSelectedQueueMixSongId, currentTitle, currentArtist);
+                var activeQueue = main.SelectQueueItems(currentSongText, currentTitle, currentArtist, lastSelectedQueueMixSongId);
                 QueueItem? matchedQueue = null;
                 if (activeQueue.Count > 0)
                 {
@@ -332,19 +356,8 @@ internal sealed class KugouQueueReader
                 QueueItem? matched = null;
                 if (main is not null && main.QueueTables.Count > 0)
                 {
-                    if (ini.LastPlayingSongItem > 0)
-                    {
-                        foreach (var table in main.QueueTables)
-                        {
-                            matched = table.FirstOrDefault(item => item.SongRowId == ini.LastPlayingSongItem);
-                            if (matched is not null)
-                            {
-                                break;
-                            }
-                        }
-                    }
-
-                    if (matched is null && !string.IsNullOrWhiteSpace(ini.LastPlayingSongHash))
+                    // Prefer globally unique LastPlayingSongHash before table-local SongRowId.
+                    if (!string.IsNullOrWhiteSpace(ini.LastPlayingSongHash))
                     {
                         foreach (var table in main.QueueTables)
                         {
@@ -352,6 +365,29 @@ internal sealed class KugouQueueReader
                                 string.Equals(item.FileHash, ini.LastPlayingSongHash, StringComparison.OrdinalIgnoreCase));
                             if (matched is not null)
                             {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (matched is null && ini.LastPlayingSongItem > 0)
+                    {
+                        foreach (var table in main.QueueTables)
+                        {
+                            var rowCandidate = table.FirstOrDefault(item => item.SongRowId == ini.LastPlayingSongItem);
+                            if (rowCandidate is null)
+                            {
+                                continue;
+                            }
+
+                            var hashMatches = string.IsNullOrWhiteSpace(ini.LastPlayingSongHash)
+                                || string.IsNullOrWhiteSpace(rowCandidate.FileHash)
+                                || string.Equals(rowCandidate.FileHash, ini.LastPlayingSongHash, StringComparison.OrdinalIgnoreCase);
+                            var titleMatches = string.IsNullOrWhiteSpace(title)
+                                || string.Equals(rowCandidate.Title.Trim(), title.Trim(), StringComparison.OrdinalIgnoreCase);
+                            if (hashMatches && titleMatches)
+                            {
+                                matched = rowCandidate;
                                 break;
                             }
                         }
@@ -370,10 +406,15 @@ internal sealed class KugouQueueReader
                         }
                     }
 
-                    var fallbackQueue = main.SelectQueueItems(lastSelectedQueueMixSongId, title, artist);
-                    if (matched is null && fallbackQueue.Count > 0)
+                    // Only fall back to the first queue item when KuGou.ini had no track title at all;
+                    // never splice an unrelated song's metadata onto KuGou.ini's title.
+                    if (matched is null && string.IsNullOrWhiteSpace(title))
                     {
-                        matched = fallbackQueue[0];
+                        var fallbackQueue = main.SelectQueueItems(null, null, null, lastSelectedQueueMixSongId);
+                        if (fallbackQueue.Count > 0)
+                        {
+                            matched = fallbackQueue[0];
+                        }
                     }
                 }
 
@@ -470,11 +511,17 @@ internal sealed class KugouQueueReader
                 var main = EnsureMainDbLoadedLocked();
                 var mainStamp = main?.Stamp ?? default;
 
-                if (cachedUserPlaylists is not { } hit
+                var playlistDbChanged = cachedUserPlaylists is not { } hit
                     || hit.Stamp != stamp
-                    || hit.MainStamp != mainStamp
                     || hit.AccountId != accountId
-                    || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
+                    || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase);
+                var needsCoverRefresh = !playlistDbChanged
+                    && cachedUserPlaylists is { } existingHit
+                    && existingHit.MainStamp != mainStamp
+                    && (existingHit.Snapshot.Created.Any(static e => string.IsNullOrEmpty(e.CoverUrl))
+                        || existingHit.Snapshot.Subscribed.Any(static e => string.IsNullOrEmpty(e.CoverUrl)));
+
+                if (playlistDbChanged || needsCoverRefresh)
                 {
                     var lists = ReadUserPlaylistsFile(path, stamp.Length, accountId, main);
                     if (lists is null)
@@ -484,14 +531,23 @@ internal sealed class KugouQueueReader
                     }
 
                     cachedUserPlaylists = new CachedUserPlaylists(stamp, mainStamp, path, accountId, lists);
-                    // Also clear cached track snapshots when playlistV3.db changes.
-                    cachedPlaylistTracks.Clear();
+                    // Only clear cached playlist track snapshots when playlistV3.db or account actually changed.
+                    if (playlistDbChanged)
+                    {
+                        cachedPlaylistTracks.Clear();
+                    }
+                }
+
+                var currentCached = cachedUserPlaylists;
+                if (currentCached is null)
+                {
+                    return null;
                 }
 
                 return new UserPlaylistsSnapshot
                 {
-                    Created = cachedUserPlaylists.Snapshot.Created.ToList(),
-                    Subscribed = cachedUserPlaylists.Snapshot.Subscribed.ToList(),
+                    Created = currentCached.Snapshot.Created.ToList(),
+                    Subscribed = currentCached.Snapshot.Subscribed.ToList(),
                 };
             }
             catch
@@ -523,10 +579,21 @@ internal sealed class KugouQueueReader
                 if (string.IsNullOrWhiteSpace(playlistId))
                 {
                     var main = EnsureMainDbLoadedLocked();
-                    if (main is not null)
+                    var mainQueue = main?.SelectQueueItems(null, null, null, lastSelectedQueueMixSongId);
+                    if (pendingQueueReplace is { } pending
+                        && Environment.TickCount64 < pending.ExpiresAtTick
+                        && (main is null || (main.Stamp == pending.BaselineStamp && (mainQueue is null || !QueueItemsMatch(mainQueue, pending.Items)))))
                     {
-                        var preferred = main.SelectQueueItems(lastSelectedQueueMixSongId);
-                        matched = preferred.FirstOrDefault(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+                        matched = pending.Items.FirstOrDefault(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+                    }
+
+                    if (matched is null && main is not null)
+                    {
+                        if (mainQueue is not null)
+                        {
+                            matched = mainQueue.FirstOrDefault(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+                        }
+
                         if (matched is null)
                         {
                             foreach (var table in main.QueueTables)
@@ -584,10 +651,10 @@ internal sealed class KugouQueueReader
                 if (string.IsNullOrWhiteSpace(playlistId))
                 {
                     var main = EnsureMainDbLoadedLocked();
-                    var mainQueue = main?.SelectQueueItems(lastSelectedQueueMixSongId);
+                    var mainQueue = main?.SelectQueueItems(null, null, null, lastSelectedQueueMixSongId);
                     if (pendingQueueReplace is { } pending
                         && Environment.TickCount64 < pending.ExpiresAtTick
-                        && (mainQueue is null || !QueueItemsMatch(mainQueue, pending.Items)))
+                        && (main is null || (main.Stamp == pending.BaselineStamp && (mainQueue is null || !QueueItemsMatch(mainQueue, pending.Items)))))
                     {
                         items = pending.Items;
                     }
@@ -916,26 +983,7 @@ internal sealed class KugouQueueReader
             var headerHash = ComputeFnv1a64(head[..read]);
             var lastWriteUtc = File.GetLastWriteTimeUtc(path);
 
-            long walLength = 0;
-            ulong walHash = 0;
-            var walPath = path + "-wal";
-            if (File.Exists(walPath))
-            {
-                try
-                {
-                    using var walStream = new FileStream(
-                        walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    walLength = walStream.Length;
-                    Span<byte> walHead = stackalloc byte[64];
-                    var walRead = walStream.Read(walHead);
-                    walHash = ComputeFnv1a64(walHead[..walRead]);
-                }
-                catch
-                {
-                }
-            }
-
-            stamp = new DatabaseStamp(length, headerHash, lastWriteUtc, walLength, walHash);
+            stamp = new DatabaseStamp(length, headerHash, lastWriteUtc);
             return true;
         }
         catch
@@ -1190,7 +1238,8 @@ internal sealed class KugouQueueReader
                 var compSql =
                     $"SELECT {(compCols.Contains("MixSongID") ? "CAST(COALESCE(MixSongID, 0) AS TEXT)" : "'0'")}, " +
                     $"{(compCols.Contains("Hash") ? "COALESCE(Hash, '')" : "''")}, " +
-                    $"{(compCols.Contains("SongName") && compCols.Contains("TitleName") ? "COALESCE(NULLIF(trim(SongName), ''), TitleName, '')" : compCols.Contains("SongName") ? "COALESCE(SongName, '')" : "''")}, " +
+                    $"{(compCols.Contains("SongName") ? "COALESCE(SongName, '')" : "''")}, " +
+                    $"{(compCols.Contains("TitleName") ? "COALESCE(TitleName, '')" : "''")}, " +
                     $"{(compCols.Contains("AuthorName") ? "COALESCE(AuthorName, '')" : "''")}, " +
                     $"{(compCols.Contains("SingerInfo") ? "COALESCE(SingerInfo, '')" : "''")}, " +
                     $"{(compCols.Contains("AlbumCover") ? "COALESCE(AlbumCover, '')" : "''")}, " +
@@ -1200,19 +1249,20 @@ internal sealed class KugouQueueReader
                 var compRows = WindowsSqlite.ReadRows(temp, compSql);
                 foreach (var row in compRows)
                 {
-                    if (row.Length < 8)
+                    if (row.Length < 9)
                     {
                         continue;
                     }
 
                     uint.TryParse(row[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mixId);
                     var hash = NormalizeHash(row[1]);
-                    var rawTitle = row[2].Trim();
-                    var authorName = row[3].Trim();
-                    var singerJson = row[4].Trim();
-                    var cover = row[5].Trim();
-                    int.TryParse(row[6].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var durationMs);
-                    var language = row[7].Trim();
+                    var songName = row[2].Trim();
+                    var titleName = row[3].Trim();
+                    var authorName = row[4].Trim();
+                    var singerJson = row[5].Trim();
+                    var cover = row[6].Trim();
+                    int.TryParse(row[7].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var durationMs);
+                    var language = row[8].Trim();
                     var isInstrumental = language.Contains("纯音乐", StringComparison.Ordinal)
                         || language.Contains("純音樂", StringComparison.Ordinal);
 
@@ -1222,7 +1272,16 @@ internal sealed class KugouQueueReader
                         artist = NormalizeArtistSeparators(authorName);
                     }
 
-                    if (string.IsNullOrWhiteSpace(artist) && rawTitle.Contains(" - ", StringComparison.Ordinal))
+                    var rawTitle = songName;
+                    if (string.IsNullOrWhiteSpace(rawTitle) && !string.IsNullOrWhiteSpace(titleName))
+                    {
+                        SplitKugouTitleName(titleName, out rawTitle, out var titleArtist);
+                        if (string.IsNullOrWhiteSpace(artist))
+                        {
+                            artist = titleArtist;
+                        }
+                    }
+                    else if (string.IsNullOrWhiteSpace(artist) && rawTitle.Contains(" - ", StringComparison.Ordinal))
                     {
                         SplitKugouTitleName(rawTitle, out rawTitle, out artist);
                     }
@@ -1368,9 +1427,19 @@ internal sealed class KugouQueueReader
         try
         {
             var quoted = "\"" + tableName.Replace("\"", "\"\"") + "\"";
+            var cols = ReadTableColumns(sqlitePath, tableName);
+            var hasSongName = cols.Contains("SongName");
+            var hasTitleName = cols.Contains("TitleName");
+            var whereClause = (hasSongName, hasTitleName) switch
+            {
+                (true, true) => "WHERE COALESCE(NULLIF(trim(SongName), ''), NULLIF(trim(TitleName), '')) <> ''",
+                (true, false) => "WHERE COALESCE(trim(SongName), '') <> ''",
+                (false, true) => "WHERE COALESCE(trim(TitleName), '') <> ''",
+                _ => string.Empty,
+            };
             var rows = WindowsSqlite.ReadRows(
                 sqlitePath,
-                $"SELECT COUNT(*) FROM {quoted} WHERE COALESCE(NULLIF(trim(SongName), ''), NULLIF(trim(TitleName), '')) <> ''");
+                $"SELECT COUNT(*) FROM {quoted} {whereClause}");
             if (rows.Count > 0 && rows[0].Length > 0
                 && int.TryParse(rows[0][0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var actual))
             {
@@ -2012,7 +2081,11 @@ internal sealed class KugouQueueReader
         Dictionary<uint, CompletionEntry> CompletionByMixSongId,
         Dictionary<string, string> CoverByHash)
     {
-        public List<QueueItem> SelectQueueItems(string? currentMixSongId, string? currentTitle = null, string? currentArtist = null)
+        public List<QueueItem> SelectQueueItems(
+            string? currentMixSongId,
+            string? currentTitle = null,
+            string? currentArtist = null,
+            string? fallbackMixSongId = null)
         {
             if (QueueTables.Count == 0)
             {
@@ -2040,6 +2113,17 @@ internal sealed class KugouQueueReader
                 foreach (var table in QueueTables)
                 {
                     if (FindIndex(table, null, currentTitle, currentArtist) >= 0)
+                    {
+                        return table;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(fallbackMixSongId) && fallbackMixSongId != "0")
+            {
+                foreach (var table in QueueTables)
+                {
+                    if (table.Any(item => string.Equals(item.MixSongId, fallbackMixSongId, StringComparison.Ordinal)))
                     {
                         return table;
                     }
@@ -2077,7 +2161,5 @@ internal sealed class KugouQueueReader
     private readonly record struct DatabaseStamp(
         long Length,
         ulong HeaderHash,
-        DateTime ModifiedUtc,
-        long WalLength,
-        ulong WalHeaderHash);
+        DateTime ModifiedUtc);
 }

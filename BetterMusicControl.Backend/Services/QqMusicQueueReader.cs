@@ -26,6 +26,20 @@ internal sealed class QqMusicQueueReader
     private CachedQueue? cached;
     private CachedUserPlaylists? cachedUserPlaylists;
     private CachedSingleUser? cachedSingleUser;
+    private readonly Dictionary<long, CachedPlaylistTracks> cachedPlaylistTracks = new();
+    private string? cachedDbPath;
+    private string? cachedAccountIniPath;
+    private FileStamp cachedAccountIniStamp;
+    private bool cachedAccountIniExists;
+    private long? cachedAccountIniValue;
+    private PlaylistSnapshot? cachedQueueSnapshot;
+    private FileStamp cachedQueueSnapshotStamp;
+    private int cachedQueueSnapshotIndex = int.MinValue;
+    private UserPlaylistsSnapshot? cachedUserPlaylistsOutput;
+    private FileStamp cachedUserPlaylistsOutputStamp;
+    private long cachedUserPlaylistsOutputAccountId;
+
+    private sealed record CachedPlaylistTracks(FileStamp Stamp, string Path, long AccountId, List<QueueItem> Items, List<PlaylistItem> SnapshotItems);
 
     public QqMusicQueueReader(string cacheDirectory)
     {
@@ -54,32 +68,99 @@ internal sealed class QqMusicQueueReader
                 if (cached is not { } hit || hit.Stamp != stamp || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
                     var items = ReadQueueFile(path, stamp.Length);
-                    if (items is null || items.Count == 0)
+                    if (items is null)
                     {
                         cached = null;
+                        cachedQueueSnapshot = null;
                         return null;
                     }
 
+                    // Negative-cache empty queues for this exact file stamp so repeated polls
+                    // don't re-decrypt and write/delete a temp SQLite snapshot on every call.
                     cached = new CachedQueue(stamp, path, items);
+                    cachedQueueSnapshot = null;
                 }
 
                 var queue = cached.Items;
+                if (queue.Count == 0)
+                {
+                    return null;
+                }
                 var index = FindIndex(
                     queue,
                     currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
                     currentTitle,
                     currentArtist);
 
-                return new PlaylistSnapshot
+                if (cachedQueueSnapshot is not null
+                    && cachedQueueSnapshotStamp == stamp
+                    && cachedQueueSnapshotIndex == index)
+                {
+                    return cachedQueueSnapshot;
+                }
+
+                var snapshot = new PlaylistSnapshot
                 {
                     PlaylistName = "QQ 音乐播放队列",
                     Items = queue.Select(item => new PlaylistItem(item.Id, item.Title, item.Artist)).ToList(),
                     CurrentIndex = index,
                 };
+                cachedQueueSnapshot = snapshot;
+                cachedQueueSnapshotStamp = stamp;
+                cachedQueueSnapshotIndex = index;
+                return snapshot;
             }
             catch
             {
                 cached = null;
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lightweight zero-clone lookup of the current track's artist from the cached queue.
+    /// </summary>
+    public string? TryFindArtist(long? currentSongId, string? currentTitle, string? currentArtist)
+    {
+        lock (gate)
+        {
+            try
+            {
+                var path = LocateDatabase();
+                if (path is null || !TryReadFileStamp(path, out var stamp))
+                {
+                    return null;
+                }
+
+                if (cached is not { } hit || hit.Stamp != stamp || !string.Equals(hit.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    var items = ReadQueueFile(path, stamp.Length);
+                    if (items is null)
+                    {
+                        cached = null;
+                        return null;
+                    }
+
+                    // Negative-cache empty queues for this exact file stamp so repeated polls
+                    // don't re-decrypt and write/delete a temp SQLite snapshot on every call.
+                    cached = new CachedQueue(stamp, path, items);
+                }
+
+                var queue = cached.Items;
+                if (queue.Count == 0)
+                {
+                    return null;
+                }
+                var index = FindIndex(
+                    queue,
+                    currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
+                    currentTitle,
+                    currentArtist);
+                return index >= 0 && index < queue.Count ? queue[index].Artist : null;
+            }
+            catch
+            {
                 return null;
             }
         }
@@ -127,17 +208,30 @@ internal sealed class QqMusicQueueReader
                     if (lists is null)
                     {
                         cachedUserPlaylists = null;
+                        cachedUserPlaylistsOutput = null;
                         return null;
                     }
 
                     cachedUserPlaylists = new CachedUserPlaylists(stamp, path, accountId.Value, lists);
+                    cachedUserPlaylistsOutput = null;
                 }
 
-                return new UserPlaylistsSnapshot
+                if (cachedUserPlaylistsOutput is not null
+                    && cachedUserPlaylistsOutputStamp == stamp
+                    && cachedUserPlaylistsOutputAccountId == accountId.Value)
+                {
+                    return cachedUserPlaylistsOutput;
+                }
+
+                var result = new UserPlaylistsSnapshot
                 {
                     Created = cachedUserPlaylists.Snapshot.Created.ToList(),
                     Subscribed = cachedUserPlaylists.Snapshot.Subscribed.ToList(),
                 };
+                cachedUserPlaylistsOutput = result;
+                cachedUserPlaylistsOutputStamp = stamp;
+                cachedUserPlaylistsOutputAccountId = accountId.Value;
+                return result;
             }
             catch
             {
@@ -187,41 +281,69 @@ internal sealed class QqMusicQueueReader
                     return null;
                 }
 
-                return WithDecodedDatabase(path, stamp.Length, "qq-playlist-", temp =>
+                List<QueueItem>? items = null;
+                List<PlaylistItem>? snapshotItems = null;
+                if (cachedPlaylistTracks.TryGetValue(catRowId, out var cachedTracks)
+                    && cachedTracks.Stamp == stamp
+                    && cachedTracks.AccountId == accountId.Value
+                    && string.Equals(cachedTracks.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
-                    var catRows = WindowsSqlite.ReadRows(
-                        temp,
-                        "SELECT COALESCE(Cat_textSongs, '') FROM Cat " +
-                        $"WHERE Cat_nCatID = {catRowId.ToString(CultureInfo.InvariantCulture)} " +
-                        $"AND Cat_nUser = {accountId.Value.ToString(CultureInfo.InvariantCulture)} LIMIT 1");
-                    if (catRows.Count == 0 || catRows[0].Length == 0)
+                    items = cachedTracks.Items;
+                    snapshotItems = cachedTracks.SnapshotItems;
+                }
+                else
+                {
+                    items = WithDecodedDatabase(path, stamp.Length, "qq-playlist-", temp =>
                     {
+                        var catRows = WindowsSqlite.ReadRows(
+                            temp,
+                            "SELECT COALESCE(Cat_textSongs, '') FROM Cat " +
+                            $"WHERE Cat_nCatID = {catRowId.ToString(CultureInfo.InvariantCulture)} " +
+                            $"AND Cat_nUser = {accountId.Value.ToString(CultureInfo.InvariantCulture)} LIMIT 1");
+                        if (catRows.Count == 0 || catRows[0].Length == 0)
+                        {
+                            return null;
+                        }
+
+                        var localIds = ParseCommaSeparatedIds(catRows[0][0]);
+                        return ResolveOrderedSongs(temp, localIds);
+                    });
+
+                    if (items is null)
+                    {
+                        cachedPlaylistTracks.Remove(catRowId);
                         return null;
                     }
 
-                    var localIds = ParseCommaSeparatedIds(catRows[0][0]);
-                    var items = ResolveOrderedSongs(temp, localIds);
-                    if (items.Count == 0)
+                    if (cachedPlaylistTracks.Count >= 32)
                     {
-                        return new PlaylistSnapshot
-                        {
-                            PlaylistName = string.IsNullOrWhiteSpace(fallbackName) ? "QQ 音乐歌单" : fallbackName,
-                            Items = [],
-                            CurrentIndex = -1,
-                        };
+                        cachedPlaylistTracks.Clear();
                     }
 
+                    snapshotItems = items.Select(item => new PlaylistItem(item.Id, item.Title, item.Artist)).ToList();
+                    cachedPlaylistTracks[catRowId] = new CachedPlaylistTracks(stamp, path, accountId.Value, items, snapshotItems);
+                }
+
+                if (items.Count == 0)
+                {
                     return new PlaylistSnapshot
                     {
                         PlaylistName = string.IsNullOrWhiteSpace(fallbackName) ? "QQ 音乐歌单" : fallbackName,
-                        Items = items.Select(item => new PlaylistItem(item.Id, item.Title, item.Artist)).ToList(),
-                        CurrentIndex = FindIndex(
-                            items,
-                            currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
-                            currentTitle,
-                            currentArtist),
+                        Items = [],
+                        CurrentIndex = -1,
                     };
-                });
+                }
+
+                return new PlaylistSnapshot
+                {
+                    PlaylistName = string.IsNullOrWhiteSpace(fallbackName) ? "QQ 音乐歌单" : fallbackName,
+                    Items = snapshotItems,
+                    CurrentIndex = FindIndex(
+                        items,
+                        currentSongId is > 0 ? currentSongId.Value.ToString(CultureInfo.InvariantCulture) : null,
+                        currentTitle,
+                        currentArtist),
+                };
             }
             catch
             {
@@ -379,7 +501,7 @@ internal sealed class QqMusicQueueReader
         return single;
     }
 
-    private static (bool FileExists, long? AccountId) TryReadCurrentAccountId(string databasePath)
+    private (bool FileExists, long? AccountId) TryReadCurrentAccountId(string databasePath)
     {
         try
         {
@@ -390,9 +512,19 @@ internal sealed class QqMusicQueueReader
             }
 
             var configPath = Path.Combine(directory, "QQMusicServiceConfig.ini");
-            if (!File.Exists(configPath))
+            if (!TryReadFileStamp(configPath, out var iniStamp))
             {
+                cachedAccountIniPath = configPath;
+                cachedAccountIniExists = false;
+                cachedAccountIniValue = null;
                 return (false, null);
+            }
+
+            if (cachedAccountIniExists
+                && cachedAccountIniStamp == iniStamp
+                && string.Equals(cachedAccountIniPath, configPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, cachedAccountIniValue);
             }
 
             byte[] bytes;
@@ -401,6 +533,10 @@ internal sealed class QqMusicQueueReader
             {
                 if (stream.Length is <= 0 or > 64 * 1024)
                 {
+                    cachedAccountIniPath = configPath;
+                    cachedAccountIniStamp = iniStamp;
+                    cachedAccountIniExists = true;
+                    cachedAccountIniValue = null;
                     return (true, null);
                 }
 
@@ -408,16 +544,22 @@ internal sealed class QqMusicQueueReader
                 stream.ReadExactly(bytes);
             }
 
+            long? parsed = null;
             foreach (var encoding in new[] { Encoding.UTF8, Encoding.Unicode })
             {
                 var value = ParseAccountIni(bytes, encoding);
                 if (value is not null)
                 {
-                    return (true, value);
+                    parsed = value;
+                    break;
                 }
             }
 
-            return (true, null);
+            cachedAccountIniPath = configPath;
+            cachedAccountIniStamp = iniStamp;
+            cachedAccountIniExists = true;
+            cachedAccountIniValue = parsed;
+            return (true, parsed);
         }
         catch
         {
@@ -488,14 +630,20 @@ internal sealed class QqMusicQueueReader
         return found?.AccountId;
     }
 
-    private static string? LocateDatabase()
+    private string? LocateDatabase()
     {
+        if (cachedDbPath is not null && File.Exists(cachedDbPath))
+        {
+            return cachedDbPath;
+        }
+
         var overrideDirectory = Environment.GetEnvironmentVariable("MEDIA_CONTROL_QQMUSIC_DIR");
         if (!string.IsNullOrWhiteSpace(overrideDirectory))
         {
             var overridePath = Path.Combine(overrideDirectory, "qmlist64.db");
             if (File.Exists(overridePath))
             {
+                cachedDbPath = overridePath;
                 return overridePath;
             }
         }
@@ -505,7 +653,14 @@ internal sealed class QqMusicQueueReader
             "Tencent",
             "QQMusic",
             "qmlist64.db");
-        return File.Exists(path) ? path : null;
+        if (File.Exists(path))
+        {
+            cachedDbPath = path;
+            return path;
+        }
+
+        cachedDbPath = null;
+        return null;
     }
 
     private List<QueueItem>? ReadQueueFile(string path, long length)
@@ -527,12 +682,11 @@ internal sealed class QqMusicQueueReader
 
             if (catRows.Count == 0 || catRows[0].Length == 0)
             {
-                return null;
+                return new List<QueueItem>();
             }
 
             var localIds = ParseCommaSeparatedIds(catRows[0][0]);
-            var items = ResolveOrderedSongs(temp, localIds);
-            return items.Count == 0 ? null : items;
+            return ResolveOrderedSongs(temp, localIds);
         });
     }
 
@@ -953,26 +1107,7 @@ internal sealed class QqMusicQueueReader
             var headerHash = ComputeFnv1a64(head[..read]);
             var modifiedUtc = File.GetLastWriteTimeUtc(path);
 
-            long walLength = 0;
-            ulong walHash = 0;
-            var walPath = path + "-wal";
-            if (File.Exists(walPath))
-            {
-                try
-                {
-                    using var walStream = new FileStream(
-                        walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    walLength = walStream.Length;
-                    Span<byte> walHead = stackalloc byte[64];
-                    var walRead = walStream.Read(walHead);
-                    walHash = ComputeFnv1a64(walHead[..walRead]);
-                }
-                catch
-                {
-                }
-            }
-
-            stamp = new FileStamp(modifiedUtc, length, headerHash, walLength, walHash);
+            stamp = new FileStamp(modifiedUtc, length, headerHash);
             return true;
         }
         catch
@@ -998,7 +1133,5 @@ internal sealed class QqMusicQueueReader
     private readonly record struct FileStamp(
         DateTime ModifiedUtc,
         long Length,
-        ulong HeaderHash,
-        long WalLength,
-        ulong WalHash);
+        ulong HeaderHash);
 }

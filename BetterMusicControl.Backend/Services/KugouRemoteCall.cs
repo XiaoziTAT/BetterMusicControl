@@ -16,6 +16,7 @@ internal static class KugouRemoteCall
     private const uint PageExecuteReadWrite = 0x40;
     private const int AudioSeekMethodSlot = 0x50;
     private const int SeekSingletonPlayerOffset = 0x18;
+    private static readonly object RemoteSeekGate = new();
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint OpenProcess(uint access, bool inheritHandle, int processId);
@@ -60,91 +61,109 @@ internal static class KugouRemoteCall
         long kugouBaseAddress,
         long audioBaseAddress,
         int audioModuleSize,
-        int seekRootRva,
+        KugouPlayerModuleLayout layout,
         long targetTicks)
     {
-        if (processId <= 0 || kugouBaseAddress <= 0 || audioBaseAddress <= 0 || audioModuleSize <= 0)
+        var seekRootRva = layout.SeekRootRva;
+        if (processId <= 0
+            || kugouBaseAddress <= 0
+            || audioBaseAddress <= 0
+            || audioModuleSize <= AudioSeekMethodSlot + sizeof(long)
+            || seekRootRva <= 0)
         {
             return false;
         }
 
-        var process = OpenProcess(
-            NativeProcessMemory.ProcessVmRead
-            | NativeProcessMemory.ProcessQueryInformation
-            | NativeProcessMemory.ProcessVmWrite
-            | NativeProcessMemory.ProcessVmOperation
-            | NativeProcessMemory.ProcessCreateThread,
-            false,
-            processId);
-        if (process == nint.Zero)
+        lock (RemoteSeekGate)
         {
-            return false;
-        }
-
-        nint remote = nint.Zero;
-        nint thread = nint.Zero;
-        var threadFinished = false;
-        try
-        {
-            if (!TryReadPointer(process, kugouBaseAddress + seekRootRva, out var service)
-                || service <= 0x10000
-                || !TryReadPointer(process, service + SeekSingletonPlayerOffset, out var audioEngine)
-                || audioEngine <= 0x10000
-                || !TryReadPointer(process, audioEngine, out var vtable)
-                || vtable < audioBaseAddress
-                || vtable >= audioBaseAddress + audioModuleSize
-                || !TryReadPointer(process, vtable + AudioSeekMethodSlot, out var method)
-                || method < audioBaseAddress
-                || method >= audioBaseAddress + audioModuleSize)
+            var process = OpenProcess(
+                NativeProcessMemory.ProcessVmRead
+                | NativeProcessMemory.ProcessQueryInformation
+                | NativeProcessMemory.ProcessVmWrite
+                | NativeProcessMemory.ProcessVmOperation
+                | NativeProcessMemory.ProcessCreateThread,
+                false,
+                processId);
+            if (process == nint.Zero)
             {
                 return false;
             }
 
-            var stub = BuildStub(audioEngine, targetTicks, method);
-            remote = VirtualAllocEx(
-                process, nint.Zero, (nuint)stub.Length, MemCommitReserve, PageExecuteReadWrite);
-            if (remote == nint.Zero)
+            nint remote = nint.Zero;
+            nint thread = nint.Zero;
+            var threadFinished = false;
+            try
             {
-                return false;
-            }
+                // Re-verify kugou.dll PE header on this exact writable handle to defeat PID-reuse TOCTOU.
+                var header = new byte[4096];
+                if (!ReadProcessMemory(process, (nint)kugouBaseAddress, header, (nuint)header.Length, out var headerRead)
+                    || headerRead != (nuint)header.Length
+                    || !layout.MatchesLoadedHeader(header))
+                {
+                    return false;
+                }
 
-            if (!WriteProcessMemory(process, remote, stub, (nuint)stub.Length, out var written)
-                || written != (nuint)stub.Length)
+                var maxVtableAddress = audioBaseAddress + audioModuleSize - (AudioSeekMethodSlot + sizeof(long));
+                if (!TryReadPointer(process, kugouBaseAddress + seekRootRva, out var service)
+                    || service <= 0x10000
+                    || !TryReadPointer(process, service + SeekSingletonPlayerOffset, out var audioEngine)
+                    || audioEngine <= 0x10000
+                    || !TryReadPointer(process, audioEngine, out var vtable)
+                    || vtable < audioBaseAddress
+                    || vtable > maxVtableAddress
+                    || !TryReadPointer(process, vtable + AudioSeekMethodSlot, out var method)
+                    || method < audioBaseAddress
+                    || method >= audioBaseAddress + audioModuleSize)
+                {
+                    return false;
+                }
+
+                var stub = BuildStub(audioEngine, targetTicks, method);
+                remote = VirtualAllocEx(
+                    process, nint.Zero, (nuint)stub.Length, MemCommitReserve, PageExecuteReadWrite);
+                if (remote == nint.Zero)
+                {
+                    return false;
+                }
+
+                if (!WriteProcessMemory(process, remote, stub, (nuint)stub.Length, out var written)
+                    || written != (nuint)stub.Length)
+                {
+                    return false;
+                }
+
+                FlushInstructionCache(process, remote, (nuint)stub.Length);
+
+                thread = CreateRemoteThread(process, nint.Zero, nuint.Zero, remote, nint.Zero, 0, out _);
+                if (thread == nint.Zero)
+                {
+                    return false;
+                }
+
+                threadFinished = WaitForSingleObject(thread, 6000) == 0;
+                if (!threadFinished)
+                {
+                    return false;
+                }
+
+                return GetExitCodeThread(thread, out var exitCode) && exitCode == 0;
+            }
+            finally
             {
-                return false;
+                if (thread != nint.Zero)
+                {
+                    CloseHandle(thread);
+                }
+
+                // Never free executable stub memory if the remote thread timed out
+                // and may still be executing inside it; freeing it would crash KuGou.
+                if (remote != nint.Zero && (thread == nint.Zero || threadFinished))
+                {
+                    VirtualFreeEx(process, remote, nuint.Zero, MemRelease);
+                }
+
+                CloseHandle(process);
             }
-
-            FlushInstructionCache(process, remote, (nuint)stub.Length);
-
-            thread = CreateRemoteThread(process, nint.Zero, nuint.Zero, remote, nint.Zero, 0, out _);
-            if (thread == nint.Zero)
-            {
-                return false;
-            }
-
-            threadFinished = WaitForSingleObject(thread, 6000) == 0;
-            if (!threadFinished)
-            {
-                return false;
-            }
-
-            return GetExitCodeThread(thread, out var exitCode) && exitCode == 0;
-        }
-        finally
-        {
-            if (thread != nint.Zero)
-            {
-                CloseHandle(thread);
-            }
-
-            // Never free executable stub memory if the remote thread timed out
-            // and may still be executing inside it; freeing it would crash KuGou.
-            if (remote != nint.Zero && (thread == nint.Zero || threadFinished))
-            {
-                VirtualFreeEx(process, remote, nuint.Zero, MemRelease);
-            }
-
-            CloseHandle(process);
         }
     }
 
