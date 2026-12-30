@@ -2,7 +2,7 @@ using BetterMusicControl.Core;
 
 namespace BetterMusicControl;
 
-internal sealed class PlaybackService(ApplicationHost host)
+internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
 {
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;

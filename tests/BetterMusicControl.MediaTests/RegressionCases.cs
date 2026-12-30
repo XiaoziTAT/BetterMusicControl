@@ -1,3 +1,4 @@
+using BetterMusicControl.Windows;
 using BetterMusicControl;
 using BetterMusicControl.Services;
 using BetterMusicControl.Core;
@@ -75,8 +76,17 @@ internal static class RegressionCases
         check(MediaSessionSelection.MatchesPreferredPlayer("cloudmusic.exe", "netease")
             && !MediaSessionSelection.MatchesPreferredPlayer("QQMusic.exe", "netease"), "切换播放器时隔离来源");
         check(JsonSerializer.Deserialize<MediaSnapshot>("{}") == MediaSnapshot.Initial, "旧快照缺失字段时使用初始值");
+        float Simulate(int fps)
+        {
+            var value = 0f;
+            for (var i = 0; i < fps; i++) value = AnimationMath.ExpApproach(value, 1, 5, 1f / fps);
+            return value;
+        }
+        check(Math.Abs(Simulate(30) - Simulate(144)) < 0.0001, "动画平滑在 30 帧与 144 帧下保持一致");
         foreach (var scale in new[] { 0.8f, 1f, 1.25f, 1.5f, 2f })
         {
+            var layout = OverlayLayout.ComputeHeaderLayout(23*scale, 16*scale, 65*scale, 6*scale, 13*scale, scale);
+            check(layout.TotalHeight <= 65*scale && layout.FirstSize >= layout.SecondSize, $"标题布局 {scale:P0}");
             float Offset(float t) => LyricScrollMath.Compute(600*scale, 300*scale, 18*scale,
                 t, 7, 60*scale, 20*scale, true, true).OffsetPx;
             var previous = 0f;

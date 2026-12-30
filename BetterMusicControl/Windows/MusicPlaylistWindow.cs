@@ -2465,38 +2465,8 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return false;
         }
 
-        // Dear ImGui packs uint color in ABGR order (R in low byte).
-        var r = color & 0xFFu;
-        var g = (color >> 8) & 0xFFu;
-        var b = (color >> 16) & 0xFFu;
-        var fillRgb = (r << 16) | (g << 8) | b;
-
-        var tuning = VectorRenderTuning.Resolve(
-            plugin.Config,
-            IsDark,
-            roundedSize,
-            frameViewportHeight);
-
-        // Playlist sits on an opaque/frosted card, so keep small list text razor-sharp
-        // with zero outline bloat while honoring the user's sharpness and optional drop shadow.
-        var shadowHundredths = plugin.Config.TextShadow
-            ? (int)MathF.Round(Math.Clamp(plugin.Config.TextShadowOpacity, 0.1f, 1f) * 100f)
-            : 0;
-
-        var spec = new VectorTextSpec(
-            text,
-            plugin.Config.FontSource,
-            frameResolvedFontPath,
-            (int)roundedSize,
-            bold,
-            fillRgb,
-            0,
-            0u,
-            shadowHundredths,
-            (int)MathF.Round(tuning.TextSharpness * 100f),
-            (int)MathF.Round(plugin.Config.FontWeight * 100f),
-            tuning.Supersampling);
-
+        var spec = VectorTextStyles.Create(plugin.Config, IsDark, frameViewportHeight,
+            frameResolvedFontPath, text, roundedSize, color, bold, playlist: true);
         return plugin.VectorTextCache.TryGetOrQueue(spec, out entry);
     }
 
