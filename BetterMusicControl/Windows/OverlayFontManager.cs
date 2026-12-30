@@ -697,11 +697,11 @@ internal sealed class OverlayFontManager : IDisposable
             return new FontSignature(
                 config.FontSource,
                 resolved,
-                MathF.Round(config.PrimaryFontSize, 1),
-                MathF.Round(config.SecondaryFontSize, 1),
-                MathF.Round(config.PlaylistFontSize, 1),
-                MathF.Round(config.UiScale, 2),
-                MathF.Round(config.FontWeight, 2));
+                MathF.Round(config.Display.PrimaryFontSize, 1),
+                MathF.Round(config.Display.SecondaryFontSize, 1),
+                MathF.Round(config.Display.PlaylistFontSize, 1),
+                MathF.Round(config.Display.UiScale, 2),
+                MathF.Round(config.Display.FontWeight, 2));
         }
     }
 }

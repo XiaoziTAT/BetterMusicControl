@@ -28,7 +28,7 @@ public sealed class Plugin : IAsyncDalamudPlugin, IOverlayCommands
 
     public Configuration Config { get; private set; } = null!;
     public WindowSystem WindowSystem { get; } = new("BetterMusicControl");
-    public float LayoutScale => Config.UiScale;
+    public float LayoutScale => Config.Display.UiScale;
 
     internal OverlayFontManager FontManager { get; private set; } = null!;
     internal OverlayVectorTextCache VectorTextCache { get; private set; } = null!;
@@ -57,14 +57,8 @@ public sealed class Plugin : IAsyncDalamudPlugin, IOverlayCommands
     private bool primaryCommandRegistered;
     private bool aliasCommandRegistered;
 
-    private float lastAutoVpW = -1f;
-    private float lastAutoVpH = -1f;
-    private float lastAutoGlobalScale = -1f;
-    private OverlayThemeStyle lastAutoTheme = (OverlayThemeStyle)(-1);
-    private OverlayFontSource lastAutoFontSource = (OverlayFontSource)(-1);
-    private string lastAutoFontName = string.Empty;
-
-    public string LastAdaptiveLayoutSummary { get; private set; } = string.Empty;
+    private readonly AdaptiveLayoutEngine adaptiveLayout = new();
+    public string LastAdaptiveLayoutSummary => adaptiveLayout.Summary;
 
     private readonly PlaybackService playback;
     private readonly PlaylistController playlists;
@@ -159,7 +153,7 @@ public sealed class Plugin : IAsyncDalamudPlugin, IOverlayCommands
                     mainThreadId = Environment.CurrentManagedThreadId;
 
                     var loadedConfig = PluginInterface.GetPluginConfig() as Configuration;
-                    var isNewOrMigrated = loadedConfig is null || loadedConfig.Version < 10;
+                    var isNewOrMigrated = loadedConfig is null || loadedConfig.Version < Configuration.CurrentVersion;
                     Config = loadedConfig ?? new Configuration();
                     Config.Normalize();
                     if (isNewOrMigrated)
@@ -610,66 +604,7 @@ public sealed class Plugin : IAsyncDalamudPlugin, IOverlayCommands
 
     public void ApplyAdaptiveLayoutIfNeeded(bool force = false)
     {
-        if (!Config.AutoLayoutSizing)
-        {
-            return;
-        }
-
-        var vpSize = ImGui.GetMainViewport().Size;
-        if (vpSize.X < 320f || vpSize.Y < 240f)
-        {
-            return;
-        }
-
-        var globalScale = ImGuiHelpers.GlobalScale;
-        var selectedFontName = Config.FontSource switch
-        {
-            OverlayFontSource.SystemFont => Config.SystemFontFile,
-            OverlayFontSource.CustomFile => Config.CustomFontPath,
-            _ => Config.FontSource.ToString(),
-        };
-        if (!force
-            && MathF.Abs(vpSize.X - lastAutoVpW) < 16f
-            && MathF.Abs(vpSize.Y - lastAutoVpH) < 16f
-            && MathF.Abs(globalScale - lastAutoGlobalScale) < 0.02f
-            && Config.ThemeStyle == lastAutoTheme
-            && Config.FontSource == lastAutoFontSource
-            && string.Equals(selectedFontName, lastAutoFontName, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        lastAutoVpW = vpSize.X;
-        lastAutoVpH = vpSize.Y;
-        lastAutoGlobalScale = globalScale;
-        lastAutoTheme = Config.ThemeStyle;
-        lastAutoFontSource = Config.FontSource;
-        lastAutoFontName = selectedFontName;
-
-        var proposal = AdaptiveLayoutEngine.Compute(
-            vpSize,
-            globalScale,
-            Config.ThemeStyle,
-            Config.FontSource,
-            selectedFontName);
-        LastAdaptiveLayoutSummary = proposal.Summary;
-
-        var changed = MathF.Abs(Config.UiScale - proposal.UiScale) > 0.005f
-            || MathF.Abs(Config.PrimaryFontSize - proposal.PrimaryFontSize) > 0.4f
-            || MathF.Abs(Config.SecondaryFontSize - proposal.SecondaryFontSize) > 0.4f
-            || MathF.Abs(Config.PlaylistFontSize - proposal.PlaylistFontSize) > 0.4f
-            || MathF.Abs(Config.FontWeight - proposal.FontWeight) > 0.005f;
-        if (!changed)
-        {
-            return;
-        }
-
-        Config.UiScale = proposal.UiScale;
-        Config.PrimaryFontSize = proposal.PrimaryFontSize;
-        Config.SecondaryFontSize = proposal.SecondaryFontSize;
-        Config.PlaylistFontSize = proposal.PlaylistFontSize;
-        Config.FontWeight = proposal.FontWeight;
-        SaveConfig();
+        if (!adaptiveLayout.Update(Config, VectorTextCache, force)) return;
         OverlayWindow.RequestSizeApply();
         PlaylistWindow.RequestSizeApply();
         RequestFontRebuild(immediate: true);

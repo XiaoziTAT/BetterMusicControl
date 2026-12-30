@@ -7,9 +7,16 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../BetterMusicControl.Backend/BetterMusicControl.Backend.csproj" />
+    <Compile Include="../../BetterMusicControl/Core/AdaptiveScroll.cs" Link="Core/AdaptiveScroll.cs" />
+    <Compile Include="../../BetterMusicControl/Core/AdaptiveTypography.cs" Link="Core/AdaptiveTypography.cs" />
+    <Compile Include="../../BetterMusicControl/Core/AdaptiveEdges.cs" Link="Core/AdaptiveEdges.cs" />
+    <Compile Include="../../BetterMusicControl/Core/OverlayStyleOptions.cs" Link="Core/OverlayStyleOptions.cs" />
+    <Compile Include="../../BetterMusicControl/PlayerLauncher.cs" Link="PlayerLauncher.cs" />
+    <Compile Include="../../BetterMusicControl/Configuration.cs" Link="Configuration.cs" />
     <Compile Include="../../BetterMusicControl/Core/LyricScrollMath.cs" Link="Core/LyricScrollMath.cs" />
     <Compile Include="../../BetterMusicControl/Application/PlaybackFeedback.cs" Link="Application/PlaybackFeedback.cs" />
     <Compile Include="../../BetterMusicControl/Application/PlaylistNormalization.cs" Link="Application/PlaylistNormalization.cs" />
+    <Compile Include="../../BetterMusicControl/Windows/VectorRenderTuning.cs" Link="Windows/VectorRenderTuning.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Animation/AnimationMath.cs" Link="Windows/AnimationMath.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Layout/OverlayLayout.cs" Link="Windows/OverlayLayout.cs" />
     <Compile Include="../../BetterMusicControl/Core/DiagnosticSummary.cs" Link="Core/DiagnosticSummary.cs" />

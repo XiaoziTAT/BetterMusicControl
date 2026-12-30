@@ -246,7 +246,7 @@ internal sealed class IconButtons(Configuration config, OverlayPalette palette, 
         var smooth = animating || isMorphing;
 
         var useCrispIcons = config.UseVectorIconRenderer;
-        var iconSharpness = icons.GetCurrentIconSharpness();
+        var iconSharpness = icons.GetCurrentIconSharpness(restIconSize, Vector4.One);
         var drewPlay = playAlpha <= 0.01f
             || atlas.TryDraw(draw, HdIcon.Play, center, iconBaseSize * (1f - 0.28f * t), new Vector4(1f, 1f, 1f, playAlpha), t * 0.42f, useCrispIcons, iconSharpness, animating: smooth, baseDrawSize: restIconSize);
         var drewPause = pauseAlpha <= 0.01f

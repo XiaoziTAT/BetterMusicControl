@@ -286,6 +286,7 @@ internal sealed class VinylRenderer(Configuration config, OverlayPalette palette
         var outerRadius = baseOuterSize * 0.5f * discScale;
         var artRadius = baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.5f * discScale;
         var detailScale = scale * discRatio;
+        var baseLinkSize = MathF.Max(14f * detailScale, baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.53f);
 
         // Sagitta-calibrated circle segment counts (<0.09px chord error at all disc sizes 48..240px)
         var outerSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 1.15f), 40, 84);
@@ -575,9 +576,9 @@ internal sealed class VinylRenderer(Configuration config, OverlayPalette palette
                     new Vector4(1f, 1f, 1f, 0.96f),
                     rotationRadians: linkRot,
                     useCrispVector: true,
-                    sharpness: icons.GetCurrentIconSharpness(),
+                    sharpness: icons.GetCurrentIconSharpness(baseLinkSize, Vector4.One),
                     animating: launchInteractive || use3DFlip || launcher.QuickLaunchInProgress,
-                    baseDrawSize: MathF.Max(14f * detailScale, baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.53f),
+                    baseDrawSize: baseLinkSize,
                     scaleX: flipScaleX))
             {
                 icons.DrawIcon(draw, ModernIcon.Link, center, linkIconSize, linkIconSize, scale, new Vector4(1f, 1f, 1f, 0.96f), animating: true);
@@ -685,9 +686,9 @@ internal sealed class VinylRenderer(Configuration config, OverlayPalette palette
                     new Vector4(1f, 1f, 1f, irisLaunchScale),
                     rotationRadians: iconSpin,
                     useCrispVector: true,
-                    sharpness: icons.GetCurrentIconSharpness(),
+                    sharpness: icons.GetCurrentIconSharpness(baseLinkSize, Vector4.One),
                     animating: true,
-                    baseDrawSize: MathF.Max(14f * detailScale, baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.53f));
+                    baseDrawSize: baseLinkSize);
             }
 
             draw.AddCircleFilled(center, 3.0f * detailScale * discScale, ColorPack.Rgba(0.08f, 0.10f, 0.13f, 0.82f), 16);
@@ -695,12 +696,15 @@ internal sealed class VinylRenderer(Configuration config, OverlayPalette palette
 
             if (!drewImage && !(useIrisReveal && irisLaunchScale > 0.35f))
             {
+                var fallbackInk = new Vector4(0.9f, 0.94f, 1f, 0.88f);
                 if (!atlas.TryDraw(
                         draw,
                         HdIcon.Music,
                         center,
                         22f * detailScale * discScale,
-                        new Vector4(0.9f, 0.94f, 1f, 0.88f),
+                        fallbackInk,
+                        useCrispVector: config.UseVectorIconRenderer,
+                        sharpness: icons.GetCurrentIconSharpness(22f * detailScale, fallbackInk),
                         animating: use3DFlip || MathF.Abs(discScale - 1f) > 0.005f,
                         baseDrawSize: 22f * detailScale,
                         scaleX: flipScaleX))

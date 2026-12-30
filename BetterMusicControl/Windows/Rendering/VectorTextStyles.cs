@@ -3,7 +3,7 @@ namespace BetterMusicControl.Windows;
 internal static class VectorTextStyles
 {
     // Playlist text uses a solid surface and no outline. Overlay text respects the theme outline.
-    public static VectorTextSpec Create(Configuration config, bool isDark, float frameViewportHeight,
+    public static VectorTextSpec Create(Configuration config, bool isDark,
         string fontPath, string text, float fontSize, uint color, bool bold, bool playlist = false)
     {
         // Dear ImGui packs uint color in ABGR order (R in low byte).
@@ -16,7 +16,7 @@ internal static class VectorTextStyles
             config,
             isDark,
             fontSize,
-            frameViewportHeight);
+            color, playlist);
 
         uint outlineRgba;
         if (playlist) outlineRgba = 0;
@@ -47,7 +47,7 @@ internal static class VectorTextStyles
             playlist ? (config.TextShadow ? (int)MathF.Round(Math.Clamp(config.TextShadowOpacity, 0.1f, 1f) * 100f) : 0)
                 : (int)MathF.Round(tuning.ShadowOpacity * 100f),
             (int)MathF.Round(tuning.TextSharpness * 100f),
-            (int)MathF.Round(config.FontWeight * 100f),
+            (int)MathF.Round(config.Display.FontWeight * 100f),
             tuning.Supersampling);
     }
 }

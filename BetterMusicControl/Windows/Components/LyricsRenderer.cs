@@ -32,7 +32,14 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
     private float lyricTransitionProgress = 1f;
     private double lyricMarqueeStartedAt;
     private int lastIdleDrawnFrame = -1;
-    private float activeLyricAvailableSeconds;
+    private readonly record struct ScrollKey(int Width, int Font, double Duration, ScrollMode Mode,
+        OverlayFontSource Source, string FontPath, bool Vector, int Weight, int Outline, int Atlas);
+    private ScrollKey scrollKey;
+    private ScrollPlan? scrollPlan;
+    private string visiblePhrase = string.Empty;
+    private int visibleStart = -1;
+    private double recentDuration;
+    private bool lastWasAdaptive;
     private float lastPrimaryMarqueeOffset;
     private float previousLyricScrollOffset;
     private bool previousLyricWasAdaptive;
@@ -68,7 +75,11 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
     private string lastPrewarmedSubtitle = string.Empty;
     private int lastPrewarmedStyleHash;
 
-    public void InvalidateWrap() => hasCachedDualWrap = false;
+    public void InvalidateWrap()
+    {
+        hasCachedDualWrap = false;
+        scrollPlan = null;
+    }
 
     public void Reset()
     {
@@ -87,7 +98,10 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
         currentLyricSongTitle = string.Empty;
         currentLyricIndex = -1;
         currentLyricText = string.Empty;
-        activeLyricAvailableSeconds = 0f;
+        scrollPlan = null;
+        recentDuration = 0;
+        visiblePhrase = string.Empty;
+        lastWasAdaptive = false;
         lastPrimaryMarqueeOffset = 0f;
         previousLyricScrollOffset = 0f;
         previousLyricWasAdaptive = false;
@@ -146,11 +160,9 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
             }
             else if (currentLyricText.Length > 0 && !string.Equals(primary, currentLyricText, StringComparison.Ordinal))
             {
-                previousLyricText = currentLyricText;
+                previousLyricText = lastWasAdaptive ? visiblePhrase : currentLyricText;
                 previousLyricScrollOffset = lastPrimaryMarqueeOffset;
-                previousLyricWasAdaptive = config.AutoAdaptiveLyricSpeed
-                    && config.LyricMode == OverlayLyricMode.Scrolling
-                    && currentLyricIsTimed;
+                previousLyricWasAdaptive = lastWasAdaptive;
                 previousLyricWasDual = lastRenderedWasDual;
                 previousDualLine1 = lastRenderedDualLine1;
                 previousDualLine2 = lastRenderedDualLine2;
@@ -167,18 +179,10 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
             lyricMarqueeStartedAt = textRenderer.FrameTime;
             lastPrimaryMarqueeOffset = 0f;
 
-            if (hasTimedLyric && activeLyricDuration > 0.25)
-            {
-                var lineEnd = activeLyricStart + activeLyricDuration;
-                var remaining = lineEnd - smoothPosSeconds;
-                activeLyricAvailableSeconds = remaining >= 0.8 && remaining <= activeLyricDuration + 0.6
-                    ? (float)remaining
-                    : (float)activeLyricDuration;
-            }
-            else
-            {
-                activeLyricAvailableSeconds = 0f;
-            }
+            scrollPlan = null;
+            lastWasAdaptive = false;
+            if (hasTimedLyric && activeLyricDuration is > .25 and < 20)
+                recentDuration = recentDuration == 0 ? activeLyricDuration : .75 * recentDuration + .25 * activeLyricDuration;
         }
 
         if (lyricTransitionProgress < 1f)
@@ -226,9 +230,9 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
                 (int)MathF.Round(secondaryRawSize),
                 cfg.ThemeStyle,
                 cfg.FontSource,
-                (int)MathF.Round(cfg.FontWeight * 100f),
+                (int)MathF.Round(cfg.Display.FontWeight * 100f),
                 HashCode.Combine(
-                    cfg.VectorRenderAutoTune,
+                    cfg.Edges,
                     (int)MathF.Round(cfg.VectorTextSharpness * 100f),
                     (int)MathF.Round(cfg.TextOutlineThickness * 100f),
                     cfg.TextShadow,
@@ -361,9 +365,10 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
             var line2Pos = cardPos + new Vector2(textX, morphedDualY + dualLyricSize + dualRowGap + inOffsetY);
 
             var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
-            textRenderer.DrawMarqueeText(draw, dualLines.FirstLine, line1Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
-            textRenderer.DrawMarqueeText(draw, dualLines.SecondLine, line2Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
+            textRenderer.DrawMarqueeText(draw, dualLines.FirstLine, line1Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
+            textRenderer.DrawMarqueeText(draw, dualLines.SecondLine, line2Pos, lineSize, dualLyricSize, inColor, bold: true, elapsed: 0f, fixedOffset: 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
 
+            lastWasAdaptive = false;
             lastRenderedWasDual = true;
             lastRenderedDualLine1 = dualLines.FirstLine;
             lastRenderedDualLine2 = dualLines.SecondLine;
@@ -426,7 +431,20 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
 
             var inPos = basePos + new Vector2(0f, 8f * scale * (1f - lyricEased));
             var inColor = ImGui.GetColorU32(new Vector4(ink.X, ink.Y, ink.Z, lyricEased));
-            lastPrimaryMarqueeOffset = textRenderer.DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, lyricElapsed, isTimedLyric: allowScrollingLyric, availableDurationSeconds: activeLyricAvailableSeconds, fixedOffset: allowMarqueeScroll ? null : 0f, allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
+            var adaptive = allowScrollingLyric && config.Scroll != ScrollMode.Manual;
+            float? offset = allowMarqueeScroll ? null : 0;
+            if (adaptive)
+            {
+                var duration = !usePredictedNext && state.NextLyricLineIndex > activeLyricIndex
+                    && state.NextLyricStartSeconds > activeLyricStart
+                    ? state.NextLyricStartSeconds - activeLyricStart : activeLyricDuration;
+                var elapsed = smoothPosSeconds - activeLyricStart;
+                (primary, offset) = GetScrollingPhrase(primary, laneWidth, fontSize, duration, elapsed);
+            }
+            lastWasAdaptive = adaptive;
+            lastPrimaryMarqueeOffset = textRenderer.DrawMarqueeText(draw, primary, inPos, laneSize,
+                fontSize, inColor, bold: true, lyricElapsed, adaptive: adaptive, fixedOffset: offset,
+                allowSubpixelY: idleMotionY, fallbackFont: PrimaryFont);
         }
 
         lastRenderedWasDual = false;
@@ -472,6 +490,51 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
         }
     }
 
+    // Reset on track or line change, including repeated lyrics. Within a line, layout and
+    // timing changes rebuild the plan, while pause, seek and hover use the same media clock.
+    private (string Text, float Offset) GetScrollingPhrase(string text, float laneWidth,
+        float fontSize, double duration, double elapsed)
+    {
+        var vector = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis;
+        var px = (int)MathF.Round(fontSize);
+        var outline = vector ? VectorRenderTuning.Resolve(config, palette.IsDark, px,
+            ImGui.GetColorU32(palette.InkColor)).OutlineThicknessPx : 0;
+        var key = new ScrollKey((int)MathF.Floor(laneWidth), px, duration, config.Scroll,
+            config.FontSource, vector ? cache.ResolveFontPath(config) : "", vector,
+            (int)MathF.Round(config.Display.FontWeight * 100), (int)MathF.Round(outline * 100), fonts.AtlasVersion);
+        if (scrollPlan is null || key != scrollKey)
+        {
+            scrollPlan = BuildPlan(text, key);
+            scrollKey = key;
+            visibleStart = -1;
+        }
+
+        var frame = scrollPlan.At(elapsed);
+        if (frame.Start != visibleStart)
+        {
+            visibleStart = frame.Start;
+            visiblePhrase = text.Substring(frame.Start, frame.Length);
+            if (vector && frame.Start + frame.Length < text.Length)
+            {
+                foreach (var next in scrollPlan.Pages)
+                {
+                    if (next.Start <= frame.Start) continue;
+                    textRenderer.PrewarmVectorLine(text.Substring(next.Start, next.Length), px, palette.InkColor, bold: true);
+                    break;
+                }
+            }
+        }
+        return (visiblePhrase, (float)frame.OffsetPx);
+    }
+
+    private ScrollPlan BuildPlan(string text, ScrollKey key)
+    {
+        double Measure(int start, int length) =>
+            textRenderer.MeasureOverlayText(text.Substring(start, length), key.Font);
+        var preference = key.Mode switch { ScrollMode.Relaxed => 20, ScrollMode.Compact => 55, _ => 32 };
+        return AdaptiveScroll.Plan(text, Measure, key.Width, key.Font, key.Duration, preference, recentDuration);
+    }
+
     private void DrawOutgoingLyric(
         ImDrawListPtr draw,
         Vector2 cardPos,
@@ -488,10 +551,10 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
         if (previousLyricWasDual && previousDualLine1.Length > 0 && previousDualFontSize > 1f)
         {
             var lineSize = new Vector2(laneWidth, previousDualFontSize + 5f * scale);
-            textRenderer.DrawMarqueeText(draw, previousDualLine1, cardPos + new Vector2(textX, previousDualStartY + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
+            textRenderer.DrawMarqueeText(draw, previousDualLine1, cardPos + new Vector2(textX, previousDualStartY + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
             if (previousDualLine2.Length > 0)
             {
-                textRenderer.DrawMarqueeText(draw, previousDualLine2, cardPos + new Vector2(textX, previousDualStartY + previousDualFontSize + previousDualRowGap + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, isTimedLyric: false, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
+                textRenderer.DrawMarqueeText(draw, previousDualLine2, cardPos + new Vector2(textX, previousDualStartY + previousDualFontSize + previousDualRowGap + outOffsetY), lineSize, previousDualFontSize, outColor, bold: true, elapsed: 0f, fixedOffset: 0f, allowSubpixelY: true, fallbackFont: PrimaryFont);
             }
 
             return;
@@ -507,7 +570,7 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
             outColor,
             bold: true,
             elapsed: 0f,
-            isTimedLyric: previousLyricWasAdaptive,
+            adaptive: previousLyricWasAdaptive,
             fixedOffset: previousLyricScrollOffset,
             allowSubpixelY: true,
             fallbackFont: PrimaryFont);
@@ -531,7 +594,7 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
                 config,
                 palette.IsDark,
                 Math.Clamp((int)MathF.Round(singlePrimarySize), 8, 96),
-                textRenderer.ViewportHeight).OutlineThicknessPx
+                ImGui.GetColorU32(palette.InkColor)).OutlineThicknessPx
             : config.TextOutlineThickness;
         var atlasVersion = fonts.AtlasVersion;
         var exactHandle = useVector ? null : fonts.GetCachedFont(singlePrimarySize, preferMediumFallback: true);
@@ -545,7 +608,7 @@ internal sealed class LyricsRenderer(Configuration config, OverlayPalette palett
             config.FontSource,
             resolvedFontPath,
             config.UseVectorTextRenderer,
-            (int)MathF.Round(config.FontWeight * 100f),
+            (int)MathF.Round(config.Display.FontWeight * 100f),
             (int)MathF.Round(resolvedOutlinePx * 100f),
             atlasVersion);
         if (hasCachedDualWrap && key == cachedDualWrapKey)

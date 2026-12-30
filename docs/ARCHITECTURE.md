@@ -23,6 +23,14 @@
 | 队列与历史 | Playlists、Sessions/SessionHistory、Application/PlaylistController | 后端处理队列和记录，应用层维护窗口所需的列表、选中项和操作状态 |
 | 窗口和资源 | Plugin、MusicOverlayWindow、Windows 下的缓存 | 在 UI 线程绘制，资源由创建者释放。组件不自行订阅媒体会话 |
 
+## 设置与显示
+
+- MusicConfigWindow 负责页面导航、字段对齐和编辑收尾。Windows/Settings 下的 Overlay、Appearance、Fonts、Player、Advanced 分别维护一个页面。新增设置要同时检查相关控件的可见条件、切页保存和配置迁移。
+- Configuration v11 保存用户选项和手动值。Normalize 迁移 v10 的三个开关，并同步旧开关。Automatic 只保存本次运行的显示参数。窗口、文字与字体管理器统一读取 Display。切换至仅适配字号时，SetSizing 捕获当前窗口比例。
+- AdaptiveLayoutEngine 读取视口、DPI、卫月缩放和实际可用区域。OverlayVectorTextCache 在后台测量字面。AdaptiveTypography 输出目标像素大小，StablePixels 在尺寸变化稳定后更新离散字号。
+- AdaptiveEdges 根据目标像素尺寸、前景与背景的亮度、透明度等计算渲染参数。VectorRenderTuning 应用偏好。矢量图标以各自的基准绘制尺寸计算，避免悬停动画逐帧更换纹理。
+- LyricsRenderer 按当前歌词、字号、可用宽度和时长缓存 AdaptiveScroll 的结果。每帧通过播放时间取位移或片段，换行、换歌和图集变更时重算。LyricScrollMath 保留手动模式、标题和歌手的循环滚动。
+
 ## 生命周期
 
 Plugin 负责宿主加载、指令、配置、窗口与依赖装配。ApplicationHost 在调用时取得当前后端和配置。卸载时停止新请求、取消任务、停止刷新、解绑回调并释放后端和 UI 资源。EmbeddedDependencies.UnregisterResolver 解除解析器引用，便于加载上下文回收。单独释放 BackendClient 不能覆盖这一环节。

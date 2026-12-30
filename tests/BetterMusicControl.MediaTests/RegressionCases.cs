@@ -8,6 +8,7 @@ internal static class RegressionCases
 {
     public static void Run(Action<bool, string> check)
     {
+        AdaptiveCases.Run(check);
         var tracker = new PlaybackIdentity();
         var first = tracker.Observe("cloudmusic", "", "同名", "甲", "合唱");
         check(first == tracker.Observe("cloudmusic", "101", "同名", "甲 / 乙", "合唱"), "补齐 ID 和合唱歌手不换歌");
@@ -136,8 +137,8 @@ internal static class RegressionCases
         {
             var layout = OverlayLayout.ComputeHeaderLayout(23*scale, 16*scale, 65*scale, 6*scale, 13*scale, scale);
             check(layout.TotalHeight <= 65*scale && layout.FirstSize >= layout.SecondSize, $"标题布局 {scale:P0}");
-            float Offset(float t) => LyricScrollMath.Compute(600*scale, 300*scale, 18*scale,
-                t, 7, 60*scale, 20*scale, true, true).OffsetPx;
+            var plan = AdaptiveScroll.Plan("示例", (_, _) => 600 * scale, 300 * scale, 18 * scale, 7, 60);
+            float Offset(float t) => (float)plan.At(t).OffsetPx;
             var previous = 0f;
             var valid = Offset(0) == 0;
             for (var i = 1; i <= 420; i++)

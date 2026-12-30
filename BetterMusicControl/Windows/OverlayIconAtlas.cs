@@ -267,8 +267,8 @@ internal sealed class OverlayIconAtlas : IDisposable
             return false;
         }
 
-        // Quantize sharpness to 0.05 steps so cache stays tiny and hits nearly 100% of the time.
-        var sharpBucket = (int)MathF.Round(Math.Clamp(sharpness, 0.85f, 1.55f) * 20f);
+        // Quantize sharpness to 0.02 steps so cache stays tiny and hits nearly 100% of the time.
+        var sharpBucket = (int)MathF.Round(Math.Clamp(sharpness, 0.85f, 1.55f) * 50f);
         var key = new DynamicIconKey(icon, targetPx, sharpBucket);
         if (failedDynamicIcons.Contains(key))
         {
@@ -284,7 +284,7 @@ internal sealed class OverlayIconAtlas : IDisposable
 
         try
         {
-            var effectiveSharpness = sharpBucket / 20f;
+            var effectiveSharpness = sharpBucket / 50f;
             var rgba = ResampleMaskToExactRgba(masterMasks96[idx], targetPx, effectiveSharpness);
             var wrap = textureProvider.CreateFromRaw(
                 RawImageSpecification.Rgba32(targetPx, targetPx),

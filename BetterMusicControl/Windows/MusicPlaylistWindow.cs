@@ -31,7 +31,6 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
     private float currentQueueHoverAnim;
     private float currentQueueSelectAnim;
-    private float frameViewportHeight = 1080f;
     private string frameResolvedFontPath = string.Empty;
     private int cachedCreatedCount = -1;
     private string cachedCreatedHeader = "创建的歌单  0";
@@ -310,7 +309,6 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         lastDrawnFrame = ImGui.GetFrameCount();
         var config = plugin.Config;
         var scale = plugin.LayoutScale;
-        frameViewportHeight = ImGui.GetMainViewport().Size.Y;
         frameResolvedFontPath = config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis
             ? plugin.VectorTextCache.ResolveFontPath(config)
             : string.Empty;
@@ -1213,11 +1211,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             draw.AddCircleFilled(closeCenter, closeSize * 0.5f, ImGui.GetColorU32(hoverBg), 28);
         }
 
-        var iconSharp = VectorRenderTuning.Resolve(
-            plugin.Config,
-            IsDark,
-            MathF.Round(plugin.Config.PrimaryFontSize * scale),
-            frameViewportHeight).IconSharpness;
+        var iconSharp = VectorRenderTuning.Icon(plugin.Config, IsDark, closeSize * .66f, InkColor, playlist: true);
         plugin.IconAtlas.TryDraw(
             draw,
             HdIcon.Close,
@@ -2465,7 +2459,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             return false;
         }
 
-        var spec = VectorTextStyles.Create(plugin.Config, IsDark, frameViewportHeight,
+        var spec = VectorTextStyles.Create(plugin.Config, IsDark,
             frameResolvedFontPath, text, roundedSize, color, bold, playlist: true);
         return plugin.VectorTextCache.TryGetOrQueue(spec, out entry);
     }
@@ -2485,7 +2479,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         var currentSize = MathF.Max(1f, ImGui.GetFontSize());
         var useNative = exactReady || MathF.Abs(fontSize - currentSize) < 0.01f;
         var renderSize = useNative ? fontSize : fontSize * (activeFont.FontSize / currentSize);
-        var fontWeight = Math.Clamp(plugin.Config.FontWeight, 0f, 1f);
+        var fontWeight = Math.Clamp(plugin.Config.Display.FontWeight, 0f, 1f);
         var weightOffset = plugin.Config.FontSource == OverlayFontSource.GameAxis
             ? (bold ? 1f : 0f)
             : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);

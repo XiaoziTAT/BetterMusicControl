@@ -6,7 +6,7 @@
 pwsh -NoProfile -File ./build-plugin.ps1 -LocalTest
 ```
 
-版本取自 Directory.Build.props。当前候选版使用程序集版本 2.0.0.0，信息版本 2.0.0-rc.1。脚本先在独立目录中构建和验证，再复制到 `LocalTest/BetterMusicControl-2.0.0.0/`。重复构建前请先禁用正在使用这个路径的插件，避免 DLL 被锁定。
+版本取自 Directory.Build.props。当前候选版使用程序集版本 2.0.0.1，信息版本 2.0.0-rc.2。脚本先在独立目录中构建和验证，再复制到 `LocalTest/BetterMusicControl-2.0.0.1/`。重复构建前请先禁用正在使用这个路径的插件，避免 DLL 被锁定。
 
 | 文件 | 用途 |
 | --- | --- |

@@ -24,10 +24,37 @@ public enum OverlayLyricMode
     DoubleLine = 1,
 }
 
+public enum SizingMode { Adaptive, TextOnly, Manual }
+public enum EdgeMode { Balanced, Soft, Crisp, Manual }
+public enum ScrollMode { Balanced, Relaxed, Compact, Manual }
+
+internal readonly record struct DisplaySettings(float UiScale, float PrimaryFontSize, float SecondaryFontSize,
+    float PlaylistFontSize, float FontWeight);
+
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 10;
+    public const int CurrentVersion = 11;
+    public int Version { get; set; } = CurrentVersion;
+
+    public SizingMode Sizing { get; set; } = SizingMode.Adaptive;
+    public EdgeMode Edges { get; set; } = EdgeMode.Balanced;
+    public ScrollMode Scroll { get; set; } = ScrollMode.Balanced;
+    public float ReadingScale { get; set; } = 1;
+    public float TextOnlyScale { get; set; } = 1;
+
+    // Keep manual settings intact. Only the UI thread owns the resolved values.
+    [NonSerialized] internal DisplaySettings? Automatic;
+    internal DisplaySettings Display => Sizing != SizingMode.Manual && Automatic is { } a
+        ? a : new(UiScale, PrimaryFontSize, SecondaryFontSize, PlaylistFontSize, FontWeight);
+
+    internal void SetSizing(SizingMode mode)
+    {
+        if (mode == SizingMode.TextOnly && Sizing != mode) TextOnlyScale = Display.UiScale;
+        Sizing = mode;
+        Automatic = null;
+        AutoLayoutSizing = mode != SizingMode.Manual;
+    }
 
     public string PreferredPlayer { get; set; } = PlayerOptions.Auto;
     public bool QuickLaunchEnabled { get; set; } = true;
@@ -180,6 +207,25 @@ public sealed class Configuration : IPluginConfiguration
             AutoLaunchPlayerOnStartup = false;
         }
 
+        if (Version < 11)
+        {
+            Sizing = AutoLayoutSizing ? SizingMode.Adaptive : SizingMode.Manual;
+            TextOnlyScale = UiScale;
+            Edges = VectorRenderAutoTune ? EdgeMode.Balanced : EdgeMode.Manual;
+            Scroll = AutoAdaptiveLyricSpeed ? ScrollMode.Balanced : ScrollMode.Manual;
+            Version = 11;
+        }
+
+        if (!Enum.IsDefined(Sizing)) Sizing = SizingMode.Manual;
+        if (!Enum.IsDefined(Edges)) Edges = EdgeMode.Balanced;
+        if (!Enum.IsDefined(Scroll)) Scroll = ScrollMode.Balanced;
+        ReadingScale = ClampFinite(ReadingScale, .85f, 1.20f, 1f);
+        TextOnlyScale = ClampFinite(TextOnlyScale, .75f, 1.60f, 1f);
+        // Preserve legacy switches for reading a v10 profile and downgrading to RC1.
+        AutoLayoutSizing = Sizing != SizingMode.Manual;
+        VectorRenderAutoTune = Edges != EdgeMode.Manual;
+        AutoAdaptiveLyricSpeed = Scroll != ScrollMode.Manual;
+
         PreferredPlayer = PlayerOptions.Normalize(PreferredPlayer);
         QuickLaunchPlayer = PlayerLauncher.NormalizeTargetKey(QuickLaunchPlayer);
         QuickLaunchCustomPath = PlayerLauncher.NormalizeExecutablePath(QuickLaunchCustomPath);
@@ -276,6 +322,7 @@ public sealed class Configuration : IPluginConfiguration
         MarqueeGap = ClampFinite(MarqueeGap, 12f, 100f, 42f);
     }
 
+    // Manual outlines belong to the font settings. Theme changes affect automatic contrast only.
     public void ApplyLightPreset()
     {
         ThemeStyle = OverlayThemeStyle.Light;
@@ -287,7 +334,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyDarkPreset()
@@ -301,7 +347,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyTransparentLyricPreset()
@@ -319,8 +364,6 @@ public sealed class Configuration : IPluginConfiguration
         CustomAccentColor = OverlayColorPresets.DefaultAccent;
         TextShadow = true;
         TextShadowOpacity = 0.68f;
-        TextOutlineThickness = 1.50f;
-        TextOutlineAutoColor = true;
     }
 
     public void ApplyNetEaseRedPreset()
@@ -337,7 +380,6 @@ public sealed class Configuration : IPluginConfiguration
         CustomSecondaryTextColor = new Vector4(0.75f, 0.68f, 0.70f, 1f);
         CustomAccentColor = new Vector4(0.92f, 0.23f, 0.25f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyGeminiAnimePreset()
@@ -351,7 +393,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.467f, 0.388f, 0.855f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyDeepSeekWhalePreset()
@@ -365,7 +406,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.282f, 0.839f, 1.000f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyClaudeOjousamaPreset()
@@ -379,7 +419,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.910f, 0.502f, 0.227f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyGptDragonPreset()
@@ -393,7 +432,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.847f, 0.906f, 0.988f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ApplyJokebearPreset()
@@ -407,7 +445,6 @@ public sealed class Configuration : IPluginConfiguration
         UseCustomAccentInPreset = false;
         CustomAccentColor = new Vector4(0.949f, 0.373f, 0.545f, 1f);
         TextShadow = false;
-        TextOutlineThickness = 0.0f;
     }
 
     public void ResetAppearanceToDefault()

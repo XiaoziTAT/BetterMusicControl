@@ -101,7 +101,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private double frameNowTime;
     private float frameNowTimeF;
-    private float frameViewportHeight = 1080f;
 
     // Standby vinyl launch button & connection transition state
 
@@ -213,8 +212,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var config = plugin.Config;
         var scale = plugin.LayoutScale;
         var cardHeight = Math.Clamp(config.WindowHeight, 110, 220) * scale;
-        var primaryRawSize = MathF.Round(config.PrimaryFontSize * scale);
-        var secondaryRawSize = MathF.Round(config.SecondaryFontSize * scale);
+        var primaryRawSize = MathF.Round(config.Display.PrimaryFontSize * scale);
+        var secondaryRawSize = MathF.Round(config.Display.SecondaryFontSize * scale);
 
         var idleTopBound = (IsJokebear ? 18f : 10f) * scale;
         var idleBottomBound = cardHeight - 26f * scale;
@@ -924,8 +923,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var deltaTime = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.05f);
         frameNowTime = ImGui.GetTime();
         clock.Time = frameNowTimeF = (float)frameNowTime;
-        frameViewportHeight = ImGui.GetMainViewport().Size.Y;
-        icons.ViewportHeight = textRenderer.ViewportHeight = frameViewportHeight;
         textRenderer.FrameTime = frameNowTime;
         progressBar.Sample(state, frameNowTime);
         var isMini = IsMiniMode;

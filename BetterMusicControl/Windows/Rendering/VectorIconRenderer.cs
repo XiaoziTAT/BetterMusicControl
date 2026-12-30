@@ -8,8 +8,6 @@ namespace BetterMusicControl.Windows;
 internal sealed class VectorIconRenderer(Configuration config, OverlayPalette palette,
     OverlayIconAtlas atlas, JokebearSkinAssets jokebear)
 {
-    public float ViewportHeight { get; set; } = 1080f;
-
     internal void DrawIcon(ImDrawListPtr draw, ModernIcon icon, Vector2 center, float buttonSize, float restButtonSize, float scale, Vector4 color, bool animating = false)
     {
         if (palette.IsJokebear)
@@ -95,7 +93,7 @@ internal sealed class VectorIconRenderer(Configuration config, OverlayPalette pa
                 color,
                 rotationRadians: 0f,
                 useCrispVector: config.UseVectorIconRenderer,
-                sharpness: GetCurrentIconSharpness(),
+                sharpness: GetCurrentIconSharpness(restButtonSize * fillRatio, color),
                 animating: animating,
                 baseDrawSize: restButtonSize * fillRatio))
         {
@@ -281,7 +279,7 @@ internal sealed class VectorIconRenderer(Configuration config, OverlayPalette pa
                 color,
                 rotationRadians: 0f,
                 useCrispVector: config.UseVectorIconRenderer,
-                sharpness: GetCurrentIconSharpness()))
+                sharpness: GetCurrentIconSharpness(19f * scale, color)))
         {
             return;
         }
@@ -327,10 +325,6 @@ internal sealed class VectorIconRenderer(Configuration config, OverlayPalette pa
         }
     }
 
-    internal float GetCurrentIconSharpness() =>
-        VectorRenderTuning.Resolve(
-            config,
-            palette.IsDark,
-            MathF.Round(config.PrimaryFontSize * config.UiScale),
-            ViewportHeight).IconSharpness;
+    internal float GetCurrentIconSharpness(float pixels, Vector4 color) =>
+        VectorRenderTuning.Icon(config, palette.IsDark, pixels, color);
 }

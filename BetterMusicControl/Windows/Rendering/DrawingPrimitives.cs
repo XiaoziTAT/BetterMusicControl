@@ -204,7 +204,7 @@ internal static class DrawingPrimitives
 
     internal static void SetPaddedTooltip(Configuration config, string text)
     {
-        var scale = config.UiScale;
+        var scale = config.Display.UiScale;
         using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 6f * scale));
         using var tooltip = ImRaii.Tooltip();
         ImGui.SetWindowFontScale(config.FontSource == OverlayFontSource.GameAxis

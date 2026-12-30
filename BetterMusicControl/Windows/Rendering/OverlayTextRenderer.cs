@@ -23,13 +23,12 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
     private double idleSecondaryMarqueeStartedAt;
 
     public IFontHandle? ActiveFont { get; set; }
-    public float ViewportHeight { get; set; } = 1080f;
     public double FrameTime { get; set; }
     private IFontHandle? PrimaryFont => fonts.PrimaryFont;
     private IFontHandle? BodyFont => fonts.BodyFont;
 
     internal VectorTextSpec BuildVectorTextSpec(string text, float fontSize, uint color, bool bold) =>
-        VectorTextStyles.Create(config, palette.IsDark, ViewportHeight,
+        VectorTextStyles.Create(config, palette.IsDark,
             cache.ResolveFontPath(config), text, fontSize, color, bold);
 
     internal float MeasureOverlayText(string text, float fontSize)
@@ -46,14 +45,14 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
                 config,
                 palette.IsDark,
                 roundedSize,
-                ImGui.GetMainViewport().Size.Y);
+                ImGui.GetColorU32(palette.InkColor));
             var measured = cache.MeasureLineWidthPx(
                 text,
                 config.FontSource,
                 cache.ResolveFontPath(config),
                 roundedSize,
                 bold: true,
-                config.FontWeight,
+                config.Display.FontWeight,
                 tuning.OutlineThicknessPx);
             if (measured > 0.5f)
             {
@@ -151,8 +150,7 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
         uint color,
         bool bold,
         float elapsed,
-        bool isTimedLyric = false,
-        float availableDurationSeconds = 0f,
+        bool adaptive = false,
         float? fixedOffset = null,
         bool allowSubpixelY = false,
         IFontHandle? fallbackFont = null)
@@ -180,34 +178,13 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
                 var vecOverflow = MathF.Max(0f, vecWidth - laneSize.X);
                 var vecOverflowing = vecOverflow > 0.5f;
                 var vecGap = Math.Max(0f, config.MarqueeGap);
-                var vecScroll = fixedOffset.HasValue
-                    ? new LyricScrollResult(
-                        Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, vecWidth + vecGap)),
-                        0f,
-                        0f,
-                        0f,
-                        0f,
-                        isTimedLyric && config.AutoAdaptiveLyricSpeed)
-                    : LyricScrollMath.Compute(
-                        vecWidth,
-                        laneSize.X,
-                        fontSize,
-                        elapsed,
-                        availableDurationSeconds,
-                        config.MarqueeSpeed,
-                        vecGap,
-                        config.AutoAdaptiveLyricSpeed,
-                        isTimedLyric);
-                var vecOffset = vecScroll.OffsetPx;
-                var vecWrap = vecOverflowing && !vecScroll.IsAdaptive;
-                // Use sub-pixel DX11 linear sampling while actively scrolling so slow speeds
-                // (e.g. 32px/s) glide at true 60/120/144+ FPS instead of 32-FPS 1px stepping;
-                // snap to exact integers when stationary for razor-sharp static reading.
-                var vecMovingX = vecOverflowing
-                    && !fixedOffset.HasValue
-                    && (vecScroll.IsAdaptive
-                        ? (vecOffset > 0.01f && vecOffset < vecOverflow - 0.01f)
-                        : (elapsed > LyricScrollMath.ClassicLeadDelaySeconds));
+                var vecOffset = LyricScrollMath.Offset(vecWidth, laneSize.X, elapsed,
+                    config.MarqueeSpeed, vecGap, fixedOffset, adaptive);
+                var vecWrap = vecOverflowing && !adaptive;
+                // Use subpixel sampling during motion, and pixel alignment during both holds.
+                var vecMovingX = vecOverflowing && (adaptive
+                    ? vecOffset > .01f && vecOffset < vecOverflow - .01f
+                    : !fixedOffset.HasValue && elapsed > LyricScrollMath.ClassicLeadDelaySeconds);
 
                 // Expand vertical clip by PadPx so rounded outlines and radial shadows never clip.
                 var clipPad = vecEntry.PadPx;
@@ -267,7 +244,7 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
 
         // Apply a small controlled second pass for the native fallback path. Vector text
         // receives the same weight through VectorTextSpec, so both paths stay visually close.
-        var fontWeight = Math.Clamp(config.FontWeight, 0f, 1f);
+        var fontWeight = Math.Clamp(config.Display.FontWeight, 0f, 1f);
         var boldOffset = config.FontSource == OverlayFontSource.GameAxis
             ? (bold ? 1f : 0f)
             : Math.Clamp((fontWeight - 0.45f) * 0.70f, 0f, 0.38f);
@@ -278,26 +255,9 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
             : ImGui.CalcTextSize(text).X * (fontSize / Math.Max(1f, ImGui.GetFontSize())) + boldOffset;
         var overflowing = textWidth > laneSize.X + 0.5f;
         var gap = Math.Max(0f, config.MarqueeGap);
-        var scroll = fixedOffset.HasValue
-            ? new LyricScrollResult(
-                Math.Clamp(fixedOffset.Value, 0f, MathF.Max(0f, textWidth + gap)),
-                0f,
-                0f,
-                0f,
-                0f,
-                isTimedLyric && config.AutoAdaptiveLyricSpeed)
-            : LyricScrollMath.Compute(
-                textWidth,
-                laneSize.X,
-                fontSize,
-                elapsed,
-                availableDurationSeconds,
-                config.MarqueeSpeed,
-                gap,
-                config.AutoAdaptiveLyricSpeed,
-                isTimedLyric);
-        var offset = scroll.OffsetPx;
-        var wrap = overflowing && !scroll.IsAdaptive;
+        var offset = LyricScrollMath.Offset(textWidth, laneSize.X, elapsed,
+            config.MarqueeSpeed, gap, fixedOffset, adaptive);
+        var wrap = overflowing && !adaptive;
 
         draw.PushClipRect(pos, pos + laneSize, true);
         try

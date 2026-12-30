@@ -176,6 +176,38 @@ internal sealed class OverlayVectorTextCache : IDisposable
         _ = Task.Run(() => RasterizeWorker(spec, generation));
     }
 
+    // A single off-thread measurement per selected face. Use the same fallback family
+    // and lifetime guard as the rasterizer. No window or ImGui access on this worker.
+    internal Task<FaceMetrics> SampleFaceAsync(OverlayFontSource source, string path)
+    {
+        if (source == OverlayFontSource.GameAxis || !TryAcquireFontUser())
+            return Task.FromResult(FaceMetrics.Default);
+        return Task.Run(() =>
+        {
+            try
+            {
+                const string sample = "晴空明月歌声";
+                var face = GetOrLoadFontFamily(path, sample, source, preferMediumCjk: true);
+                lock (fontLock)
+                {
+                    if (disposed) return FaceMetrics.Default;
+                    var style = ResolveAvailableFontStyle(face, source != OverlayFontSource.NotoSansCjkMedium);
+                    const int em = 64;
+                    using var format = new StringFormat(StringFormat.GenericTypographic);
+                    using var outline = new GraphicsPath();
+                    outline.AddString(sample + "Aa08", face, (int)style, em, PointF.Empty, format);
+                    using var font = new Font(face, em, style, GraphicsUnit.Pixel);
+                    using var bitmap = new Bitmap(1, 1);
+                    using var graphics = Graphics.FromImage(bitmap);
+                    var advance = graphics.MeasureString(sample, font, int.MaxValue, format).Width;
+                    return new FaceMetrics(outline.GetBounds().Height / em, advance / (em * sample.Length));
+                }
+            }
+            catch { return FaceMetrics.Default; }
+            finally { ReleaseFontUser(); }
+        });
+    }
+
     public float MeasureLineWidthPx(
         string text,
         OverlayFontSource fontSource,
