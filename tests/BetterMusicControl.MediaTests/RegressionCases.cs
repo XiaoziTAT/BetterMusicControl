@@ -1,3 +1,4 @@
+using BetterMusicControl;
 using BetterMusicControl.Services;
 using BetterMusicControl.Core;
 using System.Text.Json;
@@ -28,6 +29,14 @@ internal static class RegressionCases
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "", Artist = "" }, queue) == -1, "歧义版本不猜测队列位置");
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "" }, queue) == 1, "歌手包含关系不等同于相同歌手");
         check(JsonSerializer.Deserialize<MediaSnapshot>(JsonSerializer.Serialize(snap)) == snap, "播放序号和 ID 完整跨越 JSON 边界");
+        var dirty = new PlaylistSnapshot { Items = [null!, new("1", "一", null!)], CurrentIndex = 1 };
+        PlaylistNormalization.NormalizePlaylist(dirty);
+        check(dirty.Items.Count == 1 && dirty.CurrentIndex == 0 && dirty.Items[0].Artist == "", "清理空歌单项并修正当前索引");
+        var changed = new PlaylistSnapshot { Items = [dirty.Items[0] with { AvailabilityReason = "测试" }], CurrentIndex = 0 };
+        check(!PlaylistNormalization.PlaylistSnapshotsEqual(dirty, changed), "可用性说明单独变化时刷新界面");
+        var empty = new PlaylistSnapshot { Items = null!, CurrentIndex = 99 };
+        PlaylistNormalization.NormalizePlaylist(empty);
+        check(empty.Items.Count == 0 && empty.CurrentIndex == -1, "不完整队列可安全显示");
         var parsed = LyricParser.Parse("[00:00.00]作词：测试\n[00:04.00][00:08.00]甲\n[00:02.20]乙");
         check(parsed.LineCount == 3 && parsed.LineStateAt(TimeSpan.FromSeconds(3), default).Text == "乙",
             "离线解析乱序、多时间戳和制作信息");

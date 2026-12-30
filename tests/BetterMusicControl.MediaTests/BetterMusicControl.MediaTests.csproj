@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../BetterMusicControl.Backend/BetterMusicControl.Backend.csproj" />
     <Compile Include="../../BetterMusicControl/Core/LyricScrollMath.cs" Link="Core/LyricScrollMath.cs" />
+    <Compile Include="../../BetterMusicControl/Application/PlaylistNormalization.cs" Link="Application/PlaylistNormalization.cs" />
   </ItemGroup>
 </Project>
