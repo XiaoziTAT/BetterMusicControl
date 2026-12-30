@@ -49,3 +49,7 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 dependencies.json
+
+# Local plugin test packages and release archives
+/LocalTest/
+/dist/

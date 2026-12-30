@@ -225,6 +225,10 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
         "歌手空白时使用 QQ 歌曲详情，过滤歌词开头的标题和制作信息");
 }
 
+RegressionCases.Run(Check);
+if (Array.IndexOf(args, "--package") is var packageIndex && packageIndex >= 0)
+    PackageChecks.Verify(args[packageIndex + 1], Check);
+
 if (args.Contains("--live"))
 {
     using var provider = new LyricsProvider();
