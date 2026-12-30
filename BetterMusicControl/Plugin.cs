@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Runtime.Loader;
 using BetterMusicControl.Core;
@@ -571,6 +572,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         mainThreadActions.Enqueue(action);
     }
 
+    internal long LastDrawMicroseconds { get; private set; }
+    internal long RefreshMicroseconds => playback.RefreshMicroseconds;
+
     private void DrawUi()
     {
         if (isDisposed)
@@ -578,6 +582,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        var start = Stopwatch.GetTimestamp();
         DrawUiTickBody();
         if (isDisposed)
         {
@@ -585,6 +590,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         DrawUiWindowsBody();
+        LastDrawMicroseconds = (long)Stopwatch.GetElapsedTime(start).TotalMicroseconds;
     }
 
     private void DrawUiTickBody()

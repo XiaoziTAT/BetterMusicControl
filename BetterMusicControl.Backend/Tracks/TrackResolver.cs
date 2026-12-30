@@ -82,6 +82,7 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         }
 
         var songIdForSnapshot = isNetEase ? lyricSongId
+            : qqResult is { VerifiedSongId: > 0 } ? qqResult.VerifiedSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : isQqMusic && qqNativeSnapshot is { SongId: > 0 } qqSong ? qqSong.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : kugouSnapshot is { MixSongId: > 0 } kgSong ? kgSong.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : string.Empty;

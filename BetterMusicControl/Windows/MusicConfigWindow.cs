@@ -1206,6 +1206,20 @@ internal sealed class MusicConfigWindow : Window
 
         DrawWinRtDependencySection();
 
+        if (ImGui.CollapsingHeader("开发者诊断###MusicDiagnostics"))
+        {
+            var snapshot = plugin.Current;
+            var summary = DiagnosticSummary.Format(snapshot, plugin.RefreshMicroseconds,
+                plugin.LastDrawMicroseconds, plugin.VectorTextCache.CachedCount, plugin.IconAtlas.CachedCount);
+            ImGui.TextUnformatted(summary);
+            ImGui.TextUnformatted($"当前 ID  {snapshot.SongId}");
+            ImGui.TextUnformatted($"原始歌手  {snapshot.OriginalArtist}");
+            ImGui.TextUnformatted($"显示歌手  {snapshot.Artist}");
+            ImGui.TextUnformatted($"矢量文字  {config.UseVectorTextRenderer}    矢量图标  {config.UseVectorIconRenderer}");
+            if (ImGui.Button("复制脱敏诊断摘要")) ImGui.SetClipboardText(summary);
+            ImGui.TextDisabled("摘要不含曲名、歌曲 ID、歌手、歌词、路径和错误原文。");
+        }
+
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();

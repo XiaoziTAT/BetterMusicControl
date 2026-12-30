@@ -11,7 +11,6 @@
         <SatelliteResourceLanguages>xxx</SatelliteResourceLanguages>
         <AssemblyName>BetterMusicControl</AssemblyName>
         <RootNamespace>BetterMusicControl</RootNamespace>
-        <Version>1.4.2.0</Version>
         <Authors>xiaozi</Authors>
         <Description>FFXIV 游戏内迷你音乐播放器与实时歌词悬浮窗，支持网易云音乐、QQ 音乐、酷狗音乐与 Spotify。</Description>
         <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
@@ -31,6 +30,15 @@
              with pinned SHA-256 verification and multi-source failover. -->
         <EmbedWinRTDependencies Condition="'$(EmbedWinRTDependencies)' == ''">false</EmbedWinRTDependencies>
     </PropertyGroup>
+
+    <!-- Embed exactly the assembly returned by the referenced project, including custom output paths. -->
+    <Target Name="EmbedMusicBackend" AfterTargets="ResolveProjectReferences">
+        <Error Condition="'@(_BackendOutput)' == ''" Text="Backend project produced no output." />
+        <ItemGroup>
+            <EmbeddedResource Include="@(_BackendOutput)" Type="Non-Resx" WithCulture="false"
+                              LogicalName="BetterMusicControl.Embedded.BetterMusicControl.Backend.dll" />
+        </ItemGroup>
+    </Target>
 
     <Target Name="ExcludeDownloadedWinRTDependencies" AfterTargets="ResolveReferences">
         <ItemGroup Condition="'$(EmbedWinRTDependencies)' != 'true'">
@@ -60,13 +68,10 @@
 
     <ItemGroup>
         <ProjectReference Include="..\BetterMusicControl.Backend\BetterMusicControl.Backend.csproj"
+                          OutputItemType="_BackendOutput"
                           ReferenceOutputAssembly="false"
                           Private="false"
                           PrivateAssets="all" />
-        <EmbeddedResource Include="..\BetterMusicControl.Backend\bin\$(Configuration)\net10.0-windows10.0.19041.0\BetterMusicControl.Backend.dll">
-            <LogicalName>BetterMusicControl.Embedded.BetterMusicControl.Backend.dll</LogicalName>
-            <WithCulture>false</WithCulture>
-        </EmbeddedResource>
         <EmbeddedResource Include="images\icons_hd_24.png">
             <LogicalName>BetterMusicControl.Embedded.icons_hd_24.png</LogicalName>
             <WithCulture>false</WithCulture>

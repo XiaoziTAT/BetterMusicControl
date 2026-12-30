@@ -30,6 +30,12 @@ internal static class RegressionCases
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "", Artist = "" }, queue) == -1, "歧义版本不猜测队列位置");
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "" }, queue) == 1, "歌手包含关系不等同于相同歌手");
         check(JsonSerializer.Deserialize<MediaSnapshot>(JsonSerializer.Serialize(snap)) == snap, "播放序号和 ID 完整跨越 JSON 边界");
+        var redacted = DiagnosticSummary.Format(snap with
+        {
+            SongId = "secret-id", OriginalArtist = "secret-singer", Artist = "secret-person", CoverPath = "secret-path",
+            Title = "secret-song", Error = "secret-error", SourceAppUserModelId = "secret-exe", LyricText = "secret-text"
+        }, 0, 0, 0, 0);
+        check(!redacted.Contains("secret"), "复制诊断不包含媒体信息、路径或异常原文");
         var dirty = new PlaylistSnapshot { Items = [null!, new("1", "一", null!)], CurrentIndex = 1 };
         PlaylistNormalization.NormalizePlaylist(dirty);
         check(dirty.Items.Count == 1 && dirty.CurrentIndex == 0 && dirty.Items[0].Artist == "", "清理空歌单项并修正当前索引");

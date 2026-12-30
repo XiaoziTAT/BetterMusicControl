@@ -11,5 +11,6 @@
     <Compile Include="../../BetterMusicControl/Application/PlaylistNormalization.cs" Link="Application/PlaylistNormalization.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Animation/AnimationMath.cs" Link="Windows/AnimationMath.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Layout/OverlayLayout.cs" Link="Windows/OverlayLayout.cs" />
+    <Compile Include="../../BetterMusicControl/Core/DiagnosticSummary.cs" Link="Core/DiagnosticSummary.cs" />
   </ItemGroup>
 </Project>

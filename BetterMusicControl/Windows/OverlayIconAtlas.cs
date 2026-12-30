@@ -53,6 +53,7 @@ internal sealed class OverlayIconAtlas : IDisposable
     private readonly ISharedImmediateTexture atlas96;
     private readonly byte[][]? masterMasks96;
 
+    public int CachedCount => dynamicCache.Count;
     private readonly Dictionary<DynamicIconKey, DynamicIconEntry> dynamicCache = [];
     private readonly HashSet<DynamicIconKey> failedDynamicIcons = [];
     private readonly List<(IDalamudTextureWrap Wrap, long DisposeAtFrame)> deferredDisposals = [];

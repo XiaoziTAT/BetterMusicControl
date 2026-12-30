@@ -13,6 +13,8 @@ internal sealed partial class LyricsProvider
 
     internal sealed record QqResult(string Artist, string CoverUrl, int DurationMs, LyricTrack? Lyrics = null)
     {
+        public MediaOrigin LyricOrigin { get; init; }
+        public long VerifiedSongId { get; init; }
         public static readonly QqResult Empty = new("", "", 0);
 
         public LyricLineState LineAt(TimeSpan position, TimeSpan duration) =>
@@ -118,6 +120,7 @@ internal sealed partial class LyricsProvider
                 Publish(details with
                 {
                     Lyrics = previous.Lyrics,
+                    LyricOrigin = previous.LyricOrigin,
                     CoverUrl = details.CoverUrl.Length > 0 ? details.CoverUrl : previous.CoverUrl,
                 });
             }
@@ -132,7 +135,7 @@ internal sealed partial class LyricsProvider
             {
                 var lrc = await GetQqLrcAsync(track with { Artist = track.Artist.Length == 0 ? artist : track.Artist },
                     details is not null, token).ConfigureAwait(false);
-                if (lrc is not null) Publish(result with { Lyrics = lrc });
+                if (lrc is not null) Publish(result with { Lyrics = lrc, LyricOrigin = MediaOrigin.QqMusic });
             }
 
             if (string.IsNullOrWhiteSpace(artist)) return;
@@ -155,13 +158,13 @@ internal sealed partial class LyricsProvider
                 track.Title, artist, duration, "", token, strict: true).ConfigureAwait(false);
             if (instrumental || kugou is { LineCount: > 0 })
             {
-                Publish(result with { Lyrics = instrumental ? LyricTrack.Empty : kugou });
+                Publish(result with { Lyrics = instrumental ? LyricTrack.Empty : kugou, LyricOrigin = MediaOrigin.Kugou });
                 return;
             }
 
             var fallback = await SearchLyricsByMetadataAsync(track.Title, artist, duration, token, strict: true)
                 .ConfigureAwait(false);
-            if (fallback.Track is { LineCount: > 0 }) Publish(result with { Lyrics = fallback.Track });
+            if (fallback.Track is { LineCount: > 0 }) Publish(result with { Lyrics = fallback.Track, LyricOrigin = MediaOrigin.NetEase });
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
@@ -257,7 +260,7 @@ internal sealed partial class LyricsProvider
         var mid = Text(Field(song, "album"), "mid");
         var cover = mid.Length is > 0 and <= 40 && mid.All(char.IsAsciiLetterOrDigit)
             ? $"https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg" : "";
-        return (new QqResult(artist, cover, ms), false);
+        return (new QqResult(artist, cover, ms) { VerifiedSongId = track.SongId }, false);
     }
 
     private async Task<LyricTrack?> GetQqLrcAsync(QqTrack track, bool verified, CancellationToken token)

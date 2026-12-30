@@ -1,25 +1,18 @@
+[CmdletBinding()]
+param([switch]$LocalTest)
+
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $project = Join-Path $root 'BetterMusicControl\BetterMusicControl.csproj'
-$dist = Join-Path $root 'dist'
+$tests = Join-Path $root 'tests\BetterMusicControl.MediaTests'
 $releaseBin = Join-Path $root 'BetterMusicControl\bin\Release'
-
-if (Test-Path -LiteralPath $dist) {
-    Remove-Item -LiteralPath $dist -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-# Remove stale DalamudPackager output and any leftover WinRT DLLs from prior builds
-# so they can never sneak back into the slim latest.zip package.
 $packagedDir = Join-Path $releaseBin 'BetterMusicControl'
-if (Test-Path -LiteralPath $packagedDir) {
-    Remove-Item -LiteralPath $packagedDir -Recurse -Force
-}
-if (Test-Path -LiteralPath $releaseBin) {
-    Get-ChildItem -LiteralPath $releaseBin -Recurse -File |
-        Where-Object { $_.Name -in @('WinRT.Runtime.dll', 'Microsoft.Windows.SDK.NET.dll') } |
-        Remove-Item -Force
-}
+$version = ([xml](Get-Content -Raw -LiteralPath (Join-Path $root 'Directory.Build.props'))).Project.PropertyGroup.Version
+if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Unexpected plugin version: $version" }
+$destination = if ($LocalTest) { Join-Path $root "LocalTest\BetterMusicControl-$version" } else { Join-Path $root 'dist' }
+# Stage in a new, private directory. Never clear dist or a running local installation.
+$dist = Join-Path $root ("obj\package-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $dist | Out-Null
 
 Write-Host 'Building BetterMusicControl (Release)...'
 # The release job is often run inside a game-plugin environment without
@@ -79,6 +72,7 @@ try {
     }
 
     $forbiddenEntries = @(
+        'BetterMusicControl.Backend.dll',
         'WinRT.Runtime.dll',
         'Microsoft.Windows.SDK.NET.dll'
     )
@@ -89,6 +83,10 @@ try {
 } finally {
     $verifyArchive.Dispose()
 }
+
+Write-Host 'Running offline regression tests and verifying the packaged backend...'
+& dotnet run --project $tests -c Release -p:NuGetAudit=false -- --package $outZip --smoke
+if ($LASTEXITCODE -ne 0) { throw "Offline checks failed (exit $LASTEXITCODE)." }
 
 # Build the companion winrt-deps.zip bundle for the GitHub deps-winrt backup release
 # and cross-check exact byte sizes & SHA-256 digests against EmbeddedDependencies.cs.
@@ -159,7 +157,24 @@ $depsHash = (Get-FileHash -LiteralPath $depsZip -Algorithm SHA256).Hash.ToLowerI
 [IO.File]::WriteAllText((Join-Path $dist 'latest.zip.sha256'), "$latestHash  latest.zip`n", $utf8NoBom)
 [IO.File]::WriteAllText((Join-Path $dist 'winrt-deps.zip.sha256'), "$depsHash  winrt-deps.zip`n", $utf8NoBom)
 
-Get-ChildItem -LiteralPath $dist | Select-Object Name, Length | Format-Table -AutoSize
+$ready = Join-Path $dist 'verified'
+New-Item -ItemType Directory -Path $ready | Out-Null
+if ($LocalTest) {
+    Expand-Archive -LiteralPath $outZip -DestinationPath $ready
+    $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $ready 'BetterMusicControl.json') | ConvertFrom-Json
+    if ($manifest.AssemblyVersion -ne $version) { throw 'Local manifest and build version differ.' }
+    $localDll = Join-Path $ready 'BetterMusicControl.dll'
+    if ((Get-FileHash $localDll).Hash -ne (Get-FileHash (Join-Path $releaseBin 'BetterMusicControl.dll')).Hash) {
+        throw 'Packager reused a stale plugin assembly.'
+    }
+}
+foreach ($name in @('latest.zip', 'winrt-deps.zip', 'latest.zip.sha256', 'winrt-deps.zip.sha256')) {
+    Copy-Item -LiteralPath (Join-Path $dist $name) -Destination $ready
+}
+New-Item -ItemType Directory -Force -Path $destination | Out-Null
+foreach ($item in Get-ChildItem -LiteralPath $ready) {
+    Copy-Item -LiteralPath $item.FullName -Destination $destination -Recurse -Force
+}
+Write-Host "Verified BetterMusicControl $version at $destination"
 Write-Host "latest.zip SHA-256:     $latestHash"
 Write-Host "winrt-deps.zip SHA-256: $depsHash"
-Write-Host "Plugin release package ready at $outZip"

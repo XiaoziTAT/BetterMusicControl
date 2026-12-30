@@ -1037,7 +1037,7 @@ internal sealed class MediaSessionController : IDisposable
             }
         }
 
-        var (coverPath, blurredPath, accent) = await covers.ResolveAsync(options, properties, resolved, revision, token);
+        var (coverPath, blurredPath, accent, coverOrigin, coverHit) = await covers.ResolveAsync(options, properties, resolved, revision, token);
 
         var previousCoverPath = Volatile.Read(ref state.Snapshot).CoverPath;
         token.ThrowIfCancellationRequested();
@@ -1076,6 +1076,9 @@ internal sealed class MediaSessionController : IDisposable
             Position = finalPosition,
             Duration = effectiveTimeline.Duration,
             PositionSampledAtTick = Environment.TickCount64,
+            CoverOrigin = coverOrigin,
+            CoverCacheHit = coverHit,
+            LyricOrigin = qqResult?.LyricOrigin ?? (lyricSongId.Length > 0 ? MediaOrigin.NetEase : MediaOrigin.MetadataSearch),
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,
@@ -1189,6 +1192,8 @@ internal sealed class MediaSessionController : IDisposable
             VolumePercent = volumeState?.Percent ?? 0f,
             IsMuted = volumeState?.IsMuted ?? false,
             PlaybackMode = playbackMode,
+            CoverOrigin = sameTrack ? prev.CoverOrigin : MediaOrigin.Unknown,
+            CoverCacheHit = coverPath.Length > 0,
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,
@@ -1388,6 +1393,8 @@ internal sealed class MediaSessionController : IDisposable
             Position = position,
             Duration = duration,
             PositionSampledAtTick = Environment.TickCount64,
+            CoverOrigin = coverPath.Length > 0 ? MediaOrigin.Kugou : MediaOrigin.Unknown,
+            LyricOrigin = MediaOrigin.MetadataSearch,
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,

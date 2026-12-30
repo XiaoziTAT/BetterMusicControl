@@ -2,6 +2,8 @@ using System.Numerics;
 
 namespace BetterMusicControl.Core;
 
+public enum MediaOrigin { Unknown, Smtc, NetEase, QqMusic, Kugou, MetadataSearch }
+
 /// <summary>An immutable snapshot read by the ImGui thread.</summary>
 public sealed record MediaSnapshot
 {
@@ -23,6 +25,9 @@ public sealed record MediaSnapshot
     public TimeSpan Position { get; init; }
     public TimeSpan Duration { get; init; }
     public long PositionSampledAtTick { get; init; }
+    public MediaOrigin CoverOrigin { get; init; }
+    public MediaOrigin LyricOrigin { get; init; }
+    public bool CoverCacheHit { get; init; }
     public string CoverPath { get; init; } = string.Empty;
     public string BlurredCoverPath { get; init; } = string.Empty;
     public Vector4 CoverAccent { get; init; }

@@ -8,6 +8,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
     private long nextNetEaseCoverCheck;
     private string netEaseCoverUrl = string.Empty;
     private string cachedCoverTrackKey = string.Empty;
+    private MediaOrigin cachedOrigin;
     private string cachedCoverPath = string.Empty;
     private string cachedBlurredPath = string.Empty;
     private long cachedCoverExistsCheckedTick;
@@ -26,7 +27,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
         prevTrackCoverForSettle = netEaseCoverUrl = string.Empty;
     }
 
-    public async Task<(string Path, string Blurred, System.Numerics.Vector4 Accent)> ResolveAsync(
+    public async Task<(string Path, string Blurred, System.Numerics.Vector4 Accent, MediaOrigin Origin, bool CacheHit)> ResolveAsync(
         MediaRefreshOptions options, GlobalSystemMediaTransportControlsSessionMediaProperties properties,
         ResolvedTrack resolved, int revision, CancellationToken token)
     {
@@ -35,6 +36,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
         var isQqMusic = resolved.QqResult is not null;
         var qqResult = resolved.QqResult;
         var netEaseUrl = resolved.NetEaseCover;
+        var origin = MediaOrigin.Unknown;
         string coverPath;
         System.Numerics.Vector4 accent;
         string blurredPath;
@@ -76,6 +78,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
         if (cachedCoverValid)
         {
             coverPath = cachedCoverPath;
+            origin = cachedOrigin;
             if (options.NeedsAccent && cachedCoverAccent.W <= 0.01f)
             {
                 cachedCoverAccent = artwork.GetAccent(coverPath, MediaTheme.CoverFallback);
@@ -107,12 +110,17 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
                 // The thumbnail may still represent the previous song even after
                 // SMTC announces the new title. Prefer the current queue album.
                 var path = NativePlaylistCoverCache.ResolveUrl(netEaseUrl, artwork.CacheDirectory);
-                if (File.Exists(path) && CoverImageProcessor.CanDecode(path)) coverPath = path;
+                if (File.Exists(path) && CoverImageProcessor.CanDecode(path))
+                {
+                    coverPath = path;
+                    origin = MediaOrigin.NetEase;
+                }
                 nextNetEaseCoverCheck = coverNowTicks + (coverPath.Length > 0 ? 30_000 : path.Length > 0 ? 500 : 10_000);
             }
             if (options.NeedsCover && coverPath.Length == 0)
             {
                 coverPath = await artwork.GetCoverAsync(properties, token, validateImage: isQqMusic || isNetEase);
+                if (coverPath.Length > 0) origin = MediaOrigin.Smtc;
                 if (isNetEase && netEaseUrl.Length == 0) nextNetEaseCoverCheck = coverNowTicks + 5000;
             }
             var usingQqFallback = false;
@@ -130,6 +138,9 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
                     if (CoverImageProcessor.CanDecode(fallback))
                     {
                         coverPath = fallback;
+                        origin = Uri.TryCreate(qqResult.CoverUrl, UriKind.Absolute, out var uri) &&
+                            uri.Host.EndsWith(".kugou.com", StringComparison.OrdinalIgnoreCase)
+                            ? MediaOrigin.Kugou : MediaOrigin.QqMusic;
                         usingQqFallback = true;
                     }
                     else
@@ -147,6 +158,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
                 if (!string.IsNullOrEmpty(nativeCover) && File.Exists(nativeCover))
                 {
                     coverPath = nativeCover;
+                    origin = MediaOrigin.Kugou;
                 }
             }
             accent = options.NeedsAccent
@@ -166,6 +178,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
 
                 cachedCoverTrackKey = externalTrackKey;
                 cachedCoverPath = coverPath;
+                cachedOrigin = origin;
                 cachedCoverAccent = accent;
                 cachedBlurredPath = blurredPath;
                 cachedCoverExistsCheckedTick = Environment.TickCount64;
@@ -179,6 +192,6 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
                 cachedCoverAccent = default;
             }
         }
-        return (coverPath, blurredPath, accent);
+        return (coverPath, blurredPath, accent, origin, cachedCoverValid);
     }
 }

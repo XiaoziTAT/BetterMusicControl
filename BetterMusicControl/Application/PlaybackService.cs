@@ -1,9 +1,12 @@
+using System.Diagnostics;
 using BetterMusicControl.Core;
 
 namespace BetterMusicControl;
 
 internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
 {
+    private long lastRefreshUs;
+    public long RefreshMicroseconds => Volatile.Read(ref lastRefreshUs);
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
     private long playPauseFeedbackUntil;
@@ -75,7 +78,9 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
                 return;
             }
 
+            var start = Stopwatch.GetTimestamp();
             var snapshot = await client.RefreshAsync(options, token).ConfigureAwait(false);
+            Volatile.Write(ref lastRefreshUs, (long)Stopwatch.GetElapsedTime(start).TotalMicroseconds);
             token.ThrowIfCancellationRequested();
             if (host.IsDisposed() || expectedGeneration != Volatile.Read(ref generation)) return;
             if (Environment.TickCount64 < Volatile.Read(ref playPauseFeedbackUntil))
