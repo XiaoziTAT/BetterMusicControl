@@ -164,3 +164,22 @@ public static class MediaSessionSelection
         return -1;
     }
 }
+
+
+public static class PlayerSources
+{
+    public static bool IsNetEaseSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && (sourceAppUserModelId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
+            || sourceAppUserModelId.Contains("netease", StringComparison.OrdinalIgnoreCase)
+            || sourceAppUserModelId.Contains("网易云", StringComparison.Ordinal));
+
+    public static bool IsQqMusicSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && (sourceAppUserModelId.Contains("qqmusic", StringComparison.OrdinalIgnoreCase)
+            || sourceAppUserModelId.Contains("tencent.qqmusic", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsKugouSource(string? sourceAppUserModelId) =>
+        !string.IsNullOrEmpty(sourceAppUserModelId)
+        && sourceAppUserModelId.Contains("kugou", StringComparison.OrdinalIgnoreCase);
+}

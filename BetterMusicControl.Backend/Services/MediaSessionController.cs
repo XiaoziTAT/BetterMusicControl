@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.Text.Json;
 using BetterMusicControl.Core;
+using static BetterMusicControl.Core.PlayerSources;
 using Windows.Media;
 using Windows.Media.Control;
 
@@ -29,13 +29,10 @@ internal sealed class MediaSessionController : IDisposable
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly SemaphoreSlim nativeStepGate = new(1, 1);
     private readonly CancellationTokenSource disposeCts = new();
-    private readonly object historyGate = new();
+    private readonly SessionHistory history;
     private readonly object netEaseQueueCacheGate = new();
     private readonly object timelineStateGate = new();
-    private readonly List<PlaylistItem> sessionHistory = [];
-    private readonly string historyFilePath;
-    private string sessionHistorySource = string.Empty;
-    private int sessionHistoryIndex = -1;
+
     private GlobalSystemMediaTransportControlsSessionManager? manager;
     private GlobalSystemMediaTransportControlsSession? session;
     private GlobalSystemMediaTransportControlsSession? subscribedSession;
@@ -68,22 +65,13 @@ internal sealed class MediaSessionController : IDisposable
     private bool smtcObservedPausedOnTrack;
     private DateTimeOffset smtcPausedLastUpdatedTime;
     private DateTimeOffset smtcLastResumeUtc;
-    private string netEaseLookupKey = string.Empty;
-    private PlaylistItem? netEaseRecording;
-    private long nextQueueRetryTick;
+    private readonly NetEaseRecordingResolver netEase;
+    private readonly TrackResolver tracks;
     private int mediaRevision;
-    private int lastCoverRevision;
-    private long nextNetEaseCoverCheck;
-    private string netEaseCoverUrl = string.Empty;
+    private readonly ArtworkResolver covers;
     private string pendingPlaybackMode = string.Empty;
     private long pendingPlaybackModeUntilTicks;
-    private string cachedCoverTrackKey = string.Empty;
-    private string cachedCoverPath = string.Empty;
-    private string cachedBlurredPath = string.Empty;
-    private long cachedCoverExistsCheckedTick;
-    private long cachedBlurredExistsCheckedTick;
-    private System.Numerics.Vector4 cachedCoverAccent;
-    private long coverTrackSettleUntilTicks;
+
     private PlaylistSnapshot? cachedNetEaseQueue;
     private long cachedNetEaseQueueAtTicks;
     private string lastLoadedNetEasePlaylistId = string.Empty;
@@ -92,11 +80,13 @@ internal sealed class MediaSessionController : IDisposable
     public MediaSessionController(ArtworkCache artwork)
     {
         this.artwork = artwork;
+        covers = new(artwork, lyrics);
+        netEase = new(queueReader, lyrics);
         userPlaylistsReader = new NetEaseUserPlaylistsReader(artwork.CacheDirectory);
         qqQueueReader = new QqMusicQueueReader(artwork.CacheDirectory);
         kugouQueueReader = new KugouQueueReader(artwork.CacheDirectory);
-        historyFilePath = Path.Combine(artwork.CacheDirectory, "session-history.json");
-        LoadSessionHistory();
+        tracks = new(netEase, kugouQueueReader, lyrics);
+        history = new(artwork.CacheDirectory);
         playbackLog.Initialize();
     }
 
@@ -948,21 +938,7 @@ internal sealed class MediaSessionController : IDisposable
             }
         }
 
-        lock (historyGate)
-        {
-            if (sessionHistory.Count == 0
-                || !string.Equals(sessionHistorySource, snap.SourceAppUserModelId, StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-
-            return new PlaylistSnapshot
-            {
-                PlaylistName = $"{snap.SourceDisplayName} 播放记录",
-                Items = sessionHistory.ToList(),
-                CurrentIndex = Math.Clamp(sessionHistoryIndex, -1, sessionHistory.Count - 1),
-            };
-        }
+        return history.GetPlaylist(snap);
     }
 
     private int disposed;
@@ -1249,9 +1225,7 @@ internal sealed class MediaSessionController : IDisposable
     }
 
     private Action? onSessionChanged;
-    private string cachedDisplayArtistKey = string.Empty;
-    private string cachedDisplayArtistValue = string.Empty;
-    private string prevTrackCoverForSettle = string.Empty;
+
     private long nextEmptyManagerResetTick;
     private long nextNetEaseDiagCheckTick;
     private bool cachedNetEaseRunningDiag;
@@ -1587,192 +1561,6 @@ internal sealed class MediaSessionController : IDisposable
         }
     }
 
-    private PlaylistItem? ResolveNetEaseRecording(string title, string artist, string album, int durationMs, int revision, string id)
-    {
-        var key = $"{title}\u001f{artist}\u001f{album}\u001f{durationMs}\u001f{id}\u001f{revision}";
-        var now = Environment.TickCount64;
-        if (key != netEaseLookupKey || now >= nextQueueRetryTick)
-        {
-            netEaseLookupKey = key;
-            var queue = queueReader.TryRead(null, null);
-            netEaseRecording = queue is null ? null : NetEaseQueueReader.ResolveRecording(
-                queue.Items, title, artist, album, durationMs, id);
-            // Queue saves can lag the ID change. Never keep the previous assignment.
-            nextQueueRetryTick = now + (netEaseRecording is null ? 2500 : 30000);
-        }
-
-        var candidateId = netEaseRecording?.Id ?? string.Empty;
-        if (candidateId.Length == 0 && id.Length > 0)
-        {
-            var existingDetail = lyrics.GetNetEaseDetail(id);
-            if (existingDetail is not null && NetEaseQueueReader.MatchesTrack(existingDetail, title, artist))
-                candidateId = id;
-            else
-                lyrics.RequestBySongId(id, title, artist);
-        }
-        if (candidateId.Length == 0 || !candidateId.All(char.IsAsciiDigit)) return netEaseRecording;
-        lyrics.RequestBySongId(candidateId, title, artist);
-        if (netEaseRecording is { CoverUrl.Length: > 0 }) return netEaseRecording;
-        var detail = lyrics.GetNetEaseDetail(candidateId);
-        return detail is not null && NetEaseQueueReader.MatchesTrack(detail, title, artist) ? detail : netEaseRecording;
-    }
-
-    private string ResolveDisplayArtist(
-        string sourceId,
-        string title,
-        string smtcArtist,
-        string smtcAlbumArtist,
-        LyricsProvider.QqResult? qqResult,
-        KugouNativeSnapshot? kugouSnapshot)
-    {
-        if (IsQqMusicSource(sourceId))
-        {
-            return TrackMatching.DisplayArtist(smtcArtist, qqResult?.Artist, smtcAlbumArtist, recordingConfirmed: true);
-        }
-
-        var best = smtcArtist.Trim();
-        if (IsEnrichedArtist(smtcAlbumArtist, best))
-        {
-            best = smtcAlbumArtist.Trim();
-        }
-
-        if (IsKugouSource(sourceId) && kugouSnapshot is { } kugouRead)
-        {
-            if (kugouRead.MixSongId > 0)
-            {
-                var artistCacheKey = $"kg|{sourceId}|{kugouRead.MixSongId}|{title}|{smtcArtist}";
-                string? queueArtist;
-                if (string.Equals(artistCacheKey, cachedDisplayArtistKey, StringComparison.Ordinal))
-                {
-                    queueArtist = cachedDisplayArtistValue;
-                }
-                else
-                {
-                    queueArtist = string.Empty;
-                    var queue = kugouQueueReader.TryRead(kugouRead.MixSongId, title, smtcArtist);
-                    if (queue is not null
-                        && queue.CurrentIndex >= 0
-                        && queue.CurrentIndex < queue.Items.Count)
-                    {
-                        queueArtist = queue.Items[queue.CurrentIndex].Artist ?? string.Empty;
-                    }
-
-                    cachedDisplayArtistKey = artistCacheKey;
-                    cachedDisplayArtistValue = queueArtist;
-                }
-
-                if (!string.IsNullOrWhiteSpace(queueArtist)
-                    && (queueArtist.Trim().Length > best.Length || IsEnrichedArtist(queueArtist, best)))
-                {
-                    best = queueArtist.Trim();
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(kugouRead.Caption))
-            {
-                var caption = kugouRead.Caption.Trim();
-                var sep = caption.IndexOf(" - ", StringComparison.Ordinal);
-                if (sep > 0 && sep < caption.Length - 3)
-                {
-                    var captionArtist = caption[..sep].Trim();
-                    var captionTitle = caption[(sep + 3)..].Trim();
-                    if (string.Equals(captionTitle, title.Trim(), StringComparison.OrdinalIgnoreCase)
-                        && IsEnrichedArtist(captionArtist, best))
-                    {
-                        best = captionArtist;
-                    }
-                }
-            }
-        }
-
-        if (lyrics.TryGetFullArtist(title, smtcArtist, out var apiFullArtist)
-            && IsEnrichedArtist(apiFullArtist, best))
-        {
-            best = apiFullArtist.Trim();
-        }
-
-        return best;
-    }
-
-    private static bool IsEnrichedArtist(string? candidate, string? current)
-    {
-        var cand = candidate?.Trim() ?? string.Empty;
-        var curr = current?.Trim() ?? string.Empty;
-        if (cand.Length == 0 || cand.Length <= curr.Length)
-        {
-            return false;
-        }
-
-        if (curr.Length == 0)
-        {
-            return true;
-        }
-
-        if (cand.Contains(curr, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        var firstCurr = curr.Split(['/', '&', ',', '、', ';', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .FirstOrDefault();
-        return !string.IsNullOrWhiteSpace(firstCurr)
-            && firstCurr.Length >= 2
-            && cand.Contains(firstCurr, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsNetEaseSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && (sourceAppUserModelId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
-            || sourceAppUserModelId.Contains("netease", StringComparison.OrdinalIgnoreCase)
-            || sourceAppUserModelId.Contains("网易云", StringComparison.Ordinal));
-
-    private static bool IsQqMusicSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && (sourceAppUserModelId.Contains("qqmusic", StringComparison.OrdinalIgnoreCase)
-            || sourceAppUserModelId.Contains("tencent.qqmusic", StringComparison.OrdinalIgnoreCase));
-
-    private static bool IsKugouSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && sourceAppUserModelId.Contains("kugou", StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// KuGou's song-object caption is "artist - title". Prefer SMTC's split
-    /// metadata when present, and only use the caption to fill in whichever
-    /// piece SMTC did not provide.
-    /// </summary>
-    private static void FillMetadataFromKugouCaption(string caption, ref string title, ref string artist)
-    {
-        var captionText = caption.Trim();
-        var separator = captionText.IndexOf(" - ", StringComparison.Ordinal);
-        if (separator <= 0 || separator >= captionText.Length - 3)
-        {
-            return;
-        }
-
-        var captionArtist = captionText[..separator].Trim();
-        var captionTitle = captionText[(separator + 3)..].Trim();
-        if (captionArtist.Length == 0 || captionTitle.Length == 0)
-        {
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(artist))
-        {
-            artist = captionArtist;
-            title = captionTitle;
-        }
-        else if (string.IsNullOrWhiteSpace(title)
-                 && string.Equals(artist.Trim(), captionArtist, StringComparison.OrdinalIgnoreCase))
-        {
-            title = captionTitle;
-        }
-        else if (string.IsNullOrWhiteSpace(artist)
-                 && string.Equals(title.Trim(), captionTitle, StringComparison.OrdinalIgnoreCase))
-        {
-            artist = captionArtist;
-        }
-    }
-
     private async Task<bool> SetVolumeOnWinRtThreadAsync(float volumePercent)
     {
         if (!await WaitGateForCommandAsync())
@@ -1844,16 +1632,7 @@ internal sealed class MediaSessionController : IDisposable
                     return false;
                 }
 
-                int delta;
-                lock (historyGate)
-                {
-                    if (targetIndex < 0 || targetIndex >= sessionHistory.Count)
-                    {
-                        return false;
-                    }
-
-                    delta = targetIndex - sessionHistoryIndex;
-                }
+                if (!history.TryGetDelta(targetIndex, out var delta)) return false;
 
                 if (delta == 0)
                 {
@@ -3108,7 +2887,7 @@ internal sealed class MediaSessionController : IDisposable
 
         if (kugouSnapshot is { Caption.Length: > 0 } kugouMetadata)
         {
-            FillMetadataFromKugouCaption(kugouMetadata.Caption, ref title, ref artist);
+            KugouMetadata.FillFromCaption(kugouMetadata.Caption, ref title, ref artist);
         }
 
         var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
@@ -3176,72 +2955,13 @@ internal sealed class MediaSessionController : IDisposable
 
         var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, rawTimelinePos);
 
-        LyricsProvider.QqResult? qqResult = null;
-        if (isQqMusic)
-        {
-            var songId = qqNativeSnapshot is { SongId: > 0 } qq ? qq.SongId : 0;
-            var lookupArtist = songId == 0 && artist.Length == 0 ? properties.AlbumArtist?.Trim() ?? string.Empty : artist;
-            var track = new LyricsProvider.QqTrack(
-                songId, title.Trim(), lookupArtist, properties.AlbumTitle?.Trim() ?? string.Empty,
-                (int)Math.Clamp(Math.Round(timelineProjection.Duration.TotalSeconds), 0, int.MaxValue));
-            qqResult = lyrics.RequestQq(track);
-            externalTrackKey += $"\u001f{track.SongId}\u001f{track.Artist}\u001f{track.Album}";
-        }
-        else
-        {
-            lyrics.StopQq();
-        }
-
-        var trackedId = isNetEase ? playbackLog.TrackedSongId : string.Empty;
-        var recording = isNetEase
-            ? ResolveNetEaseRecording(title, artist, properties.AlbumTitle?.Trim() ?? string.Empty,
-                (int)Math.Clamp(timelineProjection.Duration.TotalMilliseconds, 0, int.MaxValue), revision, trackedId)
-            : null;
-        var lyricSongId = recording is not null && recording.Id.All(char.IsAsciiDigit) ? recording.Id : string.Empty;
-        if (isNetEase)
-        {
-            externalTrackKey += $"\u001f{lyricSongId}\u001f{properties.AlbumTitle}\u001f{trackedId}";
-        }
-        else
-        {
-            netEaseLookupKey = string.Empty;
-            netEaseRecording = null;
-        }
-
-        var displayArtist = isNetEase
-            ? TrackMatching.DisplayArtist(artist, recording?.Artist, properties.AlbumArtist, recordingConfirmed: true)
-            : ResolveDisplayArtist(sourceId, title, artist, properties.AlbumArtist ?? string.Empty, qqResult, kugouSnapshot);
-
-        KugouTrackMetadata kugouTrackMeta = default;
-        var hasKugouTrackMeta = isKugou
-            && kugouQueueReader.TryReadTrackMetadata(kugouSnapshot?.MixSongId, title, displayArtist, out kugouTrackMeta);
-        if (hasKugouTrackMeta && IsEnrichedArtist(kugouTrackMeta.Artist, displayArtist))
-        {
-            displayArtist = kugouTrackMeta.Artist;
-        }
-
-        var knownDurationForLyrics = kugouSnapshot is { DurationMilliseconds: > 0 } kgDur
-            ? kgDur.Duration
-            : hasKugouTrackMeta && kugouTrackMeta.DurationMilliseconds > 0
-                ? TimeSpan.FromMilliseconds(kugouTrackMeta.DurationMilliseconds)
-                : timelineProjection.Duration;
-
-        var awaitingDetail = trackedId.Length > 0 && lyricSongId.Length == 0;
-        if (lyricSongId.Length == 0 && !isQqMusic && !awaitingDetail)
-        {
-            lyrics.Request(
-                title,
-                artist,
-                knownDuration: knownDurationForLyrics,
-                preferKugou: isKugou,
-                kugouFileHash: hasKugouTrackMeta ? kugouTrackMeta.FileHash : null,
-                isConfirmedInstrumental: hasKugouTrackMeta && kugouTrackMeta.IsInstrumental);
-        }
-
-        var songIdForSnapshot = isNetEase ? lyricSongId
-            : isQqMusic && qqNativeSnapshot is { SongId: > 0 } qqSong ? qqSong.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            : kugouSnapshot is { MixSongId: > 0 } kgSong ? kgSong.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            : string.Empty;
+        var resolved = tracks.Resolve(sourceId, title, artist, properties.AlbumTitle, properties.AlbumArtist,
+            timelineProjection.Duration, revision, isNetEase ? playbackLog.TrackedSongId : "", qqNativeSnapshot, kugouSnapshot);
+        var songIdForSnapshot = resolved.SongId;
+        var lyricSongId = resolved.NetEaseLyricId;
+        var displayArtist = resolved.DisplayArtist;
+        var qqResult = resolved.QqResult;
+        var awaitingDetail = resolved.AwaitingDetail;
         var playbackSequence = identity.Observe(sourceId, songIdForSnapshot, title, artist, properties.AlbumTitle ?? "",
             isNetEase && externalEvents.Start is { } start && start.SongId == songIdForSnapshot);
         var effectiveTimeline = ResolveEffectiveTimeline(
@@ -3305,7 +3025,7 @@ internal sealed class MediaSessionController : IDisposable
         // and other SMTC players can also open the playlist panel and jump back.
         if (!IsNetEaseSource(sourceId) && !string.IsNullOrWhiteSpace(title))
         {
-            RecordSessionHistory(sourceId, title, displayArtist);
+            history.Record(sourceId, title, displayArtist);
         }
 
         var volumeState = audioVolume.GetVolume(sourceId);
@@ -3348,152 +3068,7 @@ internal sealed class MediaSessionController : IDisposable
             }
         }
 
-        string coverPath;
-        System.Numerics.Vector4 accent;
-        string blurredPath;
-        var netEaseUrl = recording?.CoverUrl ?? string.Empty;
-        var coverTrackChanged = !string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal);
-        if (isNetEase && (revision != lastCoverRevision || netEaseCoverUrl != netEaseUrl))
-        {
-            coverTrackChanged = true;
-        }
-        if (coverTrackChanged)
-        {
-            // Remember previous cover so if the new thumbnail already has a distinct
-            // content hash we can finish settling immediately instead of re-reading for 2s.
-            prevTrackCoverForSettle = cachedCoverPath;
-            coverTrackSettleUntilTicks = Environment.TickCount64 + 2000;
-            lastCoverRevision = revision;
-            netEaseCoverUrl = netEaseUrl;
-            nextNetEaseCoverCheck = 0;
-        }
-
-        var coverNowTicks = Environment.TickCount64;
-        var cachedCoverValid = false;
-        if (options.NeedsCover
-            && (!isNetEase || coverNowTicks < nextNetEaseCoverCheck)
-            && !coverTrackChanged
-            && coverNowTicks >= coverTrackSettleUntilTicks
-            && cachedCoverPath.Length > 0)
-        {
-            if (coverNowTicks - cachedCoverExistsCheckedTick < 5_000)
-            {
-                cachedCoverValid = true;
-            }
-            else if (File.Exists(cachedCoverPath))
-            {
-                cachedCoverExistsCheckedTick = coverNowTicks;
-                cachedCoverValid = true;
-            }
-        }
-
-        if (cachedCoverValid)
-        {
-            coverPath = cachedCoverPath;
-            if (options.NeedsAccent && cachedCoverAccent.W <= 0.01f)
-            {
-                cachedCoverAccent = artwork.GetAccent(coverPath, MediaTheme.CoverFallback);
-            }
-
-            accent = options.NeedsAccent ? cachedCoverAccent : default;
-            if (options.NeedsBackdrop)
-            {
-                var blurredValid = cachedBlurredPath.Length > 0
-                    && (coverNowTicks - cachedBlurredExistsCheckedTick < 5_000 || File.Exists(cachedBlurredPath));
-                if (!blurredValid)
-                {
-                    cachedBlurredPath = artwork.GetBlurredBackdrop(coverPath);
-                }
-
-                if (cachedBlurredPath.Length > 0)
-                {
-                    cachedBlurredExistsCheckedTick = coverNowTicks;
-                }
-            }
-
-            blurredPath = options.NeedsBackdrop ? cachedBlurredPath : string.Empty;
-        }
-        else
-        {
-            coverPath = string.Empty;
-            if (options.NeedsCover && isNetEase && netEaseUrl.Length > 0)
-            {
-                // The thumbnail may still represent the previous song even after
-                // SMTC announces the new title. Prefer the current queue album.
-                var path = NativePlaylistCoverCache.ResolveUrl(netEaseUrl, artwork.CacheDirectory);
-                if (File.Exists(path) && CoverImageProcessor.CanDecode(path)) coverPath = path;
-                nextNetEaseCoverCheck = coverNowTicks + (coverPath.Length > 0 ? 30_000 : path.Length > 0 ? 500 : 10_000);
-            }
-            if (options.NeedsCover && coverPath.Length == 0)
-            {
-                coverPath = await artwork.GetCoverAsync(properties, token, validateImage: isQqMusic || isNetEase);
-                if (isNetEase && netEaseUrl.Length == 0) nextNetEaseCoverCheck = coverNowTicks + 5000;
-            }
-            var usingQqFallback = false;
-            if (options.NeedsCover && coverPath.Length == 0 && qqResult is { CoverUrl.Length: > 0 })
-            {
-                var fallback = NativePlaylistCoverCache.ResolveUrl(qqResult.CoverUrl, artwork.CacheDirectory);
-                if (fallback.Length == 0)
-                {
-                    // An empty path denotes a failed download. A non-existent
-                    // file with a path is still being fetched by the cache.
-                    lyrics.ReportQqCoverFailure(qqResult.CoverUrl);
-                }
-                else if (File.Exists(fallback))
-                {
-                    if (CoverImageProcessor.CanDecode(fallback))
-                    {
-                        coverPath = fallback;
-                        usingQqFallback = true;
-                    }
-                    else
-                    {
-                        lyrics.ReportQqCoverFailure(qqResult.CoverUrl);
-                    }
-                }
-            }
-
-            if (options.NeedsCover
-                && coverPath.Length == 0
-                && hasKugouTrackMeta
-                && !string.IsNullOrWhiteSpace(kugouTrackMeta.AlbumCoverUrl))
-            {
-                var nativeCover = NativePlaylistCoverCache.ResolveUrl(kugouTrackMeta.AlbumCoverUrl, artwork.CacheDirectory);
-                if (!string.IsNullOrEmpty(nativeCover) && File.Exists(nativeCover))
-                {
-                    coverPath = nativeCover;
-                }
-            }
-            accent = options.NeedsAccent
-                ? artwork.GetAccent(coverPath, MediaTheme.CoverFallback)
-                : default;
-            blurredPath = options.NeedsBackdrop && coverPath.Length > 0
-                ? artwork.GetBlurredBackdrop(coverPath)
-                : string.Empty;
-            if (coverPath.Length > 0)
-            {
-                if (!usingQqFallback && !string.Equals(coverPath, prevTrackCoverForSettle, StringComparison.OrdinalIgnoreCase))
-                {
-                    // Distinct thumbnail hash already received — end settle window early!
-                    coverTrackSettleUntilTicks = 0;
-                    prevTrackCoverForSettle = string.Empty;
-                }
-
-                cachedCoverTrackKey = externalTrackKey;
-                cachedCoverPath = coverPath;
-                cachedCoverAccent = accent;
-                cachedBlurredPath = blurredPath;
-                cachedCoverExistsCheckedTick = Environment.TickCount64;
-                cachedBlurredExistsCheckedTick = blurredPath.Length > 0 ? cachedCoverExistsCheckedTick : 0;
-            }
-            else if (!string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal))
-            {
-                cachedCoverTrackKey = string.Empty;
-                cachedCoverPath = string.Empty;
-                cachedBlurredPath = string.Empty;
-                cachedCoverAccent = default;
-            }
-        }
+        var (coverPath, blurredPath, accent) = await covers.ResolveAsync(options, properties, resolved, revision, token);
 
         var previousCoverPath = Volatile.Read(ref current).CoverPath;
         token.ThrowIfCancellationRequested();
@@ -3631,7 +3206,7 @@ internal sealed class MediaSessionController : IDisposable
 
         var prev = Volatile.Read(ref current);
         var sameTrack = IsNetEaseSource(prev.SourceAppUserModelId) && prev.Title == title && prev.Artist == artist
-            && standbyItem?.Id == netEaseRecording?.Id;
+            && standbyItem?.Id == netEase.CachedId;
         var coverPath = sameTrack ? prev.CoverPath : string.Empty;
         var blurredPath = sameTrack ? prev.BlurredCoverPath : string.Empty;
         var accent = sameTrack ? prev.CoverAccent : default;
@@ -3690,12 +3265,8 @@ internal sealed class MediaSessionController : IDisposable
         smtcObservedPausedOnTrack = false;
         smtcPausedLastUpdatedTime = default;
         smtcLastResumeUtc = default;
-        netEaseLookupKey = string.Empty;
-        netEaseRecording = null;
-        cachedCoverTrackKey = string.Empty;
-        cachedCoverPath = string.Empty;
-        cachedBlurredPath = string.Empty;
-        cachedCoverAccent = default;
+        netEase.Reset();
+        covers.Reset();
     }
 
     private bool TryRefreshNativeKugouSession(MediaRefreshOptions options, CancellationToken token, long refreshTimelineEpoch)
@@ -3722,7 +3293,7 @@ internal sealed class MediaSessionController : IDisposable
         var artist = string.Empty;
         if (hasLive && !string.IsNullOrWhiteSpace(liveSnapshot.Caption))
         {
-            FillMetadataFromKugouCaption(liveSnapshot.Caption, ref title, ref artist);
+            KugouMetadata.FillFromCaption(liveSnapshot.Caption, ref title, ref artist);
         }
 
         if (string.IsNullOrWhiteSpace(title) && hasRestored)
@@ -3749,14 +3320,14 @@ internal sealed class MediaSessionController : IDisposable
             title = "酷狗音乐";
         }
 
-        var displayArtist = ResolveDisplayArtist(
+        var displayArtist = tracks.ResolveDisplayArtist(
             sourceId,
             title,
             artist,
             string.Empty,
             qqResult: null,
             kugouSnapshot: hasLive ? liveSnapshot : null);
-        if (hasTrackMeta && IsEnrichedArtist(trackMeta.Artist, displayArtist))
+        if (hasTrackMeta && TrackResolver.IsEnrichedArtist(trackMeta.Artist, displayArtist))
         {
             displayArtist = trackMeta.Artist;
         }
@@ -3809,8 +3380,7 @@ internal sealed class MediaSessionController : IDisposable
         timelineMinSeekTicks = 0;
         timelineMaxSeekTicks = timelineEndTicks;
 
-        netEaseLookupKey = string.Empty;
-        netEaseRecording = null;
+        netEase.Reset();
 
         var fileHash = hasTrackMeta && !string.IsNullOrWhiteSpace(trackMeta.FileHash)
             ? trackMeta.FileHash
@@ -4451,119 +4021,4 @@ internal sealed class MediaSessionController : IDisposable
         return controls.IsPlayPauseToggleEnabled && await session!.TryTogglePlayPauseAsync();
     }
 
-    private sealed class PersistedSessionHistory
-    {
-        public string Source { get; set; } = string.Empty;
-        public int CurrentIndex { get; set; } = -1;
-        public List<PlaylistItem> Items { get; set; } = [];
-    }
-
-    private void LoadSessionHistory()
-    {
-        try
-        {
-            if (!File.Exists(historyFilePath))
-            {
-                return;
-            }
-
-            var json = File.ReadAllText(historyFilePath);
-            var loaded = JsonSerializer.Deserialize<PersistedSessionHistory>(json);
-            if (loaded is null || loaded.Items.Count == 0 || string.IsNullOrWhiteSpace(loaded.Source))
-            {
-                return;
-            }
-
-            lock (historyGate)
-            {
-                sessionHistorySource = loaded.Source;
-                sessionHistory.Clear();
-                for (var i = 0; i < loaded.Items.Count && i < 100; i++)
-                {
-                    var item = loaded.Items[i];
-                    if (!string.IsNullOrWhiteSpace(item.Title))
-                    {
-                        sessionHistory.Add(new PlaylistItem("hist:" + sessionHistory.Count, item.Title, item.Artist ?? string.Empty));
-                    }
-                }
-
-                sessionHistoryIndex = sessionHistory.Count > 0
-                    ? Math.Clamp(loaded.CurrentIndex, 0, sessionHistory.Count - 1)
-                    : -1;
-            }
-        }
-        catch
-        {
-        }
-    }
-
-    private void SaveSessionHistoryUnlocked()
-    {
-        try
-        {
-            var payload = new PersistedSessionHistory
-            {
-                Source = sessionHistorySource,
-                CurrentIndex = sessionHistoryIndex,
-                Items = sessionHistory.ToList(),
-            };
-            var json = JsonSerializer.Serialize(payload);
-            var temp = historyFilePath + ".tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, historyFilePath, overwrite: true);
-        }
-        catch
-        {
-        }
-    }
-
-    private void RecordSessionHistory(string sourceId, string title, string artist)
-    {
-        lock (historyGate)
-        {
-            if (!string.Equals(sessionHistorySource, sourceId, StringComparison.OrdinalIgnoreCase))
-            {
-                sessionHistory.Clear();
-                sessionHistorySource = sourceId;
-                sessionHistoryIndex = -1;
-            }
-
-            var displayArtist = string.IsNullOrWhiteSpace(artist) ? "未知歌手" : artist;
-            if (sessionHistoryIndex >= 0
-                && sessionHistoryIndex < sessionHistory.Count
-                && string.Equals(sessionHistory[sessionHistoryIndex].Title, title, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(sessionHistory[sessionHistoryIndex].Artist, displayArtist, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
-            // If the user navigated back/forward to an existing entry in the
-            // history list, move the current pointer instead of duplicating it.
-            for (var i = sessionHistory.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(sessionHistory[i].Title, title, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(sessionHistory[i].Artist, displayArtist, StringComparison.OrdinalIgnoreCase))
-                {
-                    sessionHistoryIndex = i;
-                    SaveSessionHistoryUnlocked();
-                    return;
-                }
-            }
-
-            const int maxHistory = 100;
-            if (sessionHistory.Count >= maxHistory)
-            {
-                sessionHistory.RemoveAt(0);
-                for (var i = 0; i < sessionHistory.Count; i++)
-                {
-                    sessionHistory[i] = sessionHistory[i] with { Id = "hist:" + i };
-                }
-            }
-
-            var nextIndex = sessionHistory.Count;
-            sessionHistory.Add(new PlaylistItem("hist:" + nextIndex, title, displayArtist));
-            sessionHistoryIndex = nextIndex;
-            SaveSessionHistoryUnlocked();
-        }
-    }
 }

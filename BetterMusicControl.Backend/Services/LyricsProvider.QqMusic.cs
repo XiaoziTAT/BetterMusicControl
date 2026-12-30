@@ -269,7 +269,7 @@ internal sealed partial class LyricsProvider
         var lrc = WebUtility.HtmlDecode(Text(root, "lyric")).TrimStart('\uFEFF');
         if (lrc.Length == 0 || !MatchesHeaders(lrc, track.Title, track.Artist, requireBoth: !verified)) return null;
         if (IsInstrumentalLrcText(lrc)) return LyricTrack.Empty;
-        var parsed = ParseLrc(lrc, track.Title);
+        var parsed = LyricParser.Parse(lrc, track.Title);
         return parsed.LineCount > 0 ? parsed : null;
     }
 

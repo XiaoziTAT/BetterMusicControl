@@ -1098,19 +1098,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         SaveConfig();
     }
 
-    public static bool IsNetEaseSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && (sourceAppUserModelId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
-            || sourceAppUserModelId.Contains("netease", StringComparison.OrdinalIgnoreCase));
-
-    public static bool IsQQMusicSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && (sourceAppUserModelId.Contains("qqmusic", StringComparison.OrdinalIgnoreCase)
-            || sourceAppUserModelId.Contains("tencent.qqmusic", StringComparison.OrdinalIgnoreCase));
-
-    public static bool IsKugouSource(string? sourceAppUserModelId) =>
-        !string.IsNullOrEmpty(sourceAppUserModelId)
-        && sourceAppUserModelId.Contains("kugou", StringComparison.OrdinalIgnoreCase);
+    public static bool IsNetEaseSource(string? source) => PlayerSources.IsNetEaseSource(source);
+    public static bool IsQQMusicSource(string? source) => PlayerSources.IsQqMusicSource(source);
+    public static bool IsKugouSource(string? source) => PlayerSources.IsKugouSource(source);
 
     public static bool SupportsUserPlaylists(string? sourceAppUserModelId) =>
         IsNetEaseSource(sourceAppUserModelId)

@@ -28,6 +28,32 @@ internal static class RegressionCases
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "", Artist = "" }, queue) == -1, "歧义版本不猜测队列位置");
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "" }, queue) == 1, "歌手包含关系不等同于相同歌手");
         check(JsonSerializer.Deserialize<MediaSnapshot>(JsonSerializer.Serialize(snap)) == snap, "播放序号和 ID 完整跨越 JSON 边界");
+        var parsed = LyricParser.Parse("[00:00.00]作词：测试\n[00:04.00][00:08.00]甲\n[00:02.20]乙");
+        check(parsed.LineCount == 3 && parsed.LineStateAt(TimeSpan.FromSeconds(3), default).Text == "乙",
+            "离线解析乱序、多时间戳和制作信息");
+        check(LyricParser.Parse("[99:NaN]坏数据").LineCount == 0, "非法时间戳不会生成歌词");
+        var captionTitle = "";
+        var captionArtist = "甲";
+        KugouMetadata.FillFromCaption("甲 - 示例", ref captionTitle, ref captionArtist);
+        check(captionTitle == "示例" && captionArtist == "甲", "酷狗缺失标题时补全");
+        var temp = Directory.CreateTempSubdirectory("bmc-history-");
+        try
+        {
+            var history = new SessionHistory(temp.FullName);
+            history.Record("test", "一", "甲");
+            history.Record("test", "二", "乙");
+            history.Record("test", "二", "乙");
+            var loaded = new SessionHistory(temp.FullName);
+            check(loaded.GetPlaylist(new() { SourceAppUserModelId = "test" }) is { Items.Count: 2, CurrentIndex: 1 }
+                && loaded.TryGetDelta(0, out var delta) && delta == -1, "播放记录去重、重载与定位");
+            check(loaded.GetPlaylist(new() { SourceAppUserModelId = "other" }) is null && !loaded.TryGetDelta(-1, out _),
+                "播放记录隔离来源并拒绝非法位置");
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+
         var start = TimeSpan.FromSeconds(10);
         var end = TimeSpan.FromSeconds(130);
         var projection = MediaTimeline.Project(start, end, TimeSpan.FromSeconds(60));
