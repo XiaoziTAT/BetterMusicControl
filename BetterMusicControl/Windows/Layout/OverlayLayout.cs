@@ -91,5 +91,4 @@ internal static class OverlayLayout
         var effectiveMinScale = smoothNoOvershoot ? MathF.Max(minScale, 0.92f) : minScale;
         return (alpha, (1f - motion) * effectiveLift, MathF.Max(0.2f, effectiveMinScale + (1f - effectiveMinScale) * motion));
     }
-
 }

@@ -13,7 +13,7 @@ using Dalamud.Plugin.Services;
 
 namespace BetterMusicControl;
 
-public sealed class Plugin : IAsyncDalamudPlugin
+public sealed class Plugin : IAsyncDalamudPlugin, IOverlayCommands
 {
     private const string PrimaryCommand = "/music";
     private const string AliasCommand = "/bmc";

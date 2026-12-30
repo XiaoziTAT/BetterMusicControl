@@ -50,5 +50,4 @@ internal static class VectorTextStyles
             (int)MathF.Round(config.FontWeight * 100f),
             tuning.Supersampling);
     }
-
 }

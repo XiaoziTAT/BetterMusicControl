@@ -9,15 +9,12 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
     public long RefreshMicroseconds => Volatile.Read(ref lastRefreshUs);
     private MediaSnapshot currentSnapshot = MediaSnapshot.Initial;
     private int generation;
-    private long playPauseFeedbackUntil;
-    private bool playPauseFeedbackValue;
+    private PlaybackFeedback? playbackFeedback;
     private long trackSwitchResetUntilTick;
     private long trackSwitchOriginSequence;
     private long trackSwitchOriginPosMs;
     private long trackSwitchNonce;
-    private float optimisticVolumePercent = -1f;
-    private long optimisticVolumeUntilTick;
-    private int volumeFeedbackVersion;
+    private VolumeFeedback? volumeFeedback;
     private readonly TaskCompletionSource firstRefreshCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task FirstRefresh => firstRefreshCompleted.Task;
 
@@ -83,27 +80,20 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
             Volatile.Write(ref lastRefreshUs, (long)Stopwatch.GetElapsedTime(start).TotalMicroseconds);
             token.ThrowIfCancellationRequested();
             if (host.IsDisposed() || expectedGeneration != Volatile.Read(ref generation)) return;
-            if (Environment.TickCount64 < Volatile.Read(ref playPauseFeedbackUntil))
+            var now = Environment.TickCount64;
+            var play = Volatile.Read(ref playbackFeedback);
+            if (play is not null && play.AppliesTo(snapshot, now))
+                snapshot = snapshot with { IsPlaying = play.IsPlaying };
+
+            var volume = Volatile.Read(ref volumeFeedback);
+            if (volume is not null)
             {
-                snapshot = snapshot with { IsPlaying = Volatile.Read(ref playPauseFeedbackValue) };
+                if (volume.AppliesTo(snapshot, now))
+                    snapshot = snapshot with { VolumePercent = volume.Target };
+                else
+                    Interlocked.CompareExchange(ref volumeFeedback, null, volume);
             }
 
-            var optimisticVolume = Volatile.Read(ref optimisticVolumePercent);
-            if (optimisticVolume >= 0f && Environment.TickCount64 < Volatile.Read(ref optimisticVolumeUntilTick) && snapshot.HasVolume)
-            {
-                if (MathF.Abs(snapshot.VolumePercent - optimisticVolume) <= 1.0f)
-                {
-                    Volatile.Write(ref optimisticVolumePercent, -1f);
-                }
-                else
-                {
-                    snapshot = snapshot with { VolumePercent = optimisticVolume, HasVolume = true };
-                }
-            }
-            else if (optimisticVolume >= 0f)
-            {
-                Volatile.Write(ref optimisticVolumePercent, -1f);
-            }
             var resetUntil = Volatile.Read(ref trackSwitchResetUntilTick);
             if (resetUntil > 0)
             {
@@ -160,11 +150,8 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
 
         var optimistic = command is MediaControlKind.PlayPause or MediaControlKind.Play or MediaControlKind.Pause;
         var isTrackSwitch = command is MediaControlKind.Next or MediaControlKind.Previous;
-        if (optimistic)
-        {
-            ApplyOptimisticPlaybackState(command);
-        }
-        else if (isTrackSwitch)
+        var pending = optimistic ? ApplyOptimisticPlaybackState(command) : null;
+        if (isTrackSwitch)
         {
             BeginOptimisticTrackSwitch();
         }
@@ -179,7 +166,7 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
             {
                 if (optimistic)
                 {
-                    ClearOptimisticPlaybackState();
+                    Interlocked.CompareExchange(ref playbackFeedback, null, pending);
                     host.RequestRefresh();
                 }
                 else if (isTrackSwitch)
@@ -194,7 +181,7 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
         {
             if (optimistic)
             {
-                ClearOptimisticPlaybackState();
+                Interlocked.CompareExchange(ref playbackFeedback, null, pending);
                 host.RequestRefresh();
             }
             else if (isTrackSwitch)
@@ -221,7 +208,7 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
         }
 
         var next = NextPlaybackMode(before.PlaybackMode);
-        Volatile.Write(ref currentSnapshot, before with { PlaybackMode = next });
+        Interlocked.CompareExchange(ref currentSnapshot, before with { PlaybackMode = next }, before);
         try
         {
             if (await client.SetPlaybackModeAsync(next))
@@ -267,11 +254,11 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
                 : position;
         if (before.HasSession && before.Duration > TimeSpan.Zero)
         {
-            Volatile.Write(ref currentSnapshot, before with
+            Interlocked.CompareExchange(ref currentSnapshot, before with
             {
                 Position = clamped,
                 PositionSampledAtTick = Environment.TickCount64,
-            });
+            }, before);
         }
 
         try
@@ -302,55 +289,38 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
         }
 
         var target = Math.Clamp(volumePercent, 0f, 100f);
-        var requestVersion = Interlocked.Increment(ref volumeFeedbackVersion);
-        var before = Volatile.Read(ref currentSnapshot);
-        Volatile.Write(ref optimisticVolumeUntilTick, Environment.TickCount64 + 1800);
-        Volatile.Write(ref optimisticVolumePercent, target);
+        var before = Current;
+        var pending = new VolumeFeedback(before.SourceAppUserModelId, target, Environment.TickCount64 + 1800);
+        Volatile.Write(ref volumeFeedback, pending);
         if (before.HasSession)
-        {
-            Volatile.Write(ref currentSnapshot, before with { VolumePercent = target, HasVolume = true });
-        }
+            Interlocked.CompareExchange(ref currentSnapshot, before with { VolumePercent = target, HasVolume = true }, before);
 
         try
         {
-            if (await client.SetVolumeAsync(target).ConfigureAwait(false))
-            {
-                host.RequestRefresh();
-            }
-            else
-            {
-                if (requestVersion == Volatile.Read(ref volumeFeedbackVersion))
-                {
-                    Volatile.Write(ref optimisticVolumePercent, -1f);
-                    var current = Current;
-                    if (current.SourceAppUserModelId == before.SourceAppUserModelId)
-                        Interlocked.CompareExchange(ref currentSnapshot, current with
-                        {
-                            VolumePercent = before.VolumePercent,
-                            HasVolume = before.HasVolume,
-                        }, current);
-                    host.ChatError("音量控制失败：未找到可控制的音频会话。");
-                }
-
-                host.RequestRefresh();
-            }
+            if (!await client.SetVolumeAsync(target).ConfigureAwait(false))
+                RollbackVolume(before, pending, "音量控制失败，未找到可控制的音频会话。");
         }
         catch (Exception exception)
         {
-            if (requestVersion == Volatile.Read(ref volumeFeedbackVersion))
-            {
-                Volatile.Write(ref optimisticVolumePercent, -1f);
-                Volatile.Write(ref currentSnapshot, Volatile.Read(ref currentSnapshot) with
-                {
-                    VolumePercent = before.VolumePercent,
-                    HasVolume = before.HasVolume,
-                });
-                host.ChatError("音量控制失败：" + exception.Message);
-            }
-
-            host.RequestRefresh();
+            RollbackVolume(before, pending, "音量控制失败，" + exception.Message);
         }
+        host.RequestRefresh();
     }
+
+    private void RollbackVolume(MediaSnapshot before, VolumeFeedback pending, string message)
+    {
+        var current = Current;
+        if (!ReferenceEquals(Interlocked.CompareExchange(ref volumeFeedback, null, pending), pending)
+            || !pending.SamePlayer(current) || host.IsDisposed()) return;
+
+        Interlocked.CompareExchange(ref currentSnapshot, current with
+        {
+            VolumePercent = before.VolumePercent,
+            HasVolume = before.HasVolume,
+        }, current);
+        host.ChatError(message);
+    }
+
     public async Task SetMutedAsync(bool muted)
     {
         var client = host.GetBackend();
@@ -376,7 +346,7 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
         }
     }
 
-    internal void ApplyOptimisticPlaybackState(MediaControlKind command)
+    internal PlaybackFeedback? ApplyOptimisticPlaybackState(MediaControlKind command)
     {
         var current = Volatile.Read(ref currentSnapshot);
         bool? target = command switch
@@ -388,12 +358,12 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
         };
         if (target is null)
         {
-            return;
+            return null;
         }
 
         var nowTick = Environment.TickCount64;
-        Volatile.Write(ref playPauseFeedbackValue, target.Value);
-        Volatile.Write(ref playPauseFeedbackUntil, nowTick + 800);
+        var pending = new PlaybackFeedback(current.PlaybackSequence, target.Value, nowTick + 800);
+        Volatile.Write(ref playbackFeedback, pending);
         if (current.IsPlaying != target.Value)
         {
             var position = current.Position;
@@ -405,19 +375,15 @@ internal sealed class PlaybackService(ApplicationHost host) : IPlaybackActions
                 position = advanced > current.Duration ? current.Duration : advanced;
             }
 
-            Volatile.Write(ref currentSnapshot, current with
+            Interlocked.CompareExchange(ref currentSnapshot, current with
             {
                 IsPlaying = target.Value,
                 Position = position,
                 PositionSampledAtTick = nowTick,
-            });
+            }, current);
         }
+        return pending;
     }
-
-    private void ClearOptimisticPlaybackState() =>
-        Volatile.Write(ref playPauseFeedbackUntil, 0L);
-
-
 
     internal void BeginOptimisticTrackSwitch()
     {

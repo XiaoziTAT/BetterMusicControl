@@ -3,8 +3,10 @@ using BetterMusicControl.Core;
 
 namespace BetterMusicControl.Services;
 
+internal readonly record struct ArtworkKey(string Source, string SongId, string Title, string Artist, string Album, string TrackedId);
+
 internal readonly record struct ResolvedTrack(string SongId, string DisplayArtist, string NetEaseLyricId,
-    string CoverKey, string NetEaseCover, string? KugouCover, bool IsNetEase,
+    ArtworkKey CoverKey, string NetEaseCover, string? KugouCover, bool IsNetEase,
     bool AwaitingDetail, LyricsProvider.QqResult? QqResult);
 
 internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueueReader kugouQueueReader, LyricsProvider lyrics)
@@ -19,7 +21,6 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         var isNetEase = IsNetEaseSource(sourceId);
         var isQqMusic = IsQqMusicSource(sourceId);
         var isKugou = IsKugouSource(sourceId);
-        var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
         LyricsProvider.QqResult? qqResult = null;
         if (isQqMusic)
         {
@@ -29,7 +30,6 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
                 songId, title.Trim(), lookupArtist, albumTitle?.Trim() ?? string.Empty,
                 (int)Math.Clamp(Math.Round(duration.TotalSeconds), 0, int.MaxValue));
             qqResult = lyrics.RequestQq(track);
-            externalTrackKey += $"\u001f{track.SongId}\u001f{track.Artist}\u001f{track.Album}";
         }
         else
         {
@@ -42,11 +42,7 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
                 (int)Math.Clamp(duration.TotalMilliseconds, 0, int.MaxValue), revision, trackedId)
             : null;
         var lyricSongId = recording is not null && recording.Id.All(char.IsAsciiDigit) ? recording.Id : string.Empty;
-        if (isNetEase)
-        {
-            externalTrackKey += $"\u001f{lyricSongId}\u001f{albumTitle}\u001f{trackedId}";
-        }
-        else
+        if (!isNetEase)
         {
             netEase.Reset();
         }
@@ -86,7 +82,9 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
             : isQqMusic && qqNativeSnapshot is { SongId: > 0 } qqSong ? qqSong.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : kugouSnapshot is { MixSongId: > 0 } kgSong ? kgSong.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : string.Empty;
-        return new(songIdForSnapshot, displayArtist, lyricSongId, externalTrackKey,
+        var key = new ArtworkKey(sourceId, songIdForSnapshot, title,
+            artist.Length == 0 ? albumArtist ?? "" : artist, albumTitle ?? "", trackedId);
+        return new(songIdForSnapshot, displayArtist, lyricSongId, key,
             recording?.CoverUrl ?? "", hasKugouTrackMeta ? kugouTrackMeta.AlbumCoverUrl : null,
             isNetEase, awaitingDetail, qqResult);
     }

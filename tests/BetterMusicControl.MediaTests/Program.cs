@@ -7,6 +7,12 @@ using BetterMusicControl.Services;
 using static BetterMusicControl.Services.LyricsProvider;
 
 // dotnet run --project tests/BetterMusicControl.MediaTests -c Release [-- --live]
+if (args.Contains("--package-only") && Array.IndexOf(args, "--package") is var zipIndex && zipIndex >= 0)
+{
+    PackageChecks.Verify(args[zipIndex + 1], Check, args.Contains("--smoke"));
+    return;
+}
+
 var solo = "ChiliChill乐团";
 var duet = "ChiliChill乐团 / 洛天依Official";
 var title = "我的悲伤是水做的";
@@ -144,6 +150,41 @@ using (var provider = new LyricsProvider(new StubHandler(async (req, token) =>
     Check(got.DurationMs == 287000 && got.LineAt(TimeSpan.FromSeconds(2), default).Text == "新歌", "切歌取消慢请求并丢弃迟到的响应");
 }
 
+// The first A ignores cancellation and delivers its old payload after B → A. The shared HTTP gate serializes the replies.
+var firstAStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var firstAReleased = new TaskCompletionSource();
+var oldACancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var firstAReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var aRequests = 0;
+using (var provider = new LyricsProvider(new StubHandler(async (req, token) =>
+{
+    var uri = req.RequestUri!;
+    if (uri.Host == "u.y.qq.com")
+        return Detail(Uri.UnescapeDataString(uri.Query).Contains(cover.SongId.ToString()) ? cover : qq);
+    if (uri.Host != "c.y.qq.com") return "{}";
+    if (uri.Query.Contains(cover.SongId.ToString())) return Lrc("[00:00.00]B");
+    if (Interlocked.Increment(ref aRequests) != 1) return Lrc("[00:00.00]A2");
+    using var registration = token.Register(() => oldACancelled.TrySetResult());
+    firstAStarted.TrySetResult();
+    await firstAReleased.Task;
+    firstAReturned.TrySetResult();
+    return Lrc("[00:00.00]A1");
+})))
+{
+    provider.RequestQq(qq);
+    await firstAStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var b = provider.RequestQq(cover);
+    await oldACancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var secondA = provider.RequestQq(qq);
+    firstAReleased.SetResult();
+    await firstAReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var a = await WaitFor(provider, qq, r => r.Lyrics != null);
+    Check(b == QqResult.Empty && secondA == QqResult.Empty
+        && a.VerifiedSongId == qq.SongId && a.LyricOrigin == MediaOrigin.QqMusic
+        && a.LineAt(default, default).Text == "A2" && provider.RequestQq(qq) == a && aRequests == 2,
+        "QQ 快速 A → B → A 不复用首次请求，迟到的旧响应不会替换当前版本");
+}
+
 using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromResult(req.RequestUri!.Host switch
 {
     "u.y.qq.com" => Detail(qq),
@@ -226,6 +267,7 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
 }
 
 RegressionCases.Run(Check);
+await RefreshCases.RunAsync(Check);
 if (Array.IndexOf(args, "--package") is var packageIndex && packageIndex >= 0)
     PackageChecks.Verify(args[packageIndex + 1], Check, args.Contains("--smoke"));
 

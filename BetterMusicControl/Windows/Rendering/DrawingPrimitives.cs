@@ -1,11 +1,8 @@
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.ManagedFontAtlas;
-using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
 
 namespace BetterMusicControl.Windows;
 
@@ -216,7 +213,6 @@ internal static class DrawingPrimitives
         ImGui.TextUnformatted(text);
     }
 
-
     internal static unsafe void ApplyLayerAlpha(ImDrawListPtr draw, int vertexStart, float alpha)
     {
         if (alpha >= 0.999f)
@@ -242,5 +238,4 @@ internal static class DrawingPrimitives
             vertex->Col = (color & 0x00FFFFFFu) | (targetAlpha << 24);
         }
     }
-
 }

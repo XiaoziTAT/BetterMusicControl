@@ -1,11 +1,5 @@
 using System.Numerics;
 using BetterMusicControl.Core;
-using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.ManagedFontAtlas;
-using Dalamud.Interface.Textures;
-using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
 
 namespace BetterMusicControl.Windows;
 

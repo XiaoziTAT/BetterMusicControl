@@ -52,5 +52,4 @@ internal static class AnimationMath
         var c = Math.Clamp(t, 0f, 1f);
         return c * c * c;
     }
-
 }

@@ -8,9 +8,11 @@
   <ItemGroup>
     <ProjectReference Include="../../BetterMusicControl.Backend/BetterMusicControl.Backend.csproj" />
     <Compile Include="../../BetterMusicControl/Core/LyricScrollMath.cs" Link="Core/LyricScrollMath.cs" />
+    <Compile Include="../../BetterMusicControl/Application/PlaybackFeedback.cs" Link="Application/PlaybackFeedback.cs" />
     <Compile Include="../../BetterMusicControl/Application/PlaylistNormalization.cs" Link="Application/PlaylistNormalization.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Animation/AnimationMath.cs" Link="Windows/AnimationMath.cs" />
     <Compile Include="../../BetterMusicControl/Windows/Layout/OverlayLayout.cs" Link="Windows/OverlayLayout.cs" />
     <Compile Include="../../BetterMusicControl/Core/DiagnosticSummary.cs" Link="Core/DiagnosticSummary.cs" />
+    <Compile Include="../../BetterMusicControl/Core/RefreshPump.cs" Link="Core/RefreshPump.cs" />
   </ItemGroup>
 </Project>

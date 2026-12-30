@@ -25,6 +25,26 @@ internal static class RegressionCases
         var unknown = tracker.Observe("Generic", "", "同名", "甲", "合唱");
         check(unknown != tracker.Observe("Generic", "", "同名", "甲", "独唱"), "无 ID 时用明确的专辑变化区分版本");
         var snap = new MediaSnapshot { HasSession = true, PlaybackSequence = second, SongId = "102", Title = "同名", Artist = "甲" };
+        var key = new ArtworkKey("player", "", "同名", "甲", "甲专辑", "");
+        check(key != key with { Album = "乙专辑" } && key != key with { SongId = "123" }
+            && key != key with { TrackedId = "321" } && key != key with { Source = "other" },
+            "同名歌的封面缓存按专辑、播放器、已知和待确认的播放 ID 隔离");
+        var audio = snap with { SourceAppUserModelId = "player", HasVolume = true, VolumePercent = 25f };
+        var volume = new VolumeFeedback("player", 60f, 100);
+        check(volume.AppliesTo(audio, 99) && !volume.AppliesTo(audio, 100)
+            && !volume.AppliesTo(audio with { VolumePercent = 59.5f }, 99)
+            && !volume.SamePlayer(audio with { SourceAppUserModelId = "other" })
+            && !volume.SamePlayer(audio with { HasSession = false }), "音量预览按播放器隔离，确认、断开或超时后失效");
+        var mode = new PlaybackModeFeedback();
+        mode.Set("player", "random", 100);
+        check(mode.Resolve("player", "cycle", 99) == "random" && mode.Resolve("other", "cycle", 99) == "cycle"
+            && mode.Resolve("player", "cycle", 99) == "cycle", "临时播放模式不会带入其他播放器");
+        mode.Set("player", "order", 100);
+        check(mode.Resolve("player", "", 50) == "" && mode.Resolve("player", "", 50, standby: true) == "order"
+            && mode.Resolve("player", "single", 100) == "single", "播放模式等待确认，超时后归还客户端");
+        var pending = new PlaybackFeedback(second, true, 100);
+        check(pending.AppliesTo(audio, 99) && !pending.AppliesTo(audio, 100)
+            && !pending.AppliesTo(audio with { PlaybackSequence = third }, 99), "暂停和播放反馈只作用于原播放序号");
         List<PlaylistItem> queue = [new("101", "同名", "甲 / 乙"), new("102", "同名", "甲")];
         check(!PlaylistMatching.TrackMatches(snap, queue[0]) && PlaylistMatching.FindCurrentIndex(snap, queue) == 1, "歌单验证排除错误合唱版");
         check(PlaylistMatching.FindCurrentIndex(snap with { SongId = "", Artist = "" }, queue) == -1, "歧义版本不猜测队列位置");

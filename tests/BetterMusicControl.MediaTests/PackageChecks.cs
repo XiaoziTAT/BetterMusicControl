@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.IO.Compression;
 using System.Reflection.Metadata;
@@ -51,22 +52,64 @@ internal static class PackageChecks
         var pluginBytes = Read("BetterMusicControl.dll");
         for (int i = 1; i <= 3; ++i)
         {
-            var context = new AssemblyLoadContext($"BmcSmoke{i}", isCollectible: true);
-            var temp = Directory.CreateTempSubdirectory("bmc-smoke-");
-            try
+            var refs = LoadClient(pluginBytes, check, i);
+            for (var attempt = 0; attempt < 40 && (refs.Plugin.IsAlive || refs.Backend.IsAlive); attempt++)
             {
-                var assembly = context.LoadFromStream(new MemoryStream(pluginBytes));
-                var type = assembly.GetType("BetterMusicControl.BackendClient", true)!;
-                using var client = (IDisposable)Activator.CreateInstance(type, temp.FullName, AppContext.BaseDirectory)!;
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Thread.Sleep(25);
+            }
+
+            check(!refs.Plugin.IsAlive && !refs.Backend.IsAlive,
+                $"主插件和后端加载上下文均可回收，第 {i} 次（存活 plugin={refs.Plugin.IsAlive} backend={refs.Backend.IsAlive}）");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Plugin, WeakReference Backend) LoadClient(
+        byte[] pluginBytes, Action<bool, string> check, int i)
+    {
+        var context = new AssemblyLoadContext($"BmcSmoke{i}", isCollectible: true);
+        var temp = Directory.CreateTempSubdirectory("bmc-smoke-");
+        try
+        {
+            var assembly = context.LoadFromStream(new MemoryStream(pluginBytes));
+            var type = assembly.GetType("BetterMusicControl.BackendClient", true)!;
+            AssemblyLoadContext backendContext;
+            using (var client = (IDisposable)Activator.CreateInstance(type, temp.FullName, AppContext.BaseDirectory)!)
+            {
                 type.GetMethod("SetSessionChangedCallback")!.Invoke(client, new object?[] { null });
                 check((string?)type.GetMethod("GetLastActionError")!.Invoke(client, null) == "",
                     $"成品主 DLL 初始化客户端并绑定后端接口，第 {i} 次");
+                backendContext = AssemblyLoadContext.All.Single(a => a.Name == "BetterMusicControl.Backend");
+                if (i == 1)
+                {
+                    var coverage = assembly.GetType("BetterMusicControl.Windows.VectorRenderTuning", true)!
+                        .GetMethod("ShapeCoverage")!.CreateDelegate<Func<float, float, float>>();
+                    foreach (var sharpness in new float[] { 0.85f, 1, 1.5f })
+                    {
+                        var last = 0f;
+                        for (var sample = 0; sample <= 256; sample++)
+                        {
+                            var value = coverage(sample / 256f, sharpness);
+                            if (!(value >= last && value <= 1)) throw new InvalidDataException("Invalid edge coverage");
+                            last = value;
+                        }
+                        check(coverage(0, sharpness) == 0 && coverage(.5f, sharpness) == .5f && last == 1,
+                            $"成品文字与图标边缘覆盖率保持单调，锐度 {sharpness}");
+                    }
+                }
             }
-            finally
-            {
-                context.Unload();
-                temp.Delete(recursive: true);
-            }
+            assembly.GetType("BetterMusicControl.EmbeddedDependencies", true)!
+                .GetMethod("UnregisterResolver", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(null, null);
+            return (new WeakReference(context), new WeakReference(backendContext));
+        }
+        finally
+        {
+            context.Unload();
+            temp.Delete(recursive: true);
         }
     }
 }

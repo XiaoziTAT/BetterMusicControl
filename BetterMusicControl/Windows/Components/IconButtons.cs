@@ -4,11 +4,6 @@ using static BetterMusicControl.Windows.OverlayPalette;
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.ManagedFontAtlas;
-using Dalamud.Interface.Textures;
-using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
 
 namespace BetterMusicControl.Windows;
 
@@ -282,8 +277,6 @@ internal sealed class IconButtons(Configuration config, OverlayPalette palette, 
             draw.AddRectFilled(center + new Vector2(1.8f * barSpread * unit, -7.8f * unit), center + new Vector2(6.2f * barSpread * unit, 7.8f * unit), col, 1.9f * unit);
         }
     }
-
-
 
     private sealed class ButtonVisualState
     {

@@ -4,11 +4,6 @@ using static BetterMusicControl.Windows.OverlayPalette;
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.ManagedFontAtlas;
-using Dalamud.Interface.Textures;
-using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
 
 namespace BetterMusicControl.Windows;
 
@@ -20,6 +15,7 @@ internal sealed class ProgressBar(Configuration config, OverlayPalette palette,
     private long seekDragSequence;
     private bool seekDragAborted;
     private TimeSpan frameSmoothPosition;
+    private long lastSampleSequence = -1;
     private long lastTimelineSampleTick = -1;
     private long lastTimelineSamplePosTicks = -1;
     private bool lastTimelineWasPlaying;
@@ -66,9 +62,11 @@ internal sealed class ProgressBar(Configuration config, OverlayPalette palette,
     private TimeSpan ComputeSmoothPosition(MediaSnapshot state, double now)
     {
         var maxInterpolationSeconds = Math.Max(2.0, config.RefreshIntervalMs / 1000.0 + 1.5);
-        if (state.PositionSampledAtTick != lastTimelineSampleTick
+        if (state.PlaybackSequence != lastSampleSequence
+            || state.PositionSampledAtTick != lastTimelineSampleTick
             || state.Position.Ticks != lastTimelineSamplePosTicks)
         {
+            lastSampleSequence = state.PlaybackSequence;
             lastTimelineSampleTick = state.PositionSampledAtTick;
             lastTimelineSamplePosTicks = state.Position.Ticks;
             var sampleLagSeconds = state.IsPlaying && state.PositionSampledAtTick > 0
@@ -296,7 +294,6 @@ internal sealed class ProgressBar(Configuration config, OverlayPalette palette,
                 16);
         }
     }
-
 
     internal void DrawSeek(MediaSnapshot state, Vector2 position, Vector2 size, float scale, bool interactive, TimeSpan smoothPosition, float deltaTime)
     {

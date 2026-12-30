@@ -4,8 +4,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Utility.Raii;
-using Dalamud.Interface.Windowing;
 
 namespace BetterMusicControl.Windows;
 
@@ -40,7 +38,6 @@ internal sealed class OverlayTextRenderer(Configuration config, OverlayPalette p
         {
             return 0f;
         }
-
 
         if (config.UseVectorTextRenderer && config.FontSource != OverlayFontSource.GameAxis)
         {

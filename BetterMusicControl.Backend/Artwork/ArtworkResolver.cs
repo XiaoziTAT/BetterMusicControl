@@ -2,12 +2,13 @@ using Windows.Media.Control;
 using BetterMusicControl.Core;
 
 namespace BetterMusicControl.Services;
+
 internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyrics)
 {
     private int lastCoverRevision;
     private long nextNetEaseCoverCheck;
     private string netEaseCoverUrl = string.Empty;
-    private string cachedCoverTrackKey = string.Empty;
+    private ArtworkKey cachedCoverTrackKey;
     private MediaOrigin cachedOrigin;
     private string cachedCoverPath = string.Empty;
     private string cachedBlurredPath = string.Empty;
@@ -19,7 +20,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
 
     public void Reset()
     {
-        cachedCoverTrackKey = string.Empty;
+        cachedCoverTrackKey = default;
         cachedCoverPath = string.Empty;
         cachedBlurredPath = string.Empty;
         cachedCoverAccent = default;
@@ -40,7 +41,7 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
         string coverPath;
         System.Numerics.Vector4 accent;
         string blurredPath;
-        var coverTrackChanged = !string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal);
+        var coverTrackChanged = externalTrackKey != cachedCoverTrackKey;
         if (isNetEase && (revision != lastCoverRevision || netEaseCoverUrl != netEaseUrl))
         {
             coverTrackChanged = true;
@@ -184,9 +185,9 @@ internal sealed class ArtworkResolver(ArtworkCache artwork, LyricsProvider lyric
                 cachedCoverExistsCheckedTick = Environment.TickCount64;
                 cachedBlurredExistsCheckedTick = blurredPath.Length > 0 ? cachedCoverExistsCheckedTick : 0;
             }
-            else if (!string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal))
+            else if (externalTrackKey != cachedCoverTrackKey)
             {
-                cachedCoverTrackKey = string.Empty;
+                cachedCoverTrackKey = default;
                 cachedCoverPath = string.Empty;
                 cachedBlurredPath = string.Empty;
                 cachedCoverAccent = default;
