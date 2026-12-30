@@ -5032,8 +5032,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
 
         var draw = ImGui.GetWindowDrawList();
-        var isButtonAnimating = visual.Hover > 0.005f
-            || visual.Press > 0.005f
+        var isButtonAnimating = visual.Hover is > 0.005f and < 0.995f
+            || visual.Press is > 0.005f and < 0.995f
             || visual.Pulse > 0.005f
             || MathF.Abs(extraScale - 1f) > 0.003f;
         var center = isButtonAnimating

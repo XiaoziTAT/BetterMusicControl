@@ -183,7 +183,8 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         string playlistId,
         string fallbackName,
         string? currentTitle,
-        string? currentArtist)
+        string? currentArtist,
+        string? songId = null)
     {
         if (Volatile.Read(ref disposed) != 0
             || string.IsNullOrWhiteSpace(playlistId)
@@ -197,7 +198,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
             && now - cached.CachedAtTicks < 180_000
             && cached.Snapshot.Items.Count > 0)
         {
-            return CloneWithCurrentIndex(cached.Snapshot, currentTitle, currentArtist);
+            return CloneWithCurrentIndex(cached.Snapshot, currentTitle, currentArtist, songId);
         }
 
         var items = new List<PlaylistItem>();
@@ -303,7 +304,7 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
         {
             PlaylistName = resolvedName,
             Items = items,
-            CurrentIndex = FindCurrentIndex(items, currentTitle, currentArtist),
+            CurrentIndex = NetEaseQueueReader.FindCurrentIndex(items, currentTitle, currentArtist, songId),
         };
         TrimDetailCacheIfNeeded();
         detailCache[playlistId] = new CachedPlaylistDetail(snapshot, Environment.TickCount64);
@@ -571,46 +572,13 @@ internal sealed class NetEaseUserPlaylistsReader : IDisposable
     private static PlaylistSnapshot CloneWithCurrentIndex(
         PlaylistSnapshot source,
         string? currentTitle,
-        string? currentArtist) => new()
+        string? currentArtist,
+        string? songId) => new()
         {
             PlaylistName = source.PlaylistName,
             Items = source.Items,
-            CurrentIndex = FindCurrentIndex(source.Items, currentTitle, currentArtist),
+            CurrentIndex = NetEaseQueueReader.FindCurrentIndex(source.Items, currentTitle, currentArtist, songId),
         };
-
-    private static int FindCurrentIndex(List<PlaylistItem> items, string? currentTitle, string? currentArtist)
-    {
-        if (string.IsNullOrWhiteSpace(currentTitle))
-        {
-            return -1;
-        }
-
-        var titleNorm = currentTitle.Trim();
-        var artistNorm = currentArtist?.Trim() ?? string.Empty;
-        var titleOnlyMatch = -1;
-        for (var i = 0; i < items.Count; i++)
-        {
-            if (!string.Equals(items[i].Title, titleNorm, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (titleOnlyMatch < 0)
-            {
-                titleOnlyMatch = i;
-            }
-
-            if (artistNorm.Length == 0
-                || (!string.IsNullOrWhiteSpace(items[i].Artist)
-                    && (items[i].Artist.Contains(artistNorm, StringComparison.OrdinalIgnoreCase)
-                        || artistNorm.Contains(items[i].Artist.Trim(), StringComparison.OrdinalIgnoreCase))))
-            {
-                return i;
-            }
-        }
-
-        return titleOnlyMatch;
-    }
 
     private UserPlaylistsSnapshot? ReadFromSqlite(string dbPath, string uid)
     {

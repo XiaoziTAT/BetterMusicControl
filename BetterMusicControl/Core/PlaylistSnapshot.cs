@@ -4,6 +4,11 @@ namespace BetterMusicControl.Core;
 
 public sealed record PlaylistItem(string Id, string Title, string Artist)
 {
+    // Local matching hints only. Avoid sending every album URL to the UI.
+    internal string AlbumName { get; init; } = string.Empty;
+    internal string CoverUrl { get; init; } = string.Empty;
+    internal int DurationMs { get; init; }
+
     /// <summary>
     /// NetEase only exposes this value for tracks whose privilege metadata was
     /// returned. A null value means that the source did not provide a reliable

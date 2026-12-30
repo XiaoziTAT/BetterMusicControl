@@ -41,7 +41,7 @@ internal sealed class VectorTextEntry
 
 /// <summary>
 /// High-precision real-time vector line renderer for overlay lyrics and titles.
-/// Renders individual lines off-thread using 3x supersampled Windows typography +
+/// Renders individual lines off-thread using up to 4x supersampled Windows typography +
 /// exact 2D L2 Euclidean Distance Transform (AA-EDT) for mathematically smooth
 /// rounded outlines (0.00-3.00 px) and radial soft shadows, then uploads straight-alpha
 /// RGBA32 textures directly to GPU via Dalamud ITextureProvider with zero DX11 hooks.
@@ -776,17 +776,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
             var invShadowRadiusSS = 1f / shadowRadiusSS;
             var shadowOffXSS = (int)MathF.Round(shadowOffX * ss);
             var shadowOffYSS = (int)MathF.Round(shadowOffY * ss);
-            var invGamma = 1f / sharpness;
             var ssArea = (float)(ss * ss);
-
-            // Precompute 256-entry gamma transfer LUT once per line instead of calling MathF.Pow per subpixel.
-            Span<float> gammaLut = stackalloc float[256];
-            gammaLut[0] = 0f;
-            gammaLut[255] = 1f;
-            for (var i = 1; i < 255; i++)
-            {
-                gammaLut[i] = MathF.Pow(i * (1f / 255f), invGamma);
-            }
 
             var rgba = new byte[outW * outH * 4];
             for (var oy = 0; oy < outH; oy++)
@@ -796,6 +786,7 @@ internal sealed class OverlayVectorTextCache : IDisposable
                 for (var ox = 0; ox < outW; ox++)
                 {
                     var baseSx = ox * ss;
+                    var sumFill = 0;
                     float sumPr = 0f, sumPg = 0f, sumPb = 0f, sumPa = 0f;
 
                     for (var dy = 0; dy < ss; dy++)
@@ -811,12 +802,8 @@ internal sealed class OverlayVectorTextCache : IDisposable
                             var sx = baseSx + dx;
                             var idx = rowSrc + sx;
                             var rawByte = alphaSS[idx];
-                            if (rawByte == 0 && distSq is null)
-                            {
-                                continue;
-                            }
-
-                            var fillCov = gammaLut[rawByte];
+                            sumFill += rawByte;
+                            if (distSq is null || rawByte == 255) continue;
                             float pr = 0f, pg = 0f, pb = 0f, pa = 0f;
 
                             if (shYValid && distSq is not null)
@@ -852,30 +839,36 @@ internal sealed class OverlayVectorTextCache : IDisposable
                                 }
                             }
 
-                            if (fillCov > 0f)
-                            {
-                                var inv = 1f - fillCov;
-                                pr = fillR * fillCov + pr * inv;
-                                pg = fillG * fillCov + pg * inv;
-                                pb = fillB * fillCov + pb * inv;
-                                pa = fillCov + pa * inv;
-                            }
-
-                            sumPr += pr;
-                            sumPg += pg;
-                            sumPb += pb;
-                            sumPa += pa;
+                            var remaining = 1f - rawByte / 255f;
+                            sumPr += pr * remaining;
+                            sumPg += pg * remaining;
+                            sumPb += pb * remaining;
+                            sumPa += pa * remaining;
                         }
                     }
 
-                    var avgA = sumPa / ssArea;
+                    // Sharpen the final glyph edge, not each supersample. Scale
+                    // the visible part of the outline/shadow without sharpening it.
+                    var coverage = sumFill / (255f * ssArea);
+                    var fill = VectorRenderTuning.ShapeCoverage(coverage, sharpness);
                     var dstIdx = rowDst + ox * 4;
+                    if (sumPa == 0f)
+                    {
+                        // Retain fill RGB even when alpha is zero for subpixel scrolling.
+                        rgba[dstIdx] = (byte)(spec.FillColorRgb >> 16);
+                        rgba[dstIdx + 1] = (byte)(spec.FillColorRgb >> 8);
+                        rgba[dstIdx + 2] = (byte)spec.FillColorRgb;
+                        rgba[dstIdx + 3] = (byte)MathF.Round(fill * 255f);
+                        continue;
+                    }
+                    var background = coverage < 1f ? (1f - fill) / ((1f - coverage) * ssArea) : 0f;
+                    var avgA = sumPa * background + fill;
                     if (avgA > 1e-4f)
                     {
-                        var invPa = 1f / sumPa;
-                        rgba[dstIdx] = (byte)Math.Clamp((int)MathF.Round(sumPr * invPa * 255f), 0, 255);
-                        rgba[dstIdx + 1] = (byte)Math.Clamp((int)MathF.Round(sumPg * invPa * 255f), 0, 255);
-                        rgba[dstIdx + 2] = (byte)Math.Clamp((int)MathF.Round(sumPb * invPa * 255f), 0, 255);
+                        var toByte = 255f / avgA;
+                        rgba[dstIdx] = (byte)Math.Clamp((int)MathF.Round((sumPr * background + fillR * fill) * toByte), 0, 255);
+                        rgba[dstIdx + 1] = (byte)Math.Clamp((int)MathF.Round((sumPg * background + fillG * fill) * toByte), 0, 255);
+                        rgba[dstIdx + 2] = (byte)Math.Clamp((int)MathF.Round((sumPb * background + fillB * fill) * toByte), 0, 255);
                         rgba[dstIdx + 3] = (byte)Math.Clamp((int)MathF.Round(avgA * 255f), 0, 255);
                     }
                 }

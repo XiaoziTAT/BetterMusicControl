@@ -13,6 +13,9 @@ namespace BetterMusicControl.Core;
 /// </summary>
 public static class CoverImageProcessor
 {
+    internal static bool CanDecode(string path) =>
+        LoadScaledArgbPixels(path, 1, 1, centerSquareCrop: false) is not null;
+
     public static Vector4 ExtractAccent(string coverPath, Vector4 fallback)
     {
         if (string.IsNullOrWhiteSpace(coverPath) || !File.Exists(coverPath))

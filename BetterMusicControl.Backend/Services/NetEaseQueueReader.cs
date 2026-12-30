@@ -26,8 +26,8 @@ internal sealed class NetEaseQueueReader
     private static string cachedQueueName = string.Empty;
     private static string cachedQueuePlaylistId = string.Empty;
 
-    public PlaylistSnapshot? TryRead(string? currentTitle, string? currentArtist) =>
-        TryReadWithSource(currentTitle, currentArtist, out _);
+    public PlaylistSnapshot? TryRead(string? currentTitle, string? currentArtist, string? songId = null) =>
+        TryReadWithSource(currentTitle, currentArtist, out _, songId);
 
     /// <summary>
     /// Single-pass non-sleeping check for whether NetEase's persisted
@@ -90,12 +90,13 @@ internal sealed class NetEaseQueueReader
     public PlaylistSnapshot? TryReadWithSource(
         string? currentTitle,
         string? currentArtist,
-        out string activePlaylistId)
+        out string activePlaylistId,
+        string? songId = null)
     {
         activePlaylistId = string.Empty;
         foreach (var path in GetCandidateFiles())
         {
-            var snapshot = TryReadFile(path, currentTitle, currentArtist, out var playlistId, out var isConfirmedEmpty);
+            var snapshot = TryReadFile(path, currentTitle, currentArtist, songId, out var playlistId, out var isConfirmedEmpty);
             if (snapshot is not null)
             {
                 activePlaylistId = playlistId;
@@ -247,6 +248,7 @@ internal sealed class NetEaseQueueReader
         string path,
         string? currentTitle,
         string? currentArtist,
+        string? songId,
         out string activePlaylistId,
         out bool isConfirmedEmpty)
     {
@@ -270,7 +272,7 @@ internal sealed class NetEaseQueueReader
                         return new PlaylistSnapshot
                         {
                             Items = new List<PlaylistItem>(cachedQueueItems),
-                            CurrentIndex = FindCurrentIndex(cachedQueueItems, currentTitle, currentArtist),
+                            CurrentIndex = FindCurrentIndex(cachedQueueItems, currentTitle, currentArtist, songId),
                             PlaylistName = cachedQueueName,
                         };
                     }
@@ -400,13 +402,12 @@ internal sealed class NetEaseQueueReader
                         continue;
                     }
 
-                    var artists = ReadArtists(track.Value);
                     JsonElement? outerPrivilege = entry.TryGetProperty("privilege", out var entryPriv)
                         && entryPriv.ValueKind == JsonValueKind.Object
                         ? entryPriv
                         : null;
                     var availability = PlaylistItemAvailability.FromNetEaseTrack(track.Value, outerPrivilege);
-                    items.Add(new PlaylistItem(id, name, string.Join(" / ", artists))
+                    items.Add(ReadTrack(track.Value, id, name) with
                     {
                         IsPlayable = availability.IsPlayable,
                         AvailabilityReason = availability.Reason,
@@ -445,7 +446,7 @@ internal sealed class NetEaseQueueReader
                 return new PlaylistSnapshot
                 {
                     Items = items,
-                    CurrentIndex = FindCurrentIndex(items, currentTitle, currentArtist),
+                    CurrentIndex = FindCurrentIndex(items, currentTitle, currentArtist, songId),
                     PlaylistName = playlistName,
                 };
             }
@@ -547,6 +548,66 @@ internal sealed class NetEaseQueueReader
         return null;
     }
 
+    internal static PlaylistItem ReadTrack(JsonElement track, string id, string title)
+    {
+        if (!track.TryGetProperty("album", out var album) || album.ValueKind != JsonValueKind.Object)
+            track.TryGetProperty("al", out album);
+        if (!int.TryParse(GetString(track, "duration"), out var ms))
+            int.TryParse(GetString(track, "dt"), out ms);
+
+        var url = GetString(album, "picUrl");
+        var cover = Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            && uri.IsDefaultPort && uri.UserInfo.Length == 0
+            && uri.Host.EndsWith(".music.126.net", StringComparison.OrdinalIgnoreCase)
+            ? "https://" + uri.Host + uri.AbsolutePath + "?param=500y500" : string.Empty;
+        return new PlaylistItem(id, title, string.Join(" / ", ReadArtists(track)))
+        {
+            AlbumName = GetString(album, "name"), CoverUrl = cover, DurationMs = Math.Max(0, ms),
+        };
+    }
+
+    internal static bool MatchesTrack(PlaylistItem item, string? title, string? artist) =>
+        TrackMatching.SameTitle(title, item.Title) && (string.IsNullOrWhiteSpace(artist)
+            || TrackMatching.SameArtists(artist, item.Artist, allowExtra: true));
+
+    // The queue's highlighted item is a best effort UI guess. SMTC can send
+    // just the first singer, so do not use that guess for version-specific media.
+    internal static PlaylistItem? ResolveRecording(IReadOnlyList<PlaylistItem> items, string title,
+        string artist, string album, int durationMs, string songId)
+    {
+        if (songId.Length > 0)
+        {
+            var identified = items.FirstOrDefault(item => item.Id == songId);
+            if (identified is not null && MatchesTrack(identified, title, artist)) return identified;
+            // A new ID may arrive before playingList is updated. Don't take the
+            // previous recording just because its title and lead singer match.
+            if (identified is null || TrackMatching.SameTitle(title, identified.Title)) return null;
+        }
+
+        PlaylistItem? best = null;
+        var score = -1;
+        var tied = false;
+        foreach (var item in items)
+        {
+            if (!MatchesTrack(item, title, artist)) continue;
+            var hasAlbum = album.Length > 0 && item.AlbumName.Length > 0;
+            if (hasAlbum && !TrackMatching.SameTitle(album, item.AlbumName)) continue;
+            var diff = Math.Abs((long)item.DurationMs - durationMs);
+            var hasDuration = durationMs > 0 && item.DurationMs > 0;
+            if (hasDuration && diff > 1500) continue;
+            var rank = (hasAlbum ? 4 : 0) + (hasDuration ? diff <= 500 ? 2 : 1 : 0);
+            if (rank > score)
+            {
+                best = item;
+                score = rank;
+                tied = false;
+            }
+            else if (rank == score && best?.Id != item.Id) tied = true;
+        }
+
+        return tied || (score == 0 && !TrackMatching.SameArtists(artist, best?.Artist)) ? null : best;
+    }
+
     private static List<string> ReadArtists(JsonElement track)
     {
         var result = new List<string>();
@@ -608,73 +669,52 @@ internal sealed class NetEaseQueueReader
         };
     }
 
-    private static int FindCurrentIndex(
+    internal static int FindCurrentIndex(
         IReadOnlyList<PlaylistItem> items,
         string? currentTitle,
-        string? currentArtist)
+        string? currentArtist,
+        string? songId = null)
     {
-        var title = Normalize(currentTitle);
-        var artist = Normalize(currentArtist);
+        if (!string.IsNullOrEmpty(songId))
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i].Id == songId && MatchesTrack(items[i], currentTitle, currentArtist)) return i;
+            }
+        }
+
+        var title = TrackMatching.Normalize(currentTitle);
         if (title.Length == 0)
         {
             return -1;
         }
 
-        var titleOnlyMatch = -1;
-        var fuzzyTitleOnlyMatch = -1;
+        var bestIndex = -1;
+        var bestScore = -1;
         for (var index = 0; index < items.Count; index++)
         {
             var item = items[index];
-            var candidateTitle = Normalize(item.Title);
+            var candidateTitle = TrackMatching.Normalize(item.Title);
             var exact = candidateTitle == title;
-            var fuzzy = !exact
-                && title.Length >= 4
-                && candidateTitle.Length >= 4
-                && (candidateTitle.Contains(title, StringComparison.Ordinal)
-                    || title.Contains(candidateTitle, StringComparison.Ordinal));
-            if (!exact && !fuzzy)
+            if (!exact && (title.Length < 4 || candidateTitle.Length < 4
+                || (!candidateTitle.Contains(title, StringComparison.Ordinal)
+                    && !title.Contains(candidateTitle, StringComparison.Ordinal))))
             {
                 continue;
             }
 
-            if (exact && titleOnlyMatch < 0)
+            // A collaboration may precede a solo recording with the same title.
+            var score = exact ? 4 : 0;
+            if (TrackMatching.SameArtists(currentArtist, item.Artist)) score += 2;
+            else if (TrackMatching.SameArtists(currentArtist, item.Artist, allowExtra: true)) score++;
+            if (score == 6) return index;
+            if (score > bestScore)
             {
-                titleOnlyMatch = index;
-            }
-            else if (fuzzy && fuzzyTitleOnlyMatch < 0)
-            {
-                fuzzyTitleOnlyMatch = index;
-            }
-
-            var candidateArtist = Normalize(item.Artist);
-            if (artist.Length > 0
-                && candidateArtist.Length > 0
-                && (candidateArtist.Contains(artist, StringComparison.Ordinal)
-                    || artist.Contains(candidateArtist, StringComparison.Ordinal)))
-            {
-                return index;
+                bestScore = score;
+                bestIndex = index;
             }
         }
 
-        return titleOnlyMatch >= 0 ? titleOnlyMatch : fuzzyTitleOnlyMatch;
-    }
-
-    private static string Normalize(string? value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return string.Empty;
-        }
-
-        var builder = new StringBuilder(value.Length);
-        foreach (var character in value)
-        {
-            if (char.IsLetterOrDigit(character))
-            {
-                builder.Append(char.ToLowerInvariant(character));
-            }
-        }
-
-        return builder.ToString();
+        return bestIndex;
     }
 }

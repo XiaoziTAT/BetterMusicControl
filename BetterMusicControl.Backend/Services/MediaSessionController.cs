@@ -67,11 +67,13 @@ internal sealed class MediaSessionController : IDisposable
     private bool smtcObservedPausedOnTrack;
     private DateTimeOffset smtcPausedLastUpdatedTime;
     private DateTimeOffset smtcLastResumeUtc;
-    private string lyricTrackKey = string.Empty;
-    private string lyricSongId = string.Empty;
-    private string resolvedQueueArtist = string.Empty;
-    private long lyricIdRetryAfterTicks;
-    private long lyricIdRetryUntilTicks;
+    private string netEaseLookupKey = string.Empty;
+    private PlaylistItem? netEaseRecording;
+    private long nextQueueRetryTick;
+    private int mediaRevision;
+    private int lastCoverRevision;
+    private long nextNetEaseCoverCheck;
+    private string netEaseCoverUrl = string.Empty;
     private string pendingPlaybackMode = string.Empty;
     private long pendingPlaybackModeUntilTicks;
     private string cachedCoverTrackKey = string.Empty;
@@ -166,7 +168,7 @@ internal sealed class MediaSessionController : IDisposable
         var snap = Current;
         if (IsNetEaseSource(snap.SourceAppUserModelId))
         {
-            return userPlaylistsReader.GetPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist);
+            return userPlaylistsReader.GetPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist, playbackLog.TrackedSongId);
         }
 
         if (IsQqMusicSource(snap.SourceAppUserModelId))
@@ -437,7 +439,7 @@ internal sealed class MediaSessionController : IDisposable
             var cleanPlaylistId = (playlistId ?? string.Empty).Trim();
             var hasNumericPlaylistId = cleanPlaylistId.Length > 0 && cleanPlaylistId.All(char.IsAsciiDigit);
 
-            var liveQueue = queueReader.TryReadWithSource(latest.Title, latest.Artist, out var activePlaylistId);
+            var liveQueue = queueReader.TryReadWithSource(latest.Title, latest.Artist, out var activePlaylistId, playbackLog.TrackedSongId);
             var liveMatchesOrdered = liveQueue is { Items.Count: > 0 }
                 && orderedSongIds is { Length: > 0 }
                 && QueueBelongsToPlaylist(liveQueue.Items, orderedSongIds);
@@ -910,7 +912,7 @@ internal sealed class MediaSessionController : IDisposable
         var snap = Current;
         if (IsNetEaseSource(snap.SourceAppUserModelId))
         {
-            var playlist = queueReader.TryRead(currentTitle, currentArtist);
+            var playlist = queueReader.TryRead(currentTitle, currentArtist, playbackLog.TrackedSongId);
             if (playlist is not null)
             {
                 lock (netEaseQueueCacheGate)
@@ -1201,7 +1203,7 @@ internal sealed class MediaSessionController : IDisposable
         var timelineAttached = false;
         try
         {
-            target.MediaPropertiesChanged += OnSmtcSessionChanged;
+            target.MediaPropertiesChanged += OnMediaPropertiesChanged;
             mediaAttached = true;
             target.PlaybackInfoChanged += OnSmtcSessionChanged;
             playbackAttached = true;
@@ -1227,7 +1229,7 @@ internal sealed class MediaSessionController : IDisposable
 
             if (mediaAttached)
             {
-                try { target.MediaPropertiesChanged -= OnSmtcSessionChanged; } catch { }
+                try { target.MediaPropertiesChanged -= OnMediaPropertiesChanged; } catch { }
             }
         }
     }
@@ -1240,7 +1242,7 @@ internal sealed class MediaSessionController : IDisposable
             return;
         }
 
-        try { prev.MediaPropertiesChanged -= OnSmtcSessionChanged; } catch { }
+        try { prev.MediaPropertiesChanged -= OnMediaPropertiesChanged; } catch { }
         try { prev.PlaybackInfoChanged -= OnSmtcSessionChanged; } catch { }
         try { prev.TimelinePropertiesChanged -= OnSmtcSessionChanged; } catch { }
     }
@@ -1255,6 +1257,12 @@ internal sealed class MediaSessionController : IDisposable
     private bool cachedNetEaseQueueEmptyDiag;
 
     public void SetSessionChangedCallback(Action? callback) => Volatile.Write(ref onSessionChanged, callback);
+
+    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    {
+        Interlocked.Increment(ref mediaRevision);
+        OnSmtcSessionChanged(sender, args);
+    }
 
     private void OnSmtcSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args)
     {
@@ -1578,25 +1586,34 @@ internal sealed class MediaSessionController : IDisposable
         }
     }
 
-    private (string SongId, string FullArtist) ResolveNetEaseTrackMetadata(string title, string artist)
+    private PlaylistItem? ResolveNetEaseRecording(string title, string artist, string album, int durationMs, int revision, string id)
     {
-        try
+        var key = $"{title}\u001f{artist}\u001f{album}\u001f{durationMs}\u001f{id}\u001f{revision}";
+        var now = Environment.TickCount64;
+        if (key != netEaseLookupKey || now >= nextQueueRetryTick)
         {
-            var snapshot = queueReader.TryRead(title, artist);
-            if (snapshot is not null
-                && snapshot.CurrentIndex >= 0
-                && snapshot.CurrentIndex < snapshot.Items.Count)
-            {
-                var item = snapshot.Items[snapshot.CurrentIndex];
-                return (item.Id, item.Artist ?? string.Empty);
-            }
-        }
-        catch
-        {
-            // Fall back to the public title/artist search.
+            netEaseLookupKey = key;
+            var queue = queueReader.TryRead(null, null);
+            netEaseRecording = queue is null ? null : NetEaseQueueReader.ResolveRecording(
+                queue.Items, title, artist, album, durationMs, id);
+            // Queue saves can lag the ID change. Never keep the previous assignment.
+            nextQueueRetryTick = now + (netEaseRecording is null ? 2500 : 30000);
         }
 
-        return (string.Empty, string.Empty);
+        var candidateId = netEaseRecording?.Id ?? string.Empty;
+        if (candidateId.Length == 0 && id.Length > 0)
+        {
+            var existingDetail = lyrics.GetNetEaseDetail(id);
+            if (existingDetail is not null && NetEaseQueueReader.MatchesTrack(existingDetail, title, artist))
+                candidateId = id;
+            else
+                lyrics.RequestBySongId(id, title, artist);
+        }
+        if (candidateId.Length == 0 || !candidateId.All(char.IsAsciiDigit)) return netEaseRecording;
+        lyrics.RequestBySongId(candidateId, title, artist);
+        if (netEaseRecording is { CoverUrl.Length: > 0 }) return netEaseRecording;
+        var detail = lyrics.GetNetEaseDetail(candidateId);
+        return detail is not null && NetEaseQueueReader.MatchesTrack(detail, title, artist) ? detail : netEaseRecording;
     }
 
     private string ResolveDisplayArtist(
@@ -1604,44 +1621,21 @@ internal sealed class MediaSessionController : IDisposable
         string title,
         string smtcArtist,
         string smtcAlbumArtist,
-        QqMusicNativeSnapshot? qqNativeSnapshot,
+        LyricsProvider.QqResult? qqResult,
         KugouNativeSnapshot? kugouSnapshot)
     {
+        if (IsQqMusicSource(sourceId))
+        {
+            return TrackMatching.DisplayArtist(smtcArtist, qqResult?.Artist, smtcAlbumArtist, recordingConfirmed: true);
+        }
+
         var best = smtcArtist.Trim();
         if (IsEnrichedArtist(smtcAlbumArtist, best))
         {
             best = smtcAlbumArtist.Trim();
         }
 
-        if (IsNetEaseSource(sourceId))
-        {
-            if (IsEnrichedArtist(resolvedQueueArtist, smtcArtist))
-            {
-                best = resolvedQueueArtist.Trim();
-            }
-        }
-        else if (IsQqMusicSource(sourceId) && qqNativeSnapshot is { SongId: > 0 } qqRead)
-        {
-            var artistCacheKey = $"qq|{sourceId}|{qqRead.SongId}|{title}|{smtcArtist}";
-            string? queueArtist;
-            if (string.Equals(artistCacheKey, cachedDisplayArtistKey, StringComparison.Ordinal))
-            {
-                queueArtist = cachedDisplayArtistValue;
-            }
-            else
-            {
-                queueArtist = qqQueueReader.TryFindArtist(qqRead.SongId, title, smtcArtist) ?? string.Empty;
-                cachedDisplayArtistKey = artistCacheKey;
-                cachedDisplayArtistValue = queueArtist;
-            }
-
-            if (!string.IsNullOrWhiteSpace(queueArtist)
-                && (queueArtist.Trim().Length > best.Length || IsEnrichedArtist(queueArtist, best)))
-            {
-                best = queueArtist.Trim();
-            }
-        }
-        else if (IsKugouSource(sourceId) && kugouSnapshot is { } kugouRead)
+        if (IsKugouSource(sourceId) && kugouSnapshot is { } kugouRead)
         {
             if (kugouRead.MixSongId > 0)
             {
@@ -1897,7 +1891,7 @@ internal sealed class MediaSessionController : IDisposable
                 return false;
             }
 
-            var snapshot = queueReader.TryRead(Current.Title, Current.Artist);
+            var snapshot = queueReader.TryRead(Current.Title, Current.Artist, playbackLog.TrackedSongId);
             if (snapshot is null || snapshot.Items.Count == 0)
             {
                 return false;
@@ -2449,7 +2443,7 @@ internal sealed class MediaSessionController : IDisposable
     private async Task<bool> PlayNetEasePlaylistItemFastAsync(string songId, MediaSnapshot observed)
     {
         var snapshot = GetCachedNetEaseQueue(observed.Title, observed.Artist);
-        snapshot ??= queueReader.TryRead(observed.Title, observed.Artist);
+        snapshot ??= queueReader.TryRead(observed.Title, observed.Artist, playbackLog.TrackedSongId);
         if (snapshot is null || snapshot.Items.Count == 0)
         {
             return false;
@@ -2581,37 +2575,9 @@ internal sealed class MediaSessionController : IDisposable
             {
                 PlaylistName = cachedNetEaseQueue.PlaylistName,
                 Items = cachedNetEaseQueue.Items.ToList(),
-                CurrentIndex = FindPlaylistCurrentIndex(cachedNetEaseQueue.Items, currentTitle, currentArtist),
+                CurrentIndex = NetEaseQueueReader.FindCurrentIndex(cachedNetEaseQueue.Items, currentTitle, currentArtist, playbackLog.TrackedSongId),
             };
         }
-    }
-
-    private static int FindPlaylistCurrentIndex(List<PlaylistItem> items, string? title, string? artist)
-    {
-        if (string.IsNullOrWhiteSpace(title))
-        {
-            return -1;
-        }
-
-        var titleOnly = -1;
-        for (var index = 0; index < items.Count; index++)
-        {
-            if (!string.Equals(items[index].Title, title.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            titleOnly = titleOnly < 0 ? index : titleOnly;
-            if (string.IsNullOrWhiteSpace(artist)
-                || (!string.IsNullOrWhiteSpace(items[index].Artist)
-                    && (items[index].Artist.Contains(artist.Trim(), StringComparison.OrdinalIgnoreCase)
-                        || artist.Trim().Contains(items[index].Artist.Trim(), StringComparison.OrdinalIgnoreCase))))
-            {
-                return index;
-            }
-        }
-
-        return titleOnly;
     }
 
     private void ScheduleConditionalNetEaseQueueRebuild(List<string> orderedIds, int expectedMinCount)
@@ -3092,6 +3058,9 @@ internal sealed class MediaSessionController : IDisposable
         session = selected;
         AttachSessionEvents(session);
         var sourceId = session.SourceAppUserModelId ?? string.Empty;
+        var isNetEase = IsNetEaseSource(sourceId);
+        if (isNetEase && !shouldPollNetEaseLog) externalEvents = playbackLog.Poll();
+        var revision = Volatile.Read(ref mediaRevision);
         if (IsNetEaseSource(sourceId) && !IsNetEaseSource(currentSnapSource))
         {
             cdpBridge.InvalidateNegativeCache();
@@ -3124,7 +3093,11 @@ internal sealed class MediaSessionController : IDisposable
             isPlaying = inferredPlaying;
         }
         var title = properties.Title ?? string.Empty;
-        var artist = properties.Artist ?? properties.AlbumArtist ?? string.Empty;
+        var artist = properties.Artist?.Trim() ?? string.Empty;
+        if (artist.Length == 0 && !isQqMusic && !IsNetEaseSource(sourceId))
+        {
+            artist = properties.AlbumArtist?.Trim() ?? string.Empty;
+        }
         if (netEaseHoldUntil > 0
             && IsNetEaseSource(sourceId)
             && string.IsNullOrWhiteSpace(title))
@@ -3202,52 +3175,41 @@ internal sealed class MediaSessionController : IDisposable
 
         var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, rawTimelinePos);
 
-        var lyricsTrackChanged = !string.Equals(externalTrackKey, lyricTrackKey, StringComparison.Ordinal);
-        if (lyricsTrackChanged)
+        LyricsProvider.QqResult? qqResult = null;
+        if (isQqMusic)
         {
-            lyricTrackKey = externalTrackKey;
-            if (IsNetEaseSource(sourceId))
-            {
-                (lyricSongId, resolvedQueueArtist) = ResolveNetEaseTrackMetadata(title, artist);
-            }
-            else
-            {
-                lyricSongId = string.Empty;
-                resolvedQueueArtist = string.Empty;
-            }
-
-            lyricIdRetryAfterTicks = Environment.TickCount64 + 1500;
-            lyricIdRetryUntilTicks = Environment.TickCount64 + 15000;
+            var songId = qqNativeSnapshot is { SongId: > 0 } qq ? qq.SongId : 0;
+            var lookupArtist = songId == 0 && artist.Length == 0 ? properties.AlbumArtist?.Trim() ?? string.Empty : artist;
+            var track = new LyricsProvider.QqTrack(
+                songId, title.Trim(), lookupArtist, properties.AlbumTitle?.Trim() ?? string.Empty,
+                (int)Math.Clamp(Math.Round(timelineProjection.Duration.TotalSeconds), 0, int.MaxValue));
+            qqResult = lyrics.RequestQq(track);
+            externalTrackKey += $"\u001f{track.SongId}\u001f{track.Artist}\u001f{track.Album}";
         }
-        else if (IsNetEaseSource(sourceId)
-                 && (lyricSongId.Length == 0 || resolvedQueueArtist.Length == 0)
-                 && Environment.TickCount64 >= lyricIdRetryAfterTicks
-                 && Environment.TickCount64 < lyricIdRetryUntilTicks)
+        else
         {
-            // The queue file can lag behind a track change by a moment; retry a
-            // few times for the exact NetEase song id and full multi-artist list
-            // so version-specific tracks and collaborations resolve accurately.
-            var (retriedId, retriedArtist) = ResolveNetEaseTrackMetadata(title, artist);
-            if (retriedId.Length > 0)
-            {
-                lyricSongId = retriedId;
-            }
-
-            if (retriedArtist.Length > 0)
-            {
-                resolvedQueueArtist = retriedArtist;
-            }
-
-            lyricIdRetryAfterTicks = Environment.TickCount64 + 1500;
+            lyrics.StopQq();
         }
 
-        var displayArtist = ResolveDisplayArtist(
-            sourceId,
-            title,
-            artist,
-            properties.AlbumArtist ?? string.Empty,
-            qqNativeSnapshot,
-            kugouSnapshot);
+        var trackedId = isNetEase ? playbackLog.TrackedSongId : string.Empty;
+        var recording = isNetEase
+            ? ResolveNetEaseRecording(title, artist, properties.AlbumTitle?.Trim() ?? string.Empty,
+                (int)Math.Clamp(timelineProjection.Duration.TotalMilliseconds, 0, int.MaxValue), revision, trackedId)
+            : null;
+        var lyricSongId = recording is not null && recording.Id.All(char.IsAsciiDigit) ? recording.Id : string.Empty;
+        if (isNetEase)
+        {
+            externalTrackKey += $"\u001f{lyricSongId}\u001f{properties.AlbumTitle}\u001f{trackedId}";
+        }
+        else
+        {
+            netEaseLookupKey = string.Empty;
+            netEaseRecording = null;
+        }
+
+        var displayArtist = isNetEase
+            ? TrackMatching.DisplayArtist(artist, recording?.Artist, properties.AlbumArtist, recordingConfirmed: true)
+            : ResolveDisplayArtist(sourceId, title, artist, properties.AlbumArtist ?? string.Empty, qqResult, kugouSnapshot);
 
         KugouTrackMetadata kugouTrackMeta = default;
         var hasKugouTrackMeta = isKugou
@@ -3263,11 +3225,8 @@ internal sealed class MediaSessionController : IDisposable
                 ? TimeSpan.FromMilliseconds(kugouTrackMeta.DurationMilliseconds)
                 : timelineProjection.Duration;
 
-        if (lyricSongId.Length > 0)
-        {
-            lyrics.RequestBySongId(lyricSongId, title, artist);
-        }
-        else
+        var awaitingDetail = trackedId.Length > 0 && lyricSongId.Length == 0;
+        if (lyricSongId.Length == 0 && !isQqMusic && !awaitingDetail)
         {
             lyrics.Request(
                 title,
@@ -3288,7 +3247,8 @@ internal sealed class MediaSessionController : IDisposable
             timeline.LastUpdatedTime,
             externalEvents,
             refreshTimelineEpoch,
-            smtcTimelinePreResume);
+            smtcTimelinePreResume,
+            qqResult);
         if (kugouSnapshot is { DurationMilliseconds: > 0 } kugouTimeline)
         {
             // KuGou's SMTC timeline is all zeros; its native song object is the
@@ -3340,8 +3300,6 @@ internal sealed class MediaSessionController : IDisposable
             RecordSessionHistory(sourceId, title, displayArtist);
         }
 
-        var lyricState = lyrics.GetCurrentLineState(title, artist, effectiveTimeline.Position, effectiveTimeline.Duration);
-        var lyricText = lyricState.Text;
         var volumeState = audioVolume.GetVolume(sourceId);
         var playbackMode = string.Empty;
         if (IsNetEaseSource(sourceId))
@@ -3385,18 +3343,27 @@ internal sealed class MediaSessionController : IDisposable
         string coverPath;
         System.Numerics.Vector4 accent;
         string blurredPath;
+        var netEaseUrl = recording?.CoverUrl ?? string.Empty;
         var coverTrackChanged = !string.Equals(externalTrackKey, cachedCoverTrackKey, StringComparison.Ordinal);
+        if (isNetEase && (revision != lastCoverRevision || netEaseCoverUrl != netEaseUrl))
+        {
+            coverTrackChanged = true;
+        }
         if (coverTrackChanged)
         {
             // Remember previous cover so if the new thumbnail already has a distinct
             // content hash we can finish settling immediately instead of re-reading for 2s.
             prevTrackCoverForSettle = cachedCoverPath;
             coverTrackSettleUntilTicks = Environment.TickCount64 + 2000;
+            lastCoverRevision = revision;
+            netEaseCoverUrl = netEaseUrl;
+            nextNetEaseCoverCheck = 0;
         }
 
         var coverNowTicks = Environment.TickCount64;
         var cachedCoverValid = false;
         if (options.NeedsCover
+            && (!isNetEase || coverNowTicks < nextNetEaseCoverCheck)
             && !coverTrackChanged
             && coverNowTicks >= coverTrackSettleUntilTicks
             && cachedCoverPath.Length > 0)
@@ -3440,9 +3407,44 @@ internal sealed class MediaSessionController : IDisposable
         }
         else
         {
-            coverPath = options.NeedsCover
-                ? await artwork.GetCoverAsync(properties, token)
-                : string.Empty;
+            coverPath = string.Empty;
+            if (options.NeedsCover && isNetEase && netEaseUrl.Length > 0)
+            {
+                // The thumbnail may still represent the previous song even after
+                // SMTC announces the new title. Prefer the current queue album.
+                var path = NativePlaylistCoverCache.ResolveUrl(netEaseUrl, artwork.CacheDirectory);
+                if (File.Exists(path) && CoverImageProcessor.CanDecode(path)) coverPath = path;
+                nextNetEaseCoverCheck = coverNowTicks + (coverPath.Length > 0 ? 30_000 : path.Length > 0 ? 500 : 10_000);
+            }
+            if (options.NeedsCover && coverPath.Length == 0)
+            {
+                coverPath = await artwork.GetCoverAsync(properties, token, validateImage: isQqMusic || isNetEase);
+                if (isNetEase && netEaseUrl.Length == 0) nextNetEaseCoverCheck = coverNowTicks + 5000;
+            }
+            var usingQqFallback = false;
+            if (options.NeedsCover && coverPath.Length == 0 && qqResult is { CoverUrl.Length: > 0 })
+            {
+                var fallback = NativePlaylistCoverCache.ResolveUrl(qqResult.CoverUrl, artwork.CacheDirectory);
+                if (fallback.Length == 0)
+                {
+                    // An empty path denotes a failed download. A non-existent
+                    // file with a path is still being fetched by the cache.
+                    lyrics.ReportQqCoverFailure(qqResult.CoverUrl);
+                }
+                else if (File.Exists(fallback))
+                {
+                    if (CoverImageProcessor.CanDecode(fallback))
+                    {
+                        coverPath = fallback;
+                        usingQqFallback = true;
+                    }
+                    else
+                    {
+                        lyrics.ReportQqCoverFailure(qqResult.CoverUrl);
+                    }
+                }
+            }
+
             if (options.NeedsCover
                 && coverPath.Length == 0
                 && hasKugouTrackMeta
@@ -3462,7 +3464,7 @@ internal sealed class MediaSessionController : IDisposable
                 : string.Empty;
             if (coverPath.Length > 0)
             {
-                if (!string.Equals(coverPath, prevTrackCoverForSettle, StringComparison.OrdinalIgnoreCase))
+                if (!usingQqFallback && !string.Equals(coverPath, prevTrackCoverForSettle, StringComparison.OrdinalIgnoreCase))
                 {
                     // Distinct thumbnail hash already received — end settle window early!
                     coverTrackSettleUntilTicks = 0;
@@ -3501,11 +3503,9 @@ internal sealed class MediaSessionController : IDisposable
             }
         }
 
-        if (finalPosition != effectiveTimeline.Position)
-        {
-            lyricState = lyrics.GetCurrentLineState(title, artist, finalPosition, effectiveTimeline.Duration);
-            lyricText = lyricState.Text;
-        }
+        var lyricState = awaitingDetail ? new LyricsProvider.LyricLineState(string.Empty, -1, default, default)
+            : qqResult?.LineAt(finalPosition, effectiveTimeline.Duration)
+            ?? lyrics.GetCurrentLineState(title, artist, finalPosition, effectiveTimeline.Duration, lyricSongId);
 
         Volatile.Write(ref current, new MediaSnapshot
         {
@@ -3535,7 +3535,7 @@ internal sealed class MediaSessionController : IDisposable
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
             CoverAccent = accent,
-            LyricText = lyricText,
+            LyricText = lyricState.Text,
             LyricLineIndex = lyricState.LineIndex,
             LyricLineStartSeconds = lyricState.StartTime.TotalSeconds,
             LyricLineDurationSeconds = lyricState.Duration.TotalSeconds,
@@ -3554,6 +3554,7 @@ internal sealed class MediaSessionController : IDisposable
 
     private bool TryRefreshNativeNetEaseSession(MediaRefreshOptions options, CancellationToken token)
     {
+        lyrics.StopQq();
         token.ThrowIfCancellationRequested();
         var now = Environment.TickCount64;
         if (now >= Volatile.Read(ref nextNetEaseDiagCheckTick))
@@ -3618,9 +3619,11 @@ internal sealed class MediaSessionController : IDisposable
         timelineMaxSeekTicks = 0;
 
         var prev = Volatile.Read(ref current);
-        var coverPath = string.Equals(prev.Title, title, StringComparison.Ordinal) ? prev.CoverPath : string.Empty;
-        var blurredPath = string.Equals(prev.Title, title, StringComparison.Ordinal) ? prev.BlurredCoverPath : string.Empty;
-        var accent = string.Equals(prev.Title, title, StringComparison.Ordinal) ? prev.CoverAccent : default;
+        var sameTrack = IsNetEaseSource(prev.SourceAppUserModelId) && prev.Title == title && prev.Artist == artist
+            && standbyItem?.Id == netEaseRecording?.Id;
+        var coverPath = sameTrack ? prev.CoverPath : string.Empty;
+        var blurredPath = sameTrack ? prev.BlurredCoverPath : string.Empty;
+        var accent = sameTrack ? prev.CoverAccent : default;
 
         Volatile.Write(ref current, new MediaSnapshot
         {
@@ -3652,6 +3655,7 @@ internal sealed class MediaSessionController : IDisposable
 
     private void ResetNoSessionState()
     {
+        lyrics.StopQq();
         timelineStartTicks = 0;
         timelineEndTicks = 0;
         timelineMinSeekTicks = 0;
@@ -3671,9 +3675,8 @@ internal sealed class MediaSessionController : IDisposable
         smtcObservedPausedOnTrack = false;
         smtcPausedLastUpdatedTime = default;
         smtcLastResumeUtc = default;
-        lyricTrackKey = string.Empty;
-        lyricSongId = string.Empty;
-        resolvedQueueArtist = string.Empty;
+        netEaseLookupKey = string.Empty;
+        netEaseRecording = null;
         cachedCoverTrackKey = string.Empty;
         cachedCoverPath = string.Empty;
         cachedBlurredPath = string.Empty;
@@ -3682,6 +3685,7 @@ internal sealed class MediaSessionController : IDisposable
 
     private bool TryRefreshNativeKugouSession(MediaRefreshOptions options, CancellationToken token, long refreshTimelineEpoch)
     {
+        lyrics.StopQq();
         token.ThrowIfCancellationRequested();
         const string sourceId = "KuGou.exe";
 
@@ -3735,7 +3739,7 @@ internal sealed class MediaSessionController : IDisposable
             title,
             artist,
             string.Empty,
-            qqNativeSnapshot: null,
+            qqResult: null,
             kugouSnapshot: hasLive ? liveSnapshot : null);
         if (hasTrackMeta && IsEnrichedArtist(trackMeta.Artist, displayArtist))
         {
@@ -3790,13 +3794,8 @@ internal sealed class MediaSessionController : IDisposable
         timelineMinSeekTicks = 0;
         timelineMaxSeekTicks = timelineEndTicks;
 
-        var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
-        if (!string.Equals(externalTrackKey, lyricTrackKey, StringComparison.Ordinal))
-        {
-            lyricTrackKey = externalTrackKey;
-            lyricSongId = string.Empty;
-            resolvedQueueArtist = string.Empty;
-        }
+        netEaseLookupKey = string.Empty;
+        netEaseRecording = null;
 
         var fileHash = hasTrackMeta && !string.IsNullOrWhiteSpace(trackMeta.FileHash)
             ? trackMeta.FileHash
@@ -3904,10 +3903,15 @@ internal sealed class MediaSessionController : IDisposable
         DateTimeOffset smtcLastUpdatedTime,
         NetEasePlaybackLogReader.LogEvents externalEvents,
         long refreshTimelineEpoch,
-        bool smtcTimelinePreResume)
+        bool smtcTimelinePreResume,
+        LyricsProvider.QqResult? qqResult)
     {
         var duration = smtc.Duration;
-        if (duration <= TimeSpan.Zero && lyrics.TryGetDuration(title, artist, out var metadataDuration))
+        if (duration <= TimeSpan.Zero && qqResult is not null)
+        {
+            duration = TimeSpan.FromMilliseconds(qqResult.DurationMs);
+        }
+        else if (duration <= TimeSpan.Zero && lyrics.TryGetDuration(title, artist, out var metadataDuration, songId))
         {
             duration = metadataDuration;
         }
@@ -3920,6 +3924,7 @@ internal sealed class MediaSessionController : IDisposable
 
         var isNetEase = IsNetEaseSource(sourceId);
         var key = sourceId + "\u001f" + title + "\u001f" + artist;
+        if (isNetEase) key += "\u001f" + songId;
         var now = DateTime.UtcNow;
 
         TimeSpan AdvanceFromAnchor(TimeSpan basePosition, DateTime anchorUtc)

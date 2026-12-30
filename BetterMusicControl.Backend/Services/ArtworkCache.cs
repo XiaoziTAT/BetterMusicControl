@@ -36,17 +36,15 @@ internal sealed class ArtworkCache
 
     public async Task<string> GetCoverAsync(
         GlobalSystemMediaTransportControlsSessionMediaProperties properties,
-        CancellationToken token)
+        CancellationToken token,
+        bool validateImage = false)
     {
-        if (properties.Thumbnail is null)
-        {
-            return string.Empty;
-        }
-
         try
         {
             token.ThrowIfCancellationRequested();
-            using var stream = await properties.Thumbnail.OpenReadAsync().AsTask(token).ConfigureAwait(false);
+            var thumbnail = properties.Thumbnail;
+            if (thumbnail is null) return string.Empty;
+            using var stream = await thumbnail.OpenReadAsync().AsTask(token).ConfigureAwait(false);
             if (stream.Size == 0 || stream.Size > MaxThumbnailBytes)
             {
                 // Never cache a truncated image: a half PNG/JPEG would fail
@@ -91,7 +89,8 @@ internal sealed class ArtworkCache
 
             var fileName = CoverCachePolicy.GetCoverFileName(bytes, stream.ContentType);
             var path = Path.Combine(CacheDirectory, fileName);
-            if (File.Exists(path) && new FileInfo(path).Length > 0)
+            if (File.Exists(path) && new FileInfo(path).Length == total
+                && (!validateImage || CoverImageProcessor.CanDecode(path)))
             {
                 Touch(path);
                 return path;
@@ -101,6 +100,7 @@ internal sealed class ArtworkCache
             try
             {
                 await File.WriteAllBytesAsync(tempPath, bytes, token).ConfigureAwait(false);
+                if (validateImage && !CoverImageProcessor.CanDecode(tempPath)) return string.Empty;
                 File.Move(tempPath, path, overwrite: true);
             }
             finally
@@ -113,7 +113,7 @@ internal sealed class ArtworkCache
 
             return path;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             throw;
         }

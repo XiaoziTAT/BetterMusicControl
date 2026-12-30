@@ -20,6 +20,14 @@ internal readonly record struct ResolvedVectorTuning(
 /// </summary>
 internal static class VectorRenderTuning
 {
+    // Shape coverage on the final pixel grid. A symmetric curve keeps 50%
+    // coverage fixed, unlike gamma which also thickens every stroke.
+    public static float ShapeCoverage(float coverage, float sharpness)
+    {
+        var amount = Math.Clamp(2f * (sharpness - 1f), -0.4f, 0.9f);
+        return coverage + amount * coverage * (1f - coverage) * (2f * coverage - 1f);
+    }
+
     public static bool IsDarkThemeSurface(Configuration config) => config.ThemeStyle switch
     {
         OverlayThemeStyle.Dark or OverlayThemeStyle.DeepSeekWhale or OverlayThemeStyle.GptDragon => true,
@@ -121,20 +129,20 @@ internal static class VectorRenderTuning
 
     /// <summary>
     /// Couples supersampling to the final physical font size and viewport density. Small CJK
-    /// text gets 4x coverage, regular text 3x, and very large text 2x to avoid needless work.
+    /// text and typical title sizes get 4x coverage, larger text 2x or 3x.
     /// Long lines are still reduced by OverlayVectorTextCache when their buffers would be huge.
     /// </summary>
     private static int ChooseSupersampling(float fontSizePx, float viewportHeight, float fontWeight, bool autoTune)
     {
         var size = MathF.Max(8f, fontSizePx);
         var weight = Math.Clamp(fontWeight, 0f, 1f);
-        var result = size <= 14f ? 4 : size <= 26f ? 3 : 2;
+        var result = size <= 24f ? 4 : size <= 36f ? 3 : 2;
         if (size <= 30f && (weight <= 0.32f || weight >= 0.70f))
         {
             result = Math.Min(4, result + 1);
         }
 
-        if (viewportHeight >= 2160f && size >= 20f)
+        if (viewportHeight >= 2160f && size >= 28f)
         {
             result = Math.Min(result, 3);
         }

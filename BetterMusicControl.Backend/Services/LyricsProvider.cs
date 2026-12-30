@@ -3,15 +3,16 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using BetterMusicControl.Core;
 
 namespace BetterMusicControl.Services;
 
 /// <summary>
-/// Fetches time-synced lyrics from NetEase's public lyric endpoints. Requests
+/// Fetches time-synced lyrics from QQ Music, KuGou and NetEase. Requests
 /// are coalesced per track and run in the background; a network failure simply
 /// leaves the UI showing the track title and artist.
 /// </summary>
-internal sealed class LyricsProvider : IDisposable
+internal sealed partial class LyricsProvider : IDisposable
 {
     static LyricsProvider()
     {
@@ -27,7 +28,13 @@ internal sealed class LyricsProvider : IDisposable
     private static readonly TimeSpan HttpSpacing = TimeSpan.FromMilliseconds(300);
     private const int MaxHttpResponseBytes = 2 * 1024 * 1024;
 
-    private readonly HttpClient http = CreateHttpClient();
+    private readonly HttpClient http;
+
+    internal LyricsProvider(HttpMessageHandler? handler = null)
+    {
+        http = CreateHttpClient(handler);
+    }
+
     private readonly SemaphoreSlim httpGate = new(1, 1);
     private readonly CancellationTokenSource disposeCts = new();
     private DateTime lastHttpAtUtc = DateTime.MinValue;
@@ -44,6 +51,7 @@ internal sealed class LyricsProvider : IDisposable
 
     private static readonly Regex[] CreditLinePatterns =
     [
+        new(@"^(词|曲|编曲|制作人|和音(?:编写)?|弦乐编写/弦乐|录音棚|录音师|音频编辑|混音室|混音师|母带处理工程师|词曲版权管理)(?:\s+[a-zA-Z /]{1,50})?\s*[:：]", RegexOptions.Compiled | RegexOptions.CultureInvariant),
         new(@"^\s*(作词|作詞|作曲|编曲|編曲|制作人|製作人|制作|製作|监制|監製|总监制|總監製|出品人|混音|混音室|母带|母帶|母带工程|母帶工程|录音|錄音|录音室|錄音室|录音棚|錄音棚|人声录音|人聲錄音|人声编辑|人聲編輯|和声|和聲|和音|合音|配唱|演唱|原唱|出品|发行|發行|企划|企劃|统筹|統籌|策划|策劃|营销|營銷|版权|版權|粤语词|粵語詞|音乐总监|音樂總監|音响总监|音響總監|舞台总监|舞台總監|乐队总监|樂隊總監|音乐设计|音樂設計|乐谱|樂譜|弦乐|弦樂|键盘|鍵盤|长笛|長笛|吉他|贝斯|貝斯|打击乐|打擊樂|词|詞|曲|编|編)\s*[:：]", RegexOptions.Compiled | RegexOptions.CultureInvariant),
         new(@"^\s*(lyrics?|lyricist|words?|music|composer|arranger|arrangement|producer|produced|mixing|mixed|mastering|mastered|recording|recorded|vocals?|performed|written|engineer(?:ed|ing)?|studio|op|sp|isrc)\b[^:：\r\n]{0,24}[:：]", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
         new(@"^\s*(lyrics?|words?|music|composer|arranger|arrangement|producer|produced|mixing|mixed|mastering|mastered|recording|recorded|performed|written)\s+by\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
@@ -77,8 +85,7 @@ internal sealed class LyricsProvider : IDisposable
     private readonly HashSet<string> loading = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> failedAt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> requestVersions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> loadingSongIds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> loadedSongIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PlaylistItem> netEaseDetails = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> loadedQueryFingerprints = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> loadingQueryFingerprints = new(StringComparer.OrdinalIgnoreCase);
 
@@ -113,16 +120,13 @@ internal sealed class LyricsProvider : IDisposable
                 _ = NextRequestVersion(key);
                 loading.Remove(key);
                 loadingQueryFingerprints.Remove(key);
-                loadingSongIds.Remove(key);
                 if (cache.Count >= 64)
                 {
                     cache.Clear();
-                    loadedSongIds.Clear();
                     loadedQueryFingerprints.Clear();
                 }
 
                 cache[key] = LyricTrack.Empty;
-                loadedSongIds.Remove(key);
                 loadedQueryFingerprints[key] = fingerprint;
                 failedAt.Remove(key);
                 if (knownDuration > TimeSpan.Zero)
@@ -135,20 +139,6 @@ internal sealed class LyricsProvider : IDisposable
                     durations[key] = knownDuration;
                 }
 
-                return;
-            }
-
-            if (loadingSongIds.ContainsKey(key))
-            {
-                return;
-            }
-
-            // Do not let a bare metadata lookup overwrite an already-loaded exact songId entry.
-            if (!preferKugou
-                && string.IsNullOrEmpty(cleanHash)
-                && cache.ContainsKey(key)
-                && loadedSongIds.ContainsKey(key))
-            {
                 return;
             }
 
@@ -227,38 +217,27 @@ internal sealed class LyricsProvider : IDisposable
             return;
         }
 
-        var key = Key(title, artist);
-        var songFailKey = key + "\u001f" + songId;
+        var key = Key(title, artist, songId);
         lock (gate)
         {
-            if (loadedSongIds.TryGetValue(key, out var loadedId) && loadedId == songId)
-            {
+            if (cache.ContainsKey(key) || loading.Contains(key)
+                || (failedAt.TryGetValue(key, out var failed) && DateTime.UtcNow - failed < TimeSpan.FromSeconds(30)))
                 return;
-            }
 
-            if (loadingSongIds.TryGetValue(key, out var pendingId) && pendingId == songId)
-            {
-                return;
-            }
-
-            if (!loadingSongIds.ContainsKey(key)
-                && failedAt.TryGetValue(songFailKey, out var failed)
-                && DateTime.UtcNow - failed < TimeSpan.FromSeconds(30))
-            {
-                return;
-            }
-
-            loading.Remove(key);
-            loadingQueryFingerprints.Remove(key);
-            loadingSongIds[key] = songId;
             var version = NextRequestVersion(key);
+            loading.Add(key);
             _ = Task.Run(() => FetchBySongIdAsync(key, songId, title, artist ?? string.Empty, version));
         }
     }
 
+    public PlaylistItem? GetNetEaseDetail(string songId)
+    {
+        lock (gate) return netEaseDetails.GetValueOrDefault(songId);
+    }
+
     private int NextRequestVersion(string key)
     {
-        if (requestVersions.Count >= 256 && loading.Count == 0 && loadingSongIds.Count == 0)
+        if (requestVersions.Count >= 256 && loading.Count == 0)
         {
             requestVersions.Clear();
         }
@@ -282,14 +261,14 @@ internal sealed class LyricsProvider : IDisposable
     public string GetCurrentLine(string? title, string? artist, TimeSpan position) =>
         GetCurrentLineState(title, artist, position, TimeSpan.Zero).Text;
 
-    public LyricLineState GetCurrentLineState(string? title, string? artist, TimeSpan position, TimeSpan trackDuration)
+    public LyricLineState GetCurrentLineState(string? title, string? artist, TimeSpan position, TimeSpan trackDuration, string? songId = null)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
             return new LyricLineState(string.Empty, -1, TimeSpan.Zero, TimeSpan.Zero);
         }
 
-        var key = Key(title, artist);
+        var key = Key(title, artist, songId);
         lock (gate)
         {
             return cache.TryGetValue(key, out var track)
@@ -298,7 +277,7 @@ internal sealed class LyricsProvider : IDisposable
         }
     }
 
-    public bool TryGetDuration(string? title, string? artist, out TimeSpan duration)
+    public bool TryGetDuration(string? title, string? artist, out TimeSpan duration, string? songId = null)
     {
         duration = default;
         if (string.IsNullOrWhiteSpace(title))
@@ -308,7 +287,7 @@ internal sealed class LyricsProvider : IDisposable
 
         lock (gate)
         {
-            return durations.TryGetValue(Key(title, artist), out duration)
+            return durations.TryGetValue(Key(title, artist, songId), out duration)
                 && duration > TimeSpan.Zero;
         }
     }
@@ -337,6 +316,7 @@ internal sealed class LyricsProvider : IDisposable
 
         try
         {
+            StopQq();
             disposeCts.Cancel();
         }
         catch
@@ -356,7 +336,8 @@ internal sealed class LyricsProvider : IDisposable
         string title,
         string artist,
         int knownDurationMs,
-        CancellationToken token)
+        CancellationToken token,
+        bool strict = false)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
@@ -379,7 +360,7 @@ internal sealed class LyricsProvider : IDisposable
                     var searchUrl = string.Format(CultureInfo.InvariantCulture, template, query);
                     var json = await GetStringLimitedAsync(searchUrl, token).ConfigureAwait(false);
                     anySearchAnswered = true;
-                    var parsed = PickSongs(json, title, artist, knownDurationMs);
+                    var parsed = PickSongs(json, title, artist, knownDurationMs, strict);
                     if (parsed.Count == 0)
                     {
                         continue;
@@ -453,6 +434,11 @@ internal sealed class LyricsProvider : IDisposable
                     ? text.GetString() ?? string.Empty
                     : string.Empty;
 
+                if (strict && !MatchesHeaders(rawLrc, title, artist))
+                {
+                    continue;
+                }
+
                 if (IsInstrumentalLyricResponse(document.RootElement, rawLrc))
                 {
                     // If an exact title+artist match is explicitly marked instrumental/pure music,
@@ -468,7 +454,7 @@ internal sealed class LyricsProvider : IDisposable
 
                 if (rawLrc.Length > 0)
                 {
-                    track = ParseLrc(rawLrc);
+                    track = ParseLrc(rawLrc, strict ? title : null);
                     if (track.LineCount > 0)
                     {
                         if (meta.ArtistMatch && meta.Score >= 135 && !string.IsNullOrWhiteSpace(meta.ArtistsText))
@@ -508,7 +494,8 @@ internal sealed class LyricsProvider : IDisposable
         string artist,
         int knownDurationMs,
         string fileHash,
-        CancellationToken token)
+        CancellationToken token,
+        bool strict = false)
     {
         if (LooksNonVocal(title))
         {
@@ -566,6 +553,11 @@ internal sealed class LyricsProvider : IDisposable
                         {
                             candDur = (long)Math.Clamp(dDur, 0, long.MaxValue);
                         }
+                    }
+
+                    if (strict && !MatchesRecording(title, artist, knownDurationMs, song, singer, candDur))
+                    {
+                        continue;
                     }
 
                     var apiScore = 0;
@@ -671,6 +663,11 @@ internal sealed class LyricsProvider : IDisposable
                         continue;
                     }
 
+                    if (strict && !MatchesHeaders(rawLrc, title, artist))
+                    {
+                        continue;
+                    }
+
                     if (IsInstrumentalLrcText(rawLrc))
                     {
                         if (cand.IsOfficial || isHashQuery)
@@ -713,7 +710,7 @@ internal sealed class LyricsProvider : IDisposable
                         }
                     }
 
-                    var parsed = ParseLrc(rawLrc);
+                    var parsed = ParseLrc(rawLrc, strict ? title : null);
                     if (parsed.LineCount > 0)
                     {
                         return (parsed, false);
@@ -882,12 +879,10 @@ internal sealed class LyricsProvider : IDisposable
                         if (cache.Count >= 64)
                         {
                             cache.Clear();
-                            loadedSongIds.Clear();
                             loadedQueryFingerprints.Clear();
                         }
 
                         cache[key] = track;
-                        loadedSongIds.Remove(key);
                         loadedQueryFingerprints[key] = fingerprint;
                         failedAt.Remove(key);
                     }
@@ -914,7 +909,6 @@ internal sealed class LyricsProvider : IDisposable
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
-        string? metadataFullArtist = null;
         var lyricEndpointAnswered = false;
         var confirmedInstrumental = LooksNonVocal(title);
         try
@@ -922,6 +916,32 @@ internal sealed class LyricsProvider : IDisposable
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
             var token = linked.Token;
+            // Only ID-matched detail is eligible to supply credits or artwork.
+            using var doc = await TryGetMusicJsonAsync($"https://music.163.com/api/song/detail?ids=[{songId}]", token)
+                .ConfigureAwait(false);
+            var songs = Field(doc?.RootElement ?? default, "songs");
+            PlaylistItem? detail = null;
+            if (songs.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var song in songs.EnumerateArray())
+                {
+                    if (Field(song, "id").ToString() != songId) continue;
+                    detail = NetEaseQueueReader.ReadTrack(song, songId, Text(song, "name"));
+                    if (detail.DurationMs > 0) metadataDuration = TimeSpan.FromMilliseconds(detail.DurationMs);
+                    lock (gate)
+                    {
+                        if (netEaseDetails.Count >= 64) netEaseDetails.Clear();
+                        netEaseDetails[songId] = detail;
+                    }
+                    break;
+                }
+            }
+            // The audio log may change before the queue. Do not bind that ID's
+            // art, credits, or lyrics to a different SMTC title or lead artist.
+            if (detail is null || !TrackMatching.SameTitle(title, detail.Title)
+                || (artist.Length > 0 && !TrackMatching.SameArtists(artist, detail.Artist, allowExtra: true)))
+                return;
+
             if (confirmedInstrumental)
             {
                 track = LyricTrack.Empty;
@@ -964,42 +984,6 @@ internal sealed class LyricsProvider : IDisposable
                 }
             }
 
-            try
-            {
-                var detailUrl = $"https://music.163.com/api/song/detail?ids=[{songId}]";
-                var detailJson = await GetStringLimitedAsync(detailUrl, token).ConfigureAwait(false);
-                using var detailDocument = JsonDocument.Parse(detailJson);
-                if (detailDocument.RootElement.TryGetProperty("songs", out var songs)
-                    && songs.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var song in songs.EnumerateArray())
-                    {
-                        if (song.TryGetProperty("duration", out var durationElement)
-                            && durationElement.ValueKind == JsonValueKind.Number
-                            && durationElement.TryGetInt64(out var durationMs)
-                            && durationMs > 0)
-                        {
-                            metadataDuration = TimeSpan.FromMilliseconds(durationMs);
-                        }
-
-                        var detailArtists = ReadArtistNames(song);
-                        if (detailArtists.Count > 0)
-                        {
-                            metadataFullArtist = string.Join(" / ", detailArtists);
-                        }
-
-                        break;
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                if (token.IsCancellationRequested)
-                {
-                    throw;
-                }
-            }
-
             // Only fall back to metadata search when this exact songId had no lyric
             // payload at all (e.g. Cloud Drive upload). Never search for a different
             // song's lyrics when NetEase explicitly marked this track instrumental.
@@ -1008,7 +992,8 @@ internal sealed class LyricsProvider : IDisposable
                 var knownDurMs = metadataDuration is { } md && md > TimeSpan.Zero
                     ? (int)Math.Clamp(md.TotalMilliseconds, 0, int.MaxValue)
                     : 0;
-                var fallback = await SearchLyricsByMetadataAsync(title, artist, knownDurMs, token).ConfigureAwait(false);
+                var fallback = await SearchLyricsByMetadataAsync(title, detail?.Artist ?? artist, knownDurMs, token, strict: true)
+                    .ConfigureAwait(false);
                 if (fallback.Track is { LineCount: > 0 })
                 {
                     track = fallback.Track;
@@ -1019,10 +1004,6 @@ internal sealed class LyricsProvider : IDisposable
                 }
 
                 metadataDuration ??= fallback.Duration;
-                if (string.IsNullOrWhiteSpace(metadataFullArtist))
-                {
-                    metadataFullArtist = fallback.FullArtist;
-                }
             }
         }
         catch
@@ -1034,7 +1015,7 @@ internal sealed class LyricsProvider : IDisposable
             {
                 if (requestVersions.TryGetValue(key, out var latestVer) && latestVer == version)
                 {
-                    loadingSongIds.Remove(key);
+                    loading.Remove(key);
                 }
 
                 if (Volatile.Read(ref disposed) == 0
@@ -1051,31 +1032,16 @@ internal sealed class LyricsProvider : IDisposable
                         durations[key] = resolvedDuration;
                     }
 
-                    if (!string.IsNullOrWhiteSpace(metadataFullArtist))
-                    {
-                        if (fullArtists.Count >= 64)
-                        {
-                            fullArtists.Clear();
-                        }
-
-                        fullArtists[key] = metadataFullArtist;
-                    }
-
-                    var songFailKey = key + "\u001f" + songId;
                     if (track is not null)
                     {
                         if (cache.Count >= 64)
                         {
                             cache.Clear();
-                            loadedSongIds.Clear();
                             loadedQueryFingerprints.Clear();
                         }
 
                         cache[key] = track;
-                        loadedSongIds[key] = songId;
-                        loadedQueryFingerprints.Remove(key);
                         failedAt.Remove(key);
-                        failedAt.Remove(songFailKey);
                     }
                     else
                     {
@@ -1084,7 +1050,7 @@ internal sealed class LyricsProvider : IDisposable
                             failedAt.Clear();
                         }
 
-                        failedAt[songFailKey] = DateTime.UtcNow;
+                        failedAt[key] = DateTime.UtcNow;
                     }
                 }
             }
@@ -1103,7 +1069,11 @@ internal sealed class LyricsProvider : IDisposable
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (url.Contains("music.163.com", StringComparison.OrdinalIgnoreCase))
+            if (request.RequestUri?.Host is "c.y.qq.com" or "u.y.qq.com")
+            {
+                request.Headers.Referrer = new Uri("https://y.qq.com/");
+            }
+            else if (request.RequestUri?.Host == "music.163.com")
             {
                 request.Headers.Referrer = new Uri("https://music.163.com/");
             }
@@ -1207,7 +1177,8 @@ internal sealed class LyricsProvider : IDisposable
         string json,
         string title,
         string artist,
-        int knownDurationMs = 0)
+        int knownDurationMs = 0,
+        bool strict = false)
     {
         var resultItems = new List<(long Id, int Score, bool ArtistMatch, int DurationMs, string ArtistsText)>();
         try
@@ -1250,6 +1221,11 @@ internal sealed class LyricsProvider : IDisposable
                     {
                         durationMs = (long)Math.Clamp(dDur, 0, long.MaxValue);
                     }
+                }
+
+                if (strict && !MatchesRecording(title, artist, knownDurationMs, name, string.Join(" / ", artistNames), durationMs))
+                {
+                    continue;
                 }
 
                 var candidateTitle = Normalize(name);
@@ -1360,7 +1336,7 @@ internal sealed class LyricsProvider : IDisposable
 
         if (ArtistsMatch(artist, candidateArtists))
         {
-            score += 35;
+            score += TrackMatching.SameArtists(artist, string.Join(" / ", candidateArtists)) ? 55 : 35;
         }
 
         return score;
@@ -1472,7 +1448,7 @@ internal sealed class LyricsProvider : IDisposable
             || rawLrc.Contains("纯音乐，请鉴赏", StringComparison.Ordinal)
             || rawLrc.Contains("没有填词", StringComparison.Ordinal));
 
-    private static LyricTrack ParseLrc(string lrc)
+    private static LyricTrack ParseLrc(string lrc, string? title = null)
     {
         var entries = new List<(TimeSpan Time, string Text)>();
         var offsetMs = 0.0;
@@ -1549,6 +1525,12 @@ internal sealed class LyricsProvider : IDisposable
             if (text.Contains("纯音乐，请欣赏", StringComparison.Ordinal)
                 || text.Contains("纯音乐,请欣赏", StringComparison.Ordinal)
                 || text.Contains("暂无歌词", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (title is not null && timestamps[0].TotalSeconds < 5 && text.IndexOf(" - ", StringComparison.Ordinal) is > 0 and var split
+                && TrackMatching.SameTitle(title, text[..split]))
             {
                 continue;
             }
@@ -1799,18 +1781,19 @@ internal sealed class LyricsProvider : IDisposable
         return false;
     }
 
-    private static string Key(string title, string? artist) =>
-        title.Trim().ToLowerInvariant() + "\u001f" + (artist ?? string.Empty).Trim().ToLowerInvariant();
+    private static string Key(string title, string? artist, string? songId = null) =>
+        !string.IsNullOrEmpty(songId) ? "netease-id:" + songId
+            : title.Trim().ToLowerInvariant() + "\u001f" + (artist ?? string.Empty).Trim().ToLowerInvariant();
 
-    private static HttpClient CreateHttpClient()
+    private static HttpClient CreateHttpClient(HttpMessageHandler? handler)
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var client = new HttpClient(handler ?? new HttpClientHandler()) { Timeout = TimeSpan.FromSeconds(10) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36");
         return client;
     }
 
-    private sealed class LyricTrack
+    internal sealed class LyricTrack
     {
         public static readonly LyricTrack Empty = new([]);
 

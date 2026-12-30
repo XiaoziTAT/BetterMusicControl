@@ -33,11 +33,8 @@ internal enum HdIcon
 }
 
 /// <summary>
-/// Hybrid HD vector icon renderer:
-/// - Static triple-mip atlases (24px, 48px, 96px) for rotation animations and instant fallback.
-/// - Dynamic 1:1 exact integer-pixel GPU texture cache resampled from the 512x512-supersampled
-///   96px master alpha masks via exact continuous-area integration + optical sharpness curve so
-///   every icon renders 1:1 pixel-locked with zero GPU bilinear blur at any UI scale.
+/// Resamples 96px master masks to the displayed size. Static 24/48/96px
+/// atlases are available when the dynamic texture cannot be built.
 /// </summary>
 internal sealed class OverlayIconAtlas : IDisposable
 {
@@ -129,23 +126,24 @@ internal sealed class OverlayIconAtlas : IDisposable
         }
 
         var tint = ColorPack.Rgba(color);
-        var snappedSize = Math.Clamp((int)MathF.Round(drawSize), 6, 96);
+        var snappedSize = Math.Max(6, (int)MathF.Round(drawSize));
         var isRotated = MathF.Abs(rotationRadians) >= 0.001f;
         var isSqueezed = MathF.Abs(scaleX - 1f) >= 0.005f;
-        var isSmoothMotion = animating || isRotated || isSqueezed || MathF.Abs(drawSize - snappedSize) >= 0.06f;
+        // A fractional layout size (e.g. 24 * 0.72) does not imply motion.
+        var isSmoothMotion = animating || isRotated || isSqueezed;
 
         // Use exact 1:1 dynamically resampled icon texture when crisp vector mode is enabled.
         // During smooth hover/press/spring animations, reuse the button's stable rest-size
         // texture and sample at continuous sub-pixel coordinates (zero per-frame texture churn
         // and silky 60/120/144+ FPS fluid scaling instead of choppy 1px integer steps).
-        var rawTargetPx = baseDrawSize > 1f
+        var rawTargetPx = isSmoothMotion && baseDrawSize > 1f
             ? (int)MathF.Round(baseDrawSize)
             : snappedSize;
         var isProceduralIcon = (int)icon >= AtlasIconCount;
         var useDynamic = (useCrispVector || isProceduralIcon)
             && masterMasks96 is not null
-            && (rawTargetPx <= 72 || isProceduralIcon);
-        var targetTexPx = Math.Clamp(rawTargetPx, 6, isProceduralIcon ? LargeCellIconPx : 72);
+            && (rawTargetPx <= LargeCellIconPx || isProceduralIcon);
+        var targetTexPx = Math.Clamp(rawTargetPx, 6, LargeCellIconPx);
         if (useDynamic
             && TryGetOrBuildDynamicIcon(icon, targetTexPx, sharpness, out var dynamicTex)
             && dynamicTex is not null)
@@ -192,7 +190,7 @@ internal sealed class OverlayIconAtlas : IDisposable
             return false;
         }
 
-        // Static triple-mip fallback (used when vector icon mode is off or for >72px sizes).
+        // Static triple-mip fallback (used when vector icon mode is off or for >96px sizes).
         var (selectedAtlas, iconPx) = drawSize <= 20f
             ? (atlas24, TinyCellIconPx)
             : drawSize <= 40f
@@ -317,7 +315,6 @@ internal sealed class OverlayIconAtlas : IDisposable
     {
         var rgba = new byte[targetPx * targetPx * 4];
         var ratio = (float)LargeCellIconPx / targetPx;
-        var invGamma = 1f / Math.Clamp(sharpness, 0.85f, 1.55f);
 
         for (var oy = 0; oy < targetPx; oy++)
         {
@@ -360,19 +357,11 @@ internal sealed class OverlayIconAtlas : IDisposable
                 }
 
                 var rawA = weightSum > 0f ? Math.Clamp(sum / (weightSum * 255f), 0f, 1f) : 0f;
-                if (rawA > 1e-4f)
-                {
-                    var shaped = rawA >= 1f ? 1f : MathF.Pow(rawA, invGamma);
-                    var aByte = (byte)Math.Clamp((int)MathF.Round(shaped * 255f), 0, 255);
-                    if (aByte > 0)
-                    {
-                        var dstIdx = dstRow + ox * 4;
-                        rgba[dstIdx] = 255;
-                        rgba[dstIdx + 1] = 255;
-                        rgba[dstIdx + 2] = 255;
-                        rgba[dstIdx + 3] = aByte;
-                    }
-                }
+                // Keep white RGB even in transparent texels. Straight-alpha
+                // bilinear filtering otherwise darkens the moving silhouette.
+                var dstIdx = dstRow + ox * 4;
+                rgba[dstIdx] = rgba[dstIdx + 1] = rgba[dstIdx + 2] = 255;
+                rgba[dstIdx + 3] = (byte)MathF.Round(VectorRenderTuning.ShapeCoverage(rawA, sharpness) * 255f);
             }
         }
 

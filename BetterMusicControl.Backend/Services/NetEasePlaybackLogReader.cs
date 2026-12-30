@@ -70,6 +70,12 @@ internal sealed class NetEasePlaybackLogReader
     private string currentMode = string.Empty;
     private bool? smtcEnabled;
 
+    // Poll().Start is transient. This also covers a paused track on plugin reload.
+    public string TrackedSongId
+    {
+        get { lock (pollLock) return trackedSongId; }
+    }
+
     public string CurrentMode
     {
         get
