@@ -4,6 +4,9 @@ namespace BetterMusicControl.Windows;
 
 internal static class OverlayLayout
 {
+    internal const float ModernCoverSize = 70f;
+    internal const float ModernCoverLeft = 14f;
+    internal const float ModernCoverTop = 8f;
     internal const float ModernTextX = 96f;
 
     internal static (float FirstSize, float SecondSize, float Gap, float TotalHeight) ComputeHeaderLayout(

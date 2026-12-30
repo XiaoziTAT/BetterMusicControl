@@ -71,6 +71,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private readonly DependencyService dependencies;
     private int startupAutoLaunchScheduled;
 
+    internal QuickLaunchService Launcher => launcher;
     internal IPlaybackActions PlaybackActions => playback;
     public MediaSnapshot Current => playback.Current;
     public long TrackSwitchNonce => playback.TrackSwitchNonce;
