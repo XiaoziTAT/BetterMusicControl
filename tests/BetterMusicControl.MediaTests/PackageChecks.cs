@@ -1,3 +1,4 @@
+using System.Runtime.Loader;
 using System.IO.Compression;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -7,7 +8,7 @@ using BetterMusicControl.Backend;
 internal static class PackageChecks
 {
     // Inspect the actual shipped bytes without loading the plugin or starting any media session.
-    public static void Verify(string zipPath, Action<bool, string> check)
+    public static void Verify(string zipPath, Action<bool, string> check, bool smoke)
     {
         using var zip = ZipFile.OpenRead(zipPath);
         byte[] Read(string entry)
@@ -44,5 +45,28 @@ internal static class PackageChecks
         var backend = reader.ReadBytes(reader.ReadInt32());
         check(backend.AsSpan().SequenceEqual(File.ReadAllBytes(typeof(MediaBackend).Assembly.Location)),
             "主 DLL 内嵌后端与本次测试的后端逐字节相同");
+        if (!smoke) return;
+
+        // Opt in only on trusted, locally built archives. Do not refresh/control a player.
+        var pluginBytes = Read("BetterMusicControl.dll");
+        for (int i = 1; i <= 3; ++i)
+        {
+            var context = new AssemblyLoadContext($"BmcSmoke{i}", isCollectible: true);
+            var temp = Directory.CreateTempSubdirectory("bmc-smoke-");
+            try
+            {
+                var assembly = context.LoadFromStream(new MemoryStream(pluginBytes));
+                var type = assembly.GetType("BetterMusicControl.BackendClient", true)!;
+                using var client = (IDisposable)Activator.CreateInstance(type, temp.FullName, AppContext.BaseDirectory)!;
+                type.GetMethod("SetSessionChangedCallback")!.Invoke(client, new object?[] { null });
+                check((string?)type.GetMethod("GetLastActionError")!.Invoke(client, null) == "",
+                    $"成品主 DLL 初始化客户端并绑定后端接口，第 {i} 次");
+            }
+            finally
+            {
+                context.Unload();
+                temp.Delete(recursive: true);
+            }
+        }
     }
 }

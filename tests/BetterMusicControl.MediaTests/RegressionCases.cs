@@ -38,6 +38,29 @@ internal static class RegressionCases
         var empty = new PlaylistSnapshot { Items = null!, CurrentIndex = 99 };
         PlaylistNormalization.NormalizePlaylist(empty);
         check(empty.Items.Count == 0 && empty.CurrentIndex == -1, "不完整队列可安全显示");
+        check(QueuePlanning.BuildRotatedQqSongIds("2", ["1", "2", "3", "1"]).SequenceEqual(["2","3","1"]),
+            "QQ 队列从目标歌曲开始循环并去重");
+        check(QueuePlanning.BuildRotatedNetEaseSongIds("2", ["1", "2", "", "a", "3"]).SequenceEqual(["2","3","1"]),
+            "网易云队列跳过非法 ID 并按目标旋转");
+        check(QueuePlanning.QueueIsSamePlaylist(queue, ["102","101"])
+            && !QueuePlanning.QueueIsSamePlaylist(queue, ["101","103"]), "轮换队列与换歌单区分");
+        check(QueuePlanning.ComputeShortestStepDelta(0, 9, 10, true) == -1
+            && QueuePlanning.ComputeShortestStepDelta(0, 9, 10, false) == 9, "队列首尾绕行规则");
+        using var provider = new LyricsProvider();
+        var timeline = new PlaybackTimeline(provider, new NetEasePlaybackLogReader());
+        var epoch = timeline.Epoch;
+        timeline.RecordMutation(TimeSpan.FromSeconds(40), true, 1200, true);
+        var stale = new TimelineProjection(TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(90), true);
+        check(timeline.ForPublication(stale, false, epoch) == (TimeSpan.FromSeconds(40), true),
+            "封面等待期间拖动进度，旧刷新不能覆盖新位置或状态");
+        var pos = stale.Position;
+        var playing = false;
+        timeline.ApplyNative(ref pos, stale.Duration, ref playing, true, epoch);
+        check(pos.TotalSeconds == 40 && playing, "晚到的本地时间轴不能覆盖拖动");
+        check(timeline.ForPublication(stale, false, timeline.Epoch) == (stale.Position, false),
+            "新一轮刷新可发布正确进度");
+        timeline.Reset();
+        check(timeline.ForPublication(stale, true, epoch) == (TimeSpan.Zero, false), "无会话时清空时间轴");
         var parsed = LyricParser.Parse("[00:00.00]作词：测试\n[00:04.00][00:08.00]甲\n[00:02.20]乙");
         check(parsed.LineCount == 3 && parsed.LineStateAt(TimeSpan.FromSeconds(3), default).Text == "乙",
             "离线解析乱序、多时间戳和制作信息");

@@ -227,7 +227,7 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
 
 RegressionCases.Run(Check);
 if (Array.IndexOf(args, "--package") is var packageIndex && packageIndex >= 0)
-    PackageChecks.Verify(args[packageIndex + 1], Check);
+    PackageChecks.Verify(args[packageIndex + 1], Check, args.Contains("--smoke"));
 
 if (args.Contains("--live"))
 {

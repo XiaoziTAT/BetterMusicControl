@@ -64,7 +64,7 @@ public sealed class MediaBackend : IDisposable
     {
         return Task.Run(() =>
         {
-            var snapshot = controller.GetPlaylist(currentTitle, currentArtist);
+            var snapshot = controller.Playlists.GetPlaylist(currentTitle, currentArtist);
             if (snapshot is null)
             {
                 return string.Empty;
@@ -89,13 +89,13 @@ public sealed class MediaBackend : IDisposable
         });
     }
 
-    public Task<bool> PlayPlaylistItemAsync(string songId) => controller.PlayPlaylistItemAsync(songId);
+    public Task<bool> PlayPlaylistItemAsync(string songId) => controller.Playlists.PlayPlaylistItemAsync(songId);
 
     public Task<string> GetUserPlaylistsAsync()
     {
         return Task.Run(() =>
         {
-            var snapshot = controller.GetUserPlaylists();
+            var snapshot = controller.Playlists.GetUserPlaylists();
             if (snapshot is null)
             {
                 return string.Empty;
@@ -126,16 +126,16 @@ public sealed class MediaBackend : IDisposable
         string currentTitle,
         string currentArtist)
     {
-        var snapshot = await controller.GetUserPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist).ConfigureAwait(false);
+        var snapshot = await controller.Playlists.GetUserPlaylistTracksAsync(playlistId, fallbackName, currentTitle, currentArtist).ConfigureAwait(false);
         return snapshot is null ? string.Empty : JsonSerializer.Serialize(snapshot, JsonOptions);
     }
 
     public Task<bool> PlaySongWithQueueAsync(string songId, string[] orderedSongIds, string playlistId = "") =>
-        controller.PlaySongWithQueueAsync(songId, orderedSongIds, playlistId);
+        controller.Playlists.PlaySongWithQueueAsync(songId, orderedSongIds, playlistId);
 
-    public Task<bool> PlayUserPlaylistAsync(string playlistId) => controller.PlayUserPlaylistAsync(playlistId);
+    public Task<bool> PlayUserPlaylistAsync(string playlistId) => controller.Playlists.PlayUserPlaylistAsync(playlistId);
 
-    public string GetLastActionError() => controller.LastActionError;
+    public string GetLastActionError() => controller.Playlists.LastActionError;
 
     public void Dispose()
     {
