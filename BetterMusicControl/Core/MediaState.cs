@@ -5,6 +5,10 @@ namespace BetterMusicControl.Core;
 /// <summary>An immutable snapshot read by the ImGui thread.</summary>
 public sealed record MediaSnapshot
 {
+    // Optional additions to the JSON contract. Artist is a display label, never an identity.
+    public long PlaybackSequence { get; init; }
+    public string SongId { get; init; } = string.Empty;
+    public string OriginalArtist { get; init; } = string.Empty;
     public bool HasSession { get; init; }
     public string SourceAppUserModelId { get; init; } = string.Empty;
     public string SourceDisplayName { get; init; } = "未检测到播放器";

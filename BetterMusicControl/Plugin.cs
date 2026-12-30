@@ -62,7 +62,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private long playPauseFeedbackUntil;
     private bool playPauseFeedbackValue;
     private long trackSwitchResetUntilTick;
-    private string trackSwitchOriginKey = string.Empty;
+    private long trackSwitchOriginSequence;
     private long trackSwitchOriginPosMs;
     private long trackSwitchNonce;
     private float lastAutoVpW = -1f;
@@ -98,6 +98,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private string lastPlaylistSyncSourceId = string.Empty;
     private string lastPlaylistSyncTitle = string.Empty;
     private string lastPlaylistSyncArtist = string.Empty;
+    private long lastPlaylistSequence;
+    private string lastPlaylistSongId = "";
     private MediaSnapshot? lastPlaylistSyncSnapshot;
     private CancellationTokenSource? playbackVerificationCts;
     private float optimisticVolumePercent = -1f;
@@ -132,9 +134,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return false;
         }
 
-        var originKey = Volatile.Read(ref trackSwitchOriginKey);
+        var originKey = Volatile.Read(ref trackSwitchOriginSequence);
         return state.HasSession
-            && string.Equals(BuildTrackIdentityKey(state), originKey, StringComparison.Ordinal);
+            && state.PlaybackSequence == originKey;
     }
     public bool QuickLaunchInProgress => Volatile.Read(ref quickLaunchInProgress) != 0;
     public string QuickLaunchStatus =>
@@ -1174,14 +1176,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
             var resetUntil = Volatile.Read(ref trackSwitchResetUntilTick);
             if (resetUntil > 0)
             {
-                var originKey = Volatile.Read(ref trackSwitchOriginKey);
-                var freshKey = BuildTrackIdentityKey(snapshot);
+                var originKey = Volatile.Read(ref trackSwitchOriginSequence);
+                var freshKey = snapshot.PlaybackSequence;
                 var originPosMs = Volatile.Read(ref trackSwitchOriginPosMs);
-                var restartedSameTrack = string.Equals(freshKey, originKey, StringComparison.Ordinal)
+                var restartedSameTrack = freshKey == originKey
                     && originPosMs >= 1500
                     && snapshot.Position.TotalMilliseconds < 1500;
                 if (!snapshot.HasSession
-                    || !string.Equals(freshKey, originKey, StringComparison.Ordinal)
+                    || freshKey != originKey
                     || restartedSameTrack
                     || Environment.TickCount64 >= resetUntil)
                 {
@@ -1523,16 +1525,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
             var curTitle = current.Title ?? string.Empty;
             var curArtist = current.Artist ?? string.Empty;
             var verificationPending = Volatile.Read(ref playbackVerificationCts) is not null;
-            if (!string.Equals(curSrc, lastPlaylistSyncSourceId, StringComparison.Ordinal)
+            if (current.PlaybackSequence != lastPlaylistSequence || current.SongId != lastPlaylistSongId
+                || !string.Equals(curSrc, lastPlaylistSyncSourceId, StringComparison.Ordinal)
                 || !string.Equals(curTitle, lastPlaylistSyncTitle, StringComparison.Ordinal)
                 || !string.Equals(curArtist, lastPlaylistSyncArtist, StringComparison.Ordinal))
             {
+                lastPlaylistSequence = current.PlaybackSequence;
+                lastPlaylistSongId = current.SongId;
                 lastPlaylistSyncSourceId = curSrc;
                 lastPlaylistSyncTitle = curTitle;
                 lastPlaylistSyncArtist = curArtist;
                 if (!PlaylistLoading && !PlaylistBusy && Playlist is { Items.Count: > 0 } activeList)
                 {
-                    var matched = activeList.Items.FindIndex(item => TrackMatches(current, item));
+                    var matched = PlaylistMatching.FindCurrentIndex(current, activeList.Items);
                     if (matched >= 0)
                     {
                         activeList.CurrentIndex = matched;
@@ -2303,7 +2308,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     // be marked permanently unplayable as "网易云未能开始播放".
                     if (IsNetEaseSource(Current.SourceAppUserModelId)
                         && requestedItem is not null
-                        && !TrackMatches(Current, requestedItem))
+                        && !PlaylistMatching.TrackMatches(Current, requestedItem))
                     {
                         StartPlaybackVerification(requestedItem, version, previousIndex);
                     }
@@ -2360,7 +2365,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             for (var attempt = 0; attempt < 11; attempt++)
             {
                 await Task.Delay(350, token).ConfigureAwait(false);
-                if (TrackMatches(Current, requestedItem))
+                if (PlaylistMatching.TrackMatches(Current, requestedItem))
                 {
                     return;
                 }
@@ -2372,6 +2377,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     || !PlaylistOpen
                     || Playlist is null)
                 {
+                    return;
+                }
+
+                // A delayed or partial client update is not proof of unavailability.
+                if (token.IsCancellationRequested || PlaylistMatching.TrackMatches(Current, requestedItem)) return;
+                if (Current.SongId.Length == 0 && string.Equals(Current.Title, requestedItem.Title, StringComparison.OrdinalIgnoreCase))
+                {
+                    PlaylistError = $"暂时无法确认《{requestedItem.Title}》的播放版本，请稍后重试。";
                     return;
                 }
 
@@ -2430,19 +2443,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private static bool TrackMatches(MediaSnapshot snapshot, PlaylistItem item)
-    {
-        if (string.IsNullOrWhiteSpace(snapshot.Title)
-            || !string.Equals(snapshot.Title.Trim(), item.Title.Trim(), StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
 
-        return string.IsNullOrWhiteSpace(item.Artist)
-            || string.IsNullOrWhiteSpace(snapshot.Artist)
-            || snapshot.Artist.Contains(item.Artist, StringComparison.OrdinalIgnoreCase)
-            || item.Artist.Contains(snapshot.Artist, StringComparison.OrdinalIgnoreCase);
-    }
 
     private static string BuildUnavailableMessage(PlaylistItem item) =>
         string.IsNullOrWhiteSpace(item.AvailabilityReason)
@@ -2614,10 +2615,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private void ClearOptimisticPlaybackState() =>
         Volatile.Write(ref playPauseFeedbackUntil, 0L);
 
-    private static string BuildTrackIdentityKey(MediaSnapshot snapshot) =>
-        (snapshot.SourceAppUserModelId ?? string.Empty)
-        + "\u001f" + (snapshot.Title ?? string.Empty)
-        + "\u001f" + (snapshot.Artist ?? string.Empty);
+
 
     private void BeginOptimisticTrackSwitch()
     {
@@ -2627,7 +2625,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
-        Volatile.Write(ref trackSwitchOriginKey, BuildTrackIdentityKey(current));
+        Volatile.Write(ref trackSwitchOriginSequence, current.PlaybackSequence);
         Volatile.Write(ref trackSwitchOriginPosMs, (long)Math.Max(0.0, current.Position.TotalMilliseconds));
         Volatile.Write(ref trackSwitchResetUntilTick, Environment.TickCount64 + 2200L);
         Interlocked.Increment(ref trackSwitchNonce);

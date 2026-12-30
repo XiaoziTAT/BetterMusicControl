@@ -89,9 +89,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private bool modernHoverEntering;
     private float modernCoverAngle;
     private float modernCoverVelocity;
-    private string modernCoverSourceId = string.Empty;
-    private string modernCoverTitle = string.Empty;
-    private string modernCoverArtist = string.Empty;
+    private long modernCoverSequence;
 
     private string cachedModernCoverPath = string.Empty;
     private bool cachedModernCoverExists;
@@ -156,9 +154,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private string lastPrewarmedTitle = string.Empty;
     private string lastPrewarmedSubtitle = string.Empty;
     private int lastPrewarmedStyleHash;
-    private string seekDragSourceId = string.Empty;
-    private string seekDragTitle = string.Empty;
-    private string seekDragArtist = string.Empty;
+    private long seekDragSequence;
     private bool seekDragAborted;
 
     private float playPauseMorph;
@@ -209,9 +205,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     // playback timeline stays untouched so lyrics and seek remain 100% accurate).
     private const float ProgressRewindDurationSeconds = 0.36f;
     private bool progressTrackInitialized;
-    private string lastProgressSourceId = string.Empty;
-    private string lastProgressTitle = string.Empty;
-    private string lastProgressArtist = string.Empty;
+    private long lastProgressSequence;
     private long lastObservedTrackSwitchNonce;
     private float currentVisualProgress;
     private float lastVisualProgress;
@@ -430,9 +424,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         seekDragging = false;
         seekDragAborted = false;
         seekPreviewSeconds = 0f;
-        seekDragSourceId = string.Empty;
-        seekDragTitle = string.Empty;
-        seekDragArtist = string.Empty;
+        seekDragSequence = 0;
         pendingWindowDrag = Vector2.Zero;
         cardResizeDragging = false;
         lastDrawnFrame = -1;
@@ -561,9 +553,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             // Window was suppressed/hidden for one or more frames (combat, cutscene, GPose, etc.):
             // cancel any in-flight drag so releasing the mouse while hidden never fires a stale seek/volume change later.
             seekDragging = false;
-            seekDragSourceId = string.Empty;
-            seekDragTitle = string.Empty;
-            seekDragArtist = string.Empty;
+            seekDragSequence = 0;
             modernVolumeDragging = false;
             pendingWindowDrag = Vector2.Zero;
             cardResizeDragging = false;
@@ -1209,9 +1199,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (!state.HasSession)
         {
             seekDragging = false;
-            seekDragSourceId = string.Empty;
-            seekDragTitle = string.Empty;
-            seekDragArtist = string.Empty;
+            seekDragSequence = 0;
             modernVolumeDragging = false;
             hasRenderedStandbyFrame = true;
             var standbyCopy = GetModernCopy(state);
@@ -2157,9 +2145,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var liveTarget = state.HasSession && state.Duration > TimeSpan.Zero
             ? Math.Clamp((float)(liveSmooth.TotalSeconds / state.Duration.TotalSeconds), 0f, 1f)
             : 0f;
-        var curSrc = state.SourceAppUserModelId ?? string.Empty;
-        var curTitle = state.Title ?? string.Empty;
-        var curArtist = state.Artist ?? string.Empty;
+
 
         var switchNonce = plugin.TrackSwitchNonce;
         if (switchNonce != lastObservedTrackSwitchNonce)
@@ -2175,9 +2161,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
         else if (progressTrackInitialized && !seekDragging)
         {
-            var trackChanged = !string.Equals(curSrc, lastProgressSourceId, StringComparison.Ordinal)
-                || !string.Equals(curTitle, lastProgressTitle, StringComparison.Ordinal)
-                || !string.Equals(curArtist, lastProgressArtist, StringComparison.Ordinal);
+            var trackChanged = state.PlaybackSequence != lastProgressSequence;
             var sameTrackRestarted = !trackChanged && lastVisualProgress > 0.12f && liveTarget < 0.02f;
             if ((trackChanged && lastVisualProgress > 0.015f && liveTarget < lastVisualProgress - 0.03f)
                 || sameTrackRestarted)
@@ -2192,9 +2176,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
         }
 
-        lastProgressSourceId = curSrc;
-        lastProgressTitle = curTitle;
-        lastProgressArtist = curArtist;
+        lastProgressSequence = state.PlaybackSequence;
         progressTrackInitialized = state.HasSession;
 
         if (!state.HasSession)
@@ -2659,31 +2641,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var position = center - new Vector2(baseOuterSize * 0.5f);
         var draw = ImGui.GetWindowDrawList();
 
-        var src = state.SourceAppUserModelId ?? string.Empty;
-        var title = state.Title ?? string.Empty;
-        var artist = state.Artist ?? string.Empty;
-        var sameTrackArtistEnriched = string.Equals(src, modernCoverSourceId, StringComparison.Ordinal)
-            && string.Equals(title, modernCoverTitle, StringComparison.Ordinal)
-            && modernCoverArtist.Length > 0
-            && artist.Length > 0
-            && (artist.Contains(modernCoverArtist, StringComparison.OrdinalIgnoreCase)
-                || modernCoverArtist.Contains(artist, StringComparison.OrdinalIgnoreCase));
-        if (sameTrackArtistEnriched)
+        if (state.PlaybackSequence != modernCoverSequence)
         {
-            modernCoverArtist = artist;
-        }
-        else if (!string.Equals(src, modernCoverSourceId, StringComparison.Ordinal)
-            || !string.Equals(title, modernCoverTitle, StringComparison.Ordinal)
-            || !string.Equals(artist, modernCoverArtist, StringComparison.Ordinal))
-        {
-            if (modernCoverTitle.Length > 0)
-            {
-                vinylTrackWave = 1f;
-            }
-
-            modernCoverSourceId = src;
-            modernCoverTitle = title;
-            modernCoverArtist = artist;
+            if (modernCoverSequence != 0) vinylTrackWave = 1f;
+            modernCoverSequence = state.PlaybackSequence;
             modernCoverAngle = 0f;
         }
 
@@ -4540,20 +4501,12 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             seekDragAborted = false;
         }
 
-        var curSrc = state.SourceAppUserModelId ?? string.Empty;
-        var curTitle = state.Title ?? string.Empty;
-        var curArtist = state.Artist ?? string.Empty;
-        if (seekDragging
-            && (!string.Equals(curSrc, seekDragSourceId, StringComparison.Ordinal)
-                || !string.Equals(curTitle, seekDragTitle, StringComparison.Ordinal)
-                || !string.Equals(curArtist, seekDragArtist, StringComparison.Ordinal)))
+        if (seekDragging && state.PlaybackSequence != seekDragSequence)
         {
             // Active track changed mid-drag: abort drag and block re-arming until mouse release.
             seekDragging = false;
             seekDragAborted = true;
-            seekDragSourceId = string.Empty;
-            seekDragTitle = string.Empty;
-            seekDragArtist = string.Empty;
+            seekDragSequence = 0;
         }
 
         if (!state.CanSeek)
@@ -4564,9 +4517,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
 
             seekDragging = false;
-            seekDragSourceId = string.Empty;
-            seekDragTitle = string.Empty;
-            seekDragArtist = string.Empty;
+            seekDragSequence = 0;
             if (hovered && state.HasSession && state.Duration > TimeSpan.Zero)
             {
                 SetPaddedTooltip("当前播放器不可用");
@@ -4577,9 +4528,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         {
             if (!seekDragging)
             {
-                seekDragSourceId = curSrc;
-                seekDragTitle = curTitle;
-                seekDragArtist = curArtist;
+                seekDragSequence = state.PlaybackSequence;
             }
 
             seekDragging = true;
@@ -4590,9 +4539,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         if (seekDragging && (ImGui.IsMouseReleased(ImGuiMouseButton.Left) || !ImGui.IsMouseDown(ImGuiMouseButton.Left)))
         {
             seekDragging = false;
-            seekDragSourceId = string.Empty;
-            seekDragTitle = string.Empty;
-            seekDragArtist = string.Empty;
+            seekDragSequence = 0;
             _ = plugin.SeekToAsync(TimeSpan.FromSeconds(seekPreviewSeconds));
         }
 

@@ -19,6 +19,35 @@ public sealed record PlaylistItem(string Id, string Title, string Artist)
     public string AvailabilityReason { get; init; } = string.Empty;
 }
 
+internal static class PlaylistMatching
+{
+    public static bool TrackMatches(MediaSnapshot current, PlaylistItem item)
+    {
+        if (!current.HasSession) return false;
+        // History entries have synthetic IDs and cannot be compared with provider IDs.
+        if (current.SongId.Length > 0 && !string.IsNullOrEmpty(item.Id) && item.Id.All(char.IsAsciiDigit))
+            return current.SongId == item.Id;
+
+        return !string.IsNullOrWhiteSpace(current.Title)
+            && string.Equals(current.Title.Trim(), item.Title.Trim(), StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(item.Artist) || string.IsNullOrWhiteSpace(current.Artist)
+                || TrackMatching.SameArtists(current.Artist, item.Artist));
+    }
+
+    public static int FindCurrentIndex(MediaSnapshot current, List<PlaylistItem> items)
+    {
+        int found = -1;
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (!TrackMatches(current, items[i])) continue;
+            if (found >= 0 && current.SongId.Length == 0) return -1;
+            found = i;
+            if (current.SongId.Length > 0 && items[i].Id == current.SongId) break;
+        }
+        return found;
+    }
+}
+
 public static class PlaylistItemAvailability
 {
     public static (bool? IsPlayable, string Reason) FromNetEaseTrack(JsonElement track, JsonElement? fallbackPrivilege = null)

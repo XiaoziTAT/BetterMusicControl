@@ -1,3 +1,4 @@
+using BetterMusicControl.Core;
 using System.Net;
 using System.Text.Json;
 

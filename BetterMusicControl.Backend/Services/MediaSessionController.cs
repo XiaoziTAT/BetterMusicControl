@@ -46,12 +46,13 @@ internal sealed class MediaSessionController : IDisposable
     private string lastActionError = string.Empty;
 
     public string LastActionError => Volatile.Read(ref lastActionError);
+    private readonly PlaybackIdentity identity = new();
     private MediaSnapshot current = MediaSnapshot.Initial;
     private long timelineStartTicks;
     private long timelineEndTicks;
     private long timelineMinSeekTicks;
     private long timelineMaxSeekTicks;
-    private string timelineTrackKey = string.Empty;
+    private long timelineTrackKey;
     private bool hasObservedInitialTrack;
     private TimeSpan localPosition;
     private DateTime localLastUtc;
@@ -3237,7 +3238,14 @@ internal sealed class MediaSessionController : IDisposable
                 isConfirmedInstrumental: hasKugouTrackMeta && kugouTrackMeta.IsInstrumental);
         }
 
+        var songIdForSnapshot = isNetEase ? lyricSongId
+            : isQqMusic && qqNativeSnapshot is { SongId: > 0 } qqSong ? qqSong.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : kugouSnapshot is { MixSongId: > 0 } kgSong ? kgSong.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : string.Empty;
+        var playbackSequence = identity.Observe(sourceId, songIdForSnapshot, title, artist, properties.AlbumTitle ?? "",
+            isNetEase && externalEvents.Start is { } start && start.SongId == songIdForSnapshot);
         var effectiveTimeline = ResolveEffectiveTimeline(
+            playbackSequence,
             sourceId,
             title,
             artist,
@@ -3512,6 +3520,9 @@ internal sealed class MediaSessionController : IDisposable
             HasSession = true,
             SourceAppUserModelId = sourceId,
             SourceDisplayName = MediaSessionSelection.GetSourceDisplayName(sourceId),
+            SongId = songIdForSnapshot,
+            OriginalArtist = artist,
+            PlaybackSequence = playbackSequence,
             Title = title,
             Artist = displayArtist,
             AlbumTitle = properties.AlbumTitle ?? string.Empty,
@@ -3630,6 +3641,9 @@ internal sealed class MediaSessionController : IDisposable
             HasSession = true,
             SourceAppUserModelId = sourceId,
             SourceDisplayName = "网易云音乐",
+            SongId = standbyItem?.Id ?? string.Empty,
+            OriginalArtist = artist,
+            PlaybackSequence = identity.Observe(sourceId, standbyItem?.Id ?? "", title, artist, ""),
             Title = title,
             Artist = artist,
             AlbumTitle = string.Empty,
@@ -3655,6 +3669,7 @@ internal sealed class MediaSessionController : IDisposable
 
     private void ResetNoSessionState()
     {
+        identity.Disconnect();
         lyrics.StopQq();
         timelineStartTicks = 0;
         timelineEndTicks = 0;
@@ -3662,7 +3677,7 @@ internal sealed class MediaSessionController : IDisposable
         timelineMaxSeekTicks = 0;
         lock (timelineStateGate)
         {
-            timelineTrackKey = string.Empty;
+            timelineTrackKey = 0;
             localPosition = TimeSpan.Zero;
             localLastUtc = default;
             localWasPlaying = false;
@@ -3856,11 +3871,15 @@ internal sealed class MediaSessionController : IDisposable
 
         var volumeState = audioVolume.GetVolume(sourceId);
         var previousCoverPath = Volatile.Read(ref current).CoverPath;
+        var activeId = activeMixSongId > 0 ? activeMixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
         Volatile.Write(ref current, new MediaSnapshot
         {
             HasSession = true,
             SourceAppUserModelId = sourceId,
             SourceDisplayName = MediaSessionSelection.GetSourceDisplayName(sourceId),
+            SongId = activeId,
+            OriginalArtist = artist,
+            PlaybackSequence = identity.Observe(sourceId, activeId, title, artist, ""),
             Title = title,
             Artist = displayArtist,
             AlbumTitle = string.Empty,
@@ -3894,6 +3913,7 @@ internal sealed class MediaSessionController : IDisposable
     }
 
     private TimelineProjection ResolveEffectiveTimeline(
+        long playbackSequence,
         string sourceId,
         string title,
         string artist,
@@ -3923,8 +3943,7 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         var isNetEase = IsNetEaseSource(sourceId);
-        var key = sourceId + "\u001f" + title + "\u001f" + artist;
-        if (isNetEase) key += "\u001f" + songId;
+        var key = playbackSequence;
         var now = DateTime.UtcNow;
 
         TimeSpan AdvanceFromAnchor(TimeSpan basePosition, DateTime anchorUtc)
@@ -3952,7 +3971,7 @@ internal sealed class MediaSessionController : IDisposable
             return new TimelineProjection(preserved, duration, duration > TimeSpan.Zero);
         }
 
-        if (!string.Equals(key, timelineTrackKey, StringComparison.Ordinal))
+        if (key != timelineTrackKey)
         {
             timelineTrackKey = key;
             localAtEndSinceTicks = 0;

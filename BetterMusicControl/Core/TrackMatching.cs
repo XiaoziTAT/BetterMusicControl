@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace BetterMusicControl.Services;
+namespace BetterMusicControl.Core;
 
 internal static class TrackMatching
 {

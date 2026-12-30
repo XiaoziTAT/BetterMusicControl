@@ -22,6 +22,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <Compile Include="../BetterMusicControl/Core/TrackMatching.cs" Link="Core/TrackMatching.cs" />
         <InternalsVisibleTo Include="BetterMusicControl.MediaTests" />
         <Compile Include="..\BetterMusicControl\Core\MediaState.cs" Link="Core\MediaState.cs" />
         <Compile Include="..\BetterMusicControl\Core\MediaControlKind.cs" Link="Core\MediaControlKind.cs" />
