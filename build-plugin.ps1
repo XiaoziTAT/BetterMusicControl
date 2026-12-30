@@ -11,8 +11,8 @@ $version = ([xml](Get-Content -Raw -LiteralPath (Join-Path $root 'Directory.Buil
 if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Unexpected plugin version: $version" }
 $destination = if ($LocalTest) { Join-Path $root "LocalTest\BetterMusicControl-$version" } else { Join-Path $root 'dist' }
 # Stage in a new, private directory. Never clear dist or a running local installation.
-$dist = Join-Path $root ("obj\package-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $dist | Out-Null
+$stagingRoot = [System.IO.Directory]::CreateDirectory((Join-Path $root 'obj')).FullName
+$dist = (New-Item -ItemType Directory -Path (Join-Path $stagingRoot ("package-" + [guid]::NewGuid().ToString('N')))).FullName
 
 Write-Host 'Building BetterMusicControl (Release)...'
 # The release job is often run inside a game-plugin environment without
@@ -174,6 +174,12 @@ foreach ($name in @('latest.zip', 'winrt-deps.zip', 'latest.zip.sha256', 'winrt-
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
 foreach ($item in Get-ChildItem -LiteralPath $ready) {
     Copy-Item -LiteralPath $item.FullName -Destination $destination -Recurse -Force
+}
+# Remove only this invocation's verified staging directory, retaining failed builds for inspection.
+$stagePath = (Resolve-Path -LiteralPath $dist).Path
+if ((Split-Path -Parent $stagePath) -eq $stagingRoot -and
+    (Split-Path -Leaf $stagePath) -match '^package-[0-9a-f]{32}$' -and $stagePath -eq $dist) {
+    Remove-Item -LiteralPath $stagePath -Recurse -Force
 }
 Write-Host "Verified BetterMusicControl $version at $destination"
 Write-Host "latest.zip SHA-256:     $latestHash"

@@ -58,13 +58,15 @@ https://raw.githubusercontent.com/XiaoziTAT/BetterMusicControl/main/pluginmaster
 
 ## 构建
 
-需要 Windows x64、.NET 10 SDK 与 XIVLauncherCN / XIVLauncher（Dalamud API 15）：
+需要 Windows x64、.NET 10 SDK 与 XIVLauncherCN / XIVLauncher（Dalamud API 15）。生成本地测试版并运行离线检查可执行以下命令。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build-plugin.ps1
+pwsh -NoProfile -File .\build-plugin.ps1 -LocalTest
 ```
 
-输出包位于 `dist/latest.zip`。
+在 `LocalTest/BetterMusicControl-<版本>/` 中选择 `BetterMusicControl.dll` 作为卫月本地插件。先禁用已安装的同名版本。去掉 `-LocalTest` 可生成 `dist/latest.zip`。
+
+[架构与维护](docs/ARCHITECTURE.md) · [测试清单](docs/TESTING.md) · [诊断与反馈](docs/TROUBLESHOOTING.md) · [打包与回退](docs/RELEASE.md)
 
 ## 致谢与许可
 
