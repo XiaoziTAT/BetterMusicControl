@@ -1,7 +1,7 @@
 <Project>
     <PropertyGroup>
         <!-- Refactor branch only. The public plugin feed stays on its last released build. -->
-        <Version>2.0.0.1</Version>
-        <InformationalVersion>2.0.0-rc.2</InformationalVersion>
+        <Version>2.0.0.2</Version>
+        <InformationalVersion>2.0.0-rc.3</InformationalVersion>
     </PropertyGroup>
 </Project>

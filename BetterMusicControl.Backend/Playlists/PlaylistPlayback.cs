@@ -36,6 +36,9 @@ internal sealed class PlaylistPlayback(string cacheDirectory, CancellationToken 
     private readonly NetEaseQueueCoordinator netEaseQueue = new(queueReader, playbackLog, lifetime);
     private readonly NetEaseUserPlaylistsReader userPlaylistsReader = new(cacheDirectory);
     private readonly QqMusicQueueReader qqQueueReader = new(cacheDirectory);
+    internal LyricsProvider.QqTrack WithCachedQqIdentity(LyricsProvider.QqTrack input) =>
+        qqQueueReader.WithCachedIdentity(input);
+
     private MediaSnapshot Current => Volatile.Read(ref state.Snapshot);
 
     public long ReplacementDeadline => Volatile.Read(ref netEaseReplaceHoldUntilTicks);

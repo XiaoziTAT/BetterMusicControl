@@ -1,13 +1,15 @@
-using BetterMusicControl.Core;
-using System.Net;
 using System.Text.Json;
+using BetterMusicControl.Core;
 
 namespace BetterMusicControl.Services;
 
 internal sealed partial class LyricsProvider
 {
+    // SongId stays the playback/queue key even when a lookup resolves another
+    // catalogue ID. This record is also the key of the QQ-only cache.
     internal readonly record struct QqTrack(long SongId, string Title, string Artist, string Album, int Seconds)
     {
+        public string SongMid { get; init; } = "";
         public int DurationMs => (int)Math.Clamp(Seconds * 1000L, 0, int.MaxValue);
     }
 
@@ -15,19 +17,24 @@ internal sealed partial class LyricsProvider
     {
         public MediaOrigin LyricOrigin { get; init; }
         public long VerifiedSongId { get; init; }
+        public string SongMid { get; init; } = "";
+        public string RecordingTitle { get; init; } = "";
+        public string RecordingAlbum { get; init; } = "";
+        public QqLyricDiagnostics? Diagnostics { get; init; }
         public static readonly QqResult Empty = new("", "", 0);
 
         public LyricLineState LineAt(TimeSpan position, TimeSpan duration) =>
             (Lyrics ?? LyricTrack.Empty).LineStateAt(position, duration);
     }
 
-    // QQ IDs are unrelated to NetEase IDs. Keep a separate, single-current-track
-    // result so a late reply cannot replace the next song's cover or lyrics.
+    private readonly QqLyricsCache qqCache = new();
     private QqTrack? activeQq;
     private QqResult qqResult = QqResult.Empty;
     private CancellationTokenSource? qqRequest;
-    private long qqRetryAt;
-    private string failedQqCover = string.Empty;
+    private CancellationTokenSource? qqCoverRequest;
+    private long qqRetryAt, qqCoverRetryAt;
+    private int qqAttempts, qqCoverAttempts;
+    private string failedQqCover = "";
 
     public QqResult RequestQq(QqTrack track)
     {
@@ -39,30 +46,57 @@ internal sealed partial class LyricsProvider
                 return QqResult.Empty;
             }
 
-            // Some SMTC sessions round the same duration up or down by a second.
+            if (!QqTrackIdentityResolver.ValidMid(track.SongMid)) track = track with { SongMid = "" };
             if (activeQq is { } current && current.Seconds > 0 && track.Seconds > 0
                 && Math.Abs(current.Seconds - track.Seconds) <= 1
                 && current == (track with { Seconds = current.Seconds }))
+                track = current;
+
+            var now = Environment.TickCount64;
+            // Opening the playlist can supply the same MID we already
+            // verified online. Preserve that timeline and its cover.
+            if (activeQq is { SongMid.Length: 0 } prior && prior.SongId == track.SongId
+                && prior.Title == track.Title && track.SongMid.Length > 0 && track.SongMid == qqResult.SongMid
+                && qqResult is { Lyrics.LineCount: > 0, LyricOrigin: MediaOrigin.QqMusic }
+                && QqTrackMatcher.MatchesDetail(track, qqResult.RecordingTitle, qqResult.Artist,
+                    qqResult.RecordingAlbum, qqResult.DurationMs / 1000))
             {
-                track = track with { Seconds = current.Seconds };
+                activeQq = track;
+                qqCache.Store(track, qqResult, now);
             }
 
             if (activeQq != track)
             {
                 StopQq();
                 activeQq = track;
+                qqResult = qqCache.Read(track, now);
             }
 
-            if (qqRequest is null && Environment.TickCount64 >= qqRetryAt)
+            if (qqResult.Lyrics is null && qqRequest is null && now >= qqRetryAt)
             {
                 var request = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
-                request.CancelAfter(TimeSpan.FromSeconds(24));
+                request.CancelAfter(TimeSpan.FromSeconds(22));
                 qqRequest = request;
-                var previous = qqResult;
-                var skipCover = failedQqCover;
-                _ = Task.Run(() => FetchQqAsync(track, previous, skipCover, request));
+                var attempt = ++qqAttempts;
+                if (attempt > 1) qqResult = qqResult with { Diagnostics = new(QqLyricStatus.Loading, QqLyricRoute.None, attempt, 0, 0) };
+                _ = Task.Run(() => FetchQqAsync(track, request, attempt));
             }
 
+            if (qqCoverRequest is null && now >= qqCoverRetryAt
+                && qqResult.Diagnostics?.Status != QqLyricStatus.Ambiguous
+                && (qqResult.CoverUrl.Length == 0 || qqResult.CoverUrl == failedQqCover)
+                && (qqRequest is null || qqResult.Lyrics is not null))
+            {
+                var artist = TrackMatching.DisplayArtist(track.Artist, qqResult.Artist, null, true);
+                if (artist.Length > 0)
+                {
+                    var request = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+                    request.CancelAfter(TimeSpan.FromSeconds(5));
+                    qqCoverRequest = request;
+                    qqCoverAttempts++;
+                    _ = Task.Run(() => FetchQqCoverAsync(track with { Artist = artist }, request));
+                }
+            }
             return qqResult;
         }
     }
@@ -72,12 +106,15 @@ internal sealed partial class LyricsProvider
         lock (gate)
         {
             var old = qqRequest;
-            qqRequest = null;
+            var cover = qqCoverRequest;
+            qqRequest = qqCoverRequest = null;
             activeQq = null;
             qqResult = QqResult.Empty;
-            qqRetryAt = 0;
-            failedQqCover = string.Empty;
+            qqRetryAt = qqCoverRetryAt = 0;
+            qqAttempts = qqCoverAttempts = 0;
+            failedQqCover = "";
             old?.Cancel();
+            cover?.Cancel();
         }
     }
 
@@ -87,86 +124,41 @@ internal sealed partial class LyricsProvider
         {
             if (qqResult.CoverUrl != url || failedQqCover == url || !url.StartsWith("https://y.gtimg.cn/", StringComparison.Ordinal)) return;
             failedQqCover = url;
-            qqRetryAt = 0;
+            qqCoverRetryAt = qqCoverAttempts = 0;
+            if (activeQq is { } track) qqCache.Remove(track);
         }
     }
 
-    private async Task FetchQqAsync(QqTrack track, QqResult previous, string skipCover, CancellationTokenSource request)
+    private async Task FetchQqAsync(QqTrack track, CancellationTokenSource request, int attempt)
     {
+        var trace = new QqLyricsDiagnostics(attempt);
         var token = request.Token;
-        var result = previous;
-        void Publish(QqResult update)
+        void PublishDetails(QqResult detail)
         {
-            result = update;
             lock (gate)
             {
-                if (qqRequest == request && !token.IsCancellationRequested) qqResult = result;
+                if (qqRequest != request || token.IsCancellationRequested) return;
+                qqResult = detail with
+                {
+                    CoverUrl = detail.CoverUrl.Length > 0 && detail.CoverUrl != failedQqCover
+                        ? detail.CoverUrl : qqResult.CoverUrl,
+                    Diagnostics = trace.Snapshot(QqLyricStatus.Loading),
+                };
             }
         }
 
+        LyricTrack? timeline = null;
+        var origin = MediaOrigin.Unknown;
         try
         {
-            var (details, conflict) = track.SongId > 0 && (skipCover.Length == 0 || previous.Lyrics is null)
-                ? await GetQqDetailAsync(track, token).ConfigureAwait(false) : (null, false);
-            if (track.SongId == 0 && track.Artist.Length > 0 && track.Album.Length > 0 && track.Seconds > 0
-                && (skipCover.Length == 0 || previous.Lyrics is null))
-            {
-                // Search suggestions alone cannot disambiguate a solo and a duet.
-                // Only adopt a unique QQ detail with the same album and duration.
-                (track, details) = await FindQqRecordingAsync(track, token).ConfigureAwait(false);
-            }
-            if (details is not null)
-            {
-                Publish(details with
-                {
-                    Lyrics = previous.Lyrics,
-                    LyricOrigin = previous.LyricOrigin,
-                    CoverUrl = details.CoverUrl.Length > 0 ? details.CoverUrl : previous.CoverUrl,
-                });
-            }
-
-            var artist = TrackMatching.DisplayArtist(track.Artist, result.Artist, null, recordingConfirmed: true);
-            var duration = track.DurationMs > 0 ? track.DurationMs : result.DurationMs;
-            if (LooksNonVocal(track.Title))
-            {
-                Publish(result with { Lyrics = LyricTrack.Empty });
-            }
-            else if (track.SongId > 0 && !conflict && result.Lyrics is null)
-            {
-                var lrc = await GetQqLrcAsync(track with { Artist = track.Artist.Length == 0 ? artist : track.Artist },
-                    details is not null, token).ConfigureAwait(false);
-                if (lrc is not null) Publish(result with { Lyrics = lrc, LyricOrigin = MediaOrigin.QqMusic });
-            }
-
-            if (string.IsNullOrWhiteSpace(artist)) return;
-            if (result.CoverUrl.Length == 0 || result.CoverUrl == skipCover)
-            {
-                var alternate = await GetKugouAlbumAsync(track with { Artist = artist }, token).ConfigureAwait(false);
-                if (alternate is not null)
-                {
-                    Publish(result with
-                    {
-                        CoverUrl = alternate.CoverUrl,
-                        DurationMs = result.DurationMs > 0 ? result.DurationMs : alternate.DurationMs,
-                    });
-                    if (duration == 0) duration = alternate.DurationMs;
-                }
-            }
-
-            if (result.Lyrics is not null) return;
-            var (kugou, instrumental) = await SearchKugouLyricsAsync(
-                track.Title, artist, duration, "", token, strict: true).ConfigureAwait(false);
-            if (instrumental || kugou is { LineCount: > 0 })
-            {
-                Publish(result with { Lyrics = instrumental ? LyricTrack.Empty : kugou, LyricOrigin = MediaOrigin.Kugou });
-                return;
-            }
-
-            var fallback = await SearchLyricsByMetadataAsync(track.Title, artist, duration, token, strict: true)
-                .ConfigureAwait(false);
-            if (fallback.Track is { LineCount: > 0 }) Publish(result with { Lyrics = fallback.Track, LyricOrigin = MediaOrigin.NetEase });
+            (timeline, origin) = await ResolveQqLyricsAsync(track, trace, PublishDetails, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            // A malformed response should never fault a detached background task.
+            trace.Fail(QqLyricStatus.ServiceError);
+        }
         finally
         {
             lock (gate)
@@ -174,106 +166,53 @@ internal sealed partial class LyricsProvider
                 if (qqRequest == request)
                 {
                     qqRequest = null;
-                    var complete = qqResult.Lyrics is not null && qqResult.CoverUrl.Length > 0
-                        && qqResult.CoverUrl != failedQqCover;
-                    qqRetryAt = complete ? long.MaxValue : Environment.TickCount64 + 30_000;
-                    if (failedQqCover != skipCover) qqRetryAt = 0;
+                    if (token.IsCancellationRequested)
+                    {
+                        timeline = null;
+                        origin = MediaOrigin.Unknown;
+                    }
+                    var status = token.IsCancellationRequested ? QqLyricStatus.Timeout
+                        : timeline is null ? trace.Failure ?? QqLyricStatus.Unavailable
+                        : timeline.LineCount == 0 ? QqLyricStatus.Instrumental : QqLyricStatus.Ready;
+                    qqResult = qqResult with { Lyrics = timeline, LyricOrigin = origin, Diagnostics = trace.Snapshot(status) };
+                    var now = Environment.TickCount64;
+                    qqRetryAt = QqLyricsCache.NextAttempt(attempt, now);
+                    qqCache.Store(track, qqResult, now);
                 }
             }
-
             request.Dispose();
         }
     }
 
-    private async Task<JsonDocument?> TryGetMusicJsonAsync(string url, CancellationToken token)
+    private async Task FetchQqCoverAsync(QqTrack track, CancellationTokenSource request)
     {
+        QqResult? alternate = null;
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            return JsonDocument.Parse(await GetStringLimitedAsync(url, timeout.Token).ConfigureAwait(false));
+            alternate = await GetKugouAlbumAsync(track, request.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (!token.IsCancellationRequested &&
-            ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        finally
         {
-            return null;
+            lock (gate)
+            {
+                if (qqCoverRequest == request)
+                {
+                    qqCoverRequest = null;
+                    qqCoverRetryAt = QqLyricsCache.NextAttempt(qqCoverAttempts, Environment.TickCount64);
+                    if (alternate is not null && !request.IsCancellationRequested
+                        && (qqResult.CoverUrl.Length == 0 || qqResult.CoverUrl == failedQqCover))
+                    {
+                        qqResult = qqResult with
+                        {
+                            CoverUrl = alternate.CoverUrl,
+                            DurationMs = qqResult.DurationMs > 0 ? qqResult.DurationMs : alternate.DurationMs,
+                        };
+                    }
+                }
+            }
+            request.Dispose();
         }
-    }
-
-    private async Task<(QqTrack, QqResult?)> FindQqRecordingAsync(QqTrack track, CancellationToken token)
-    {
-        var keyword = Uri.EscapeDataString(track.Title);
-        using var doc = await TryGetMusicJsonAsync(
-            $"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key={keyword}&format=json", token).ConfigureAwait(false);
-        var songs = Field(Field(Field(doc?.RootElement ?? default, "data"), "song"), "itemlist");
-        if (songs.ValueKind != JsonValueKind.Array) return (track, null);
-        var seen = new HashSet<long>();
-        (QqTrack Track, QqResult? Detail) match = (track, null);
-        foreach (var song in songs.EnumerateArray())
-        {
-            if (!TrackMatching.SameTitle(track.Title, Text(song, "name"))
-                || !TrackMatching.SameArtists(track.Artist, Text(song, "singer"), allowExtra: true)
-                || !long.TryParse(Field(song, "id").ToString(), out var id) || id <= 0 || !seen.Add(id)) continue;
-            if (seen.Count > 3) return (track, null);
-            var candidate = track with { SongId = id };
-            var (detail, _) = await GetQqDetailAsync(candidate, token, requireAlbum: true).ConfigureAwait(false);
-            if (detail is null) continue;
-            if (match.Detail is not null) return (track, null);
-            match = (candidate, detail);
-        }
-        return match;
-    }
-
-    // A missing response can still be recovered via LRC headers. An explicit
-    // mismatch means the native ID may still refer to the preceding track.
-    private async Task<(QqResult? Details, bool Conflict)> GetQqDetailAsync(QqTrack track, CancellationToken token, bool requireAlbum = false)
-    {
-        var query = JsonSerializer.Serialize(new
-        {
-            comm = new { ct = 24, cv = 0 },
-            req_1 = new { module = "music.pf_song_detail_svr", method = "get_song_detail_yqq", param = new { song_id = track.SongId } },
-        });
-        using var doc = await TryGetMusicJsonAsync("https://u.y.qq.com/cgi-bin/musicu.fcg?data=" + Uri.EscapeDataString(query), token)
-            .ConfigureAwait(false);
-        var song = Field(Field(Field(doc?.RootElement ?? default, "req_1"), "data"), "track_info");
-        var singers = Field(song, "singer");
-        if (!long.TryParse(Field(song, "id").ToString(), out var id) || singers.ValueKind != JsonValueKind.Array)
-        {
-            return (null, false);
-        }
-
-        var artist = string.Join(" / ", singers.EnumerateArray().Select(s => Text(s, "name")).Where(s => s.Length > 0));
-        int.TryParse(Field(song, "interval").ToString(), out var seconds);
-        var ms = (int)Math.Clamp(seconds * 1000L, 0, int.MaxValue);
-        var sameAlbum = TrackMatching.SameTitle(track.Album, Text(Field(song, "album"), "name"));
-        var sameLength = seconds > 0 && track.Seconds > 0 && Math.Abs(track.Seconds - seconds) <= 1;
-        var titleMatches = TrackMatching.SameTitle(track.Title, Text(song, "title"))
-            || (sameAlbum && sameLength && TrackMatching.SameTitle(track.Title, Text(song, "name")));
-        if (id != track.SongId || !titleMatches || (requireAlbum && (!sameAlbum || !sameLength))
-            || (!string.IsNullOrWhiteSpace(track.Artist) && !TrackMatching.SameArtists(track.Artist, artist, allowExtra: true))
-            || !DurationMatches(track.DurationMs, ms))
-        {
-            return (null, true);
-        }
-
-        // The same QQ song ID can move from a single to a full album.
-        var mid = Text(Field(song, "album"), "mid");
-        var cover = mid.Length is > 0 and <= 40 && mid.All(char.IsAsciiLetterOrDigit)
-            ? $"https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg" : "";
-        return (new QqResult(artist, cover, ms) { VerifiedSongId = track.SongId }, false);
-    }
-
-    private async Task<LyricTrack?> GetQqLrcAsync(QqTrack track, bool verified, CancellationToken token)
-    {
-        var url = $"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?format=json&nobase64=1&musicid={track.SongId}&inCharset=utf8&outCharset=utf-8";
-        using var doc = await TryGetMusicJsonAsync(url, token).ConfigureAwait(false);
-        var root = doc?.RootElement ?? default;
-        if (Field(root, "code").ToString() != "0" || Field(root, "retcode").ToString() is not ("" or "0")) return null;
-        var lrc = WebUtility.HtmlDecode(Text(root, "lyric")).TrimStart('\uFEFF');
-        if (lrc.Length == 0 || !MatchesHeaders(lrc, track.Title, track.Artist, requireBoth: !verified)) return null;
-        if (IsInstrumentalLrcText(lrc)) return LyricTrack.Empty;
-        var parsed = LyricParser.Parse(lrc, track.Title);
-        return parsed.LineCount > 0 ? parsed : null;
     }
 
     private async Task<QqResult?> GetKugouAlbumAsync(QqTrack track, CancellationToken token)
@@ -300,24 +239,4 @@ internal sealed partial class LyricsProvider
         return null;
     }
 
-    private static JsonElement Field(JsonElement source, string property) =>
-        source.ValueKind == JsonValueKind.Object && source.TryGetProperty(property, out var value) ? value : default;
-
-    private static string Text(JsonElement source, string property) =>
-        Field(source, property) is { ValueKind: JsonValueKind.String } value ? value.GetString()!.Trim() : "";
-
-    private static bool DurationMatches(int expectedMs, long actualMs) =>
-        expectedMs <= 5000 || actualMs <= 5000 || Math.Abs(expectedMs - actualMs) <= 8000;
-
-    private static bool MatchesRecording(string title, string artist, int durationMs, string song, string singer, long actualMs) =>
-        TrackMatching.SameTitle(title, song) && TrackMatching.SameArtists(artist, singer) && DurationMatches(durationMs, actualMs);
-
-    private static bool MatchesHeaders(string lrc, string title, string artist, bool requireBoth = false)
-    {
-        var ti = ExtractLrcHeaderTag(lrc, "ti");
-        var ar = ExtractLrcHeaderTag(lrc, "ar");
-        if (requireBoth && (ti.Length == 0 || ar.Length == 0 || string.IsNullOrWhiteSpace(artist))) return false;
-        return (ti.Length == 0 || TrackMatching.SameTitle(title, ti))
-            && (ar.Length == 0 || string.IsNullOrWhiteSpace(artist) || TrackMatching.SameArtists(artist, ar, allowExtra: !requireBoth));
-    }
 }

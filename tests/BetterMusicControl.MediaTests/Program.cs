@@ -237,7 +237,8 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
 var wrongIdQueried = false;
 using (var provider = new LyricsProvider(new StubHandler((req, _) =>
 {
-    if (req.RequestUri!.Host == "c.y.qq.com") wrongIdQueried = true;
+    if (req.RequestUri!.Host == "c.y.qq.com" && req.RequestUri.AbsolutePath.StartsWith("/lyric/"))
+        wrongIdQueried = true;
     return Task.FromResult(req.RequestUri.Host switch
     {
         "u.y.qq.com" => Detail(qq with { Seconds = 230 }),
@@ -250,7 +251,8 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) =>
 })))
 {
     var got = await WaitFor(provider, qq, r => r.Lyrics != null);
-    Check(!wrongIdQueried && got.CoverUrl == "" && got.LineAt(TimeSpan.FromSeconds(2), default).Text == "经核对的备用歌词",
+    Check(!wrongIdQueried && got.VerifiedSongId == 0 && got.LyricOrigin == MediaOrigin.NetEase
+        && got.CoverUrl == "" && got.LineAt(TimeSpan.FromSeconds(2), default).Text == "经核对的备用歌词",
         "详情时长冲突时弃用该 ID 的封面和歌词，仍可使用网易云精确匹配");
 }
 
@@ -266,6 +268,7 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
         "歌手空白时使用 QQ 歌曲详情，过滤歌词开头的标题和制作信息");
 }
 
+await QqLyricsCases.RunAsync(Check);
 RegressionCases.Run(Check);
 await RefreshCases.RunAsync(Check);
 if (Array.IndexOf(args, "--package") is var packageIndex && packageIndex >= 0)

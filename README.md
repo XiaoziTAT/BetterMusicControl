@@ -43,7 +43,11 @@ https://raw.githubusercontent.com/XiaoziTAT/BetterMusicControl/main/pluginmaster
 | 播放队列与点播 | 支持 | 支持 | 支持 | 播放记录 |
 | 账号歌单与跨歌单切歌 | 支持 | 支持 | 支持 | — |
 
-## 2.0 RC2 设置
+## 2.0 RC3 本地测试版
+
+QQ 音乐单独核对歌词所用的歌曲标识和版本。未能加载时，可在「高级 → 开发者诊断」查看查询途径、失败原因、重试次数和缓存状态。详见[排错与反馈](docs/TROUBLESHOOTING.md)。本地测试版保留原有设置，公开插件源版本独立管理。
+
+## 2.0 设置
 
 输入 `/music config` 或 `/bmc config`。常用选项直接显示，尺寸、配色、路径和维护工具按需展开。
 

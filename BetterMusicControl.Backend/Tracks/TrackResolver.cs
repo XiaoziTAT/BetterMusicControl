@@ -9,7 +9,8 @@ internal readonly record struct ResolvedTrack(string SongId, string DisplayArtis
     ArtworkKey CoverKey, string NetEaseCover, string? KugouCover, bool IsNetEase,
     bool AwaitingDetail, LyricsProvider.QqResult? QqResult);
 
-internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueueReader kugouQueueReader, LyricsProvider lyrics)
+internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueueReader kugouQueueReader, LyricsProvider lyrics,
+    Func<LyricsProvider.QqTrack, LyricsProvider.QqTrack> withQqIdentity)
 {
     private string cachedDisplayArtistKey = string.Empty;
     private string cachedDisplayArtistValue = string.Empty;
@@ -22,14 +23,16 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         var isQqMusic = IsQqMusicSource(sourceId);
         var isKugou = IsKugouSource(sourceId);
         LyricsProvider.QqResult? qqResult = null;
+        var qqPlaybackId = string.Empty;
         if (isQqMusic)
         {
             var songId = qqNativeSnapshot is { SongId: > 0 } qq ? qq.SongId : 0;
-            var lookupArtist = songId == 0 && artist.Length == 0 ? albumArtist?.Trim() ?? string.Empty : artist;
+            var lookupArtist = (songId == 0 || songId > uint.MaxValue) && artist.Length == 0 ? albumArtist?.Trim() ?? string.Empty : artist;
             var track = new LyricsProvider.QqTrack(
                 songId, title.Trim(), lookupArtist, albumTitle?.Trim() ?? string.Empty,
                 (int)Math.Clamp(Math.Round(duration.TotalSeconds), 0, int.MaxValue));
-            qqResult = lyrics.RequestQq(track);
+            qqPlaybackId = QqTrackIdentityResolver.PlaybackId(track);
+            qqResult = lyrics.RequestQq(withQqIdentity(track));
         }
         else
         {
@@ -78,8 +81,7 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         }
 
         var songIdForSnapshot = isNetEase ? lyricSongId
-            : qqResult is { VerifiedSongId: > 0 } ? qqResult.VerifiedSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            : isQqMusic && qqNativeSnapshot is { SongId: > 0 } qqSong ? qqSong.SongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : isQqMusic ? qqPlaybackId
             : kugouSnapshot is { MixSongId: > 0 } kgSong ? kgSong.MixSongId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : string.Empty;
         var key = new ArtworkKey(sourceId, songIdForSnapshot, title,

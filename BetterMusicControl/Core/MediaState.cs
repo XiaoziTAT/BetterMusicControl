@@ -4,6 +4,18 @@ namespace BetterMusicControl.Core;
 
 public enum MediaOrigin { Unknown, Smtc, NetEase, QqMusic, Kugou, MetadataSearch }
 
+// Only fixed categories and counters cross the diagnostics boundary.
+public enum QqLyricStatus
+{
+    Loading, Ready, Instrumental, MissingIdentity, IdentityConflict, Ambiguous,
+    HeaderConflict, NoTimeline, ServiceError, Unavailable, Timeout
+}
+
+public enum QqLyricRoute { None, QueueMid, DetailMid, SearchMid, VerifiedId, HeaderCheck, PlayLyric, Kugou, NetEase }
+
+public sealed record QqLyricDiagnostics(QqLyricStatus Status, QqLyricRoute Route, int Attempt,
+    int ElapsedMs, int Candidates, bool CacheHit = false, QqLyricStatus? PrimaryFailure = null);
+
 /// <summary>An immutable snapshot read by the ImGui thread.</summary>
 public sealed record MediaSnapshot
 {
@@ -27,6 +39,7 @@ public sealed record MediaSnapshot
     public long PositionSampledAtTick { get; init; }
     public MediaOrigin CoverOrigin { get; init; }
     public MediaOrigin LyricOrigin { get; init; }
+    public QqLyricDiagnostics? QqLyrics { get; init; }
     public bool CoverCacheHit { get; init; }
     public string CoverPath { get; init; } = string.Empty;
     public string BlurredCoverPath { get; init; } = string.Empty;

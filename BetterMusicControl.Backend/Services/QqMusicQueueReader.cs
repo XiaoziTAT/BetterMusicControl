@@ -47,6 +47,37 @@ internal sealed class QqMusicQueueReader
         CleanupStaleTempFiles();
     }
 
+    // Reuse the last immutable queue snapshot without taking the playlist I/O
+    // lock or opening the player's files during a media refresh.
+    public LyricsProvider.QqTrack WithCachedIdentity(LyricsProvider.QqTrack input)
+    {
+        var snapshot = Volatile.Read(ref cached);
+        if (snapshot is null) return input;
+        if (Volatile.Read(ref snapshot.LastLookup) is { } last && last.Input == input) return last.Output;
+        var output = ResolveCachedIdentity(snapshot, input);
+        Volatile.Write(ref snapshot.LastLookup, new(input, output));
+        return output;
+    }
+
+    private static LyricsProvider.QqTrack ResolveCachedIdentity(CachedQueue snapshot, LyricsProvider.QqTrack input)
+    {
+        LyricsProvider.QqTrack? match = null;
+        foreach (var item in snapshot.Items)
+        {
+            if (item.Recording is not { } row || !QqTrackIdentityResolver.MatchesQueue(input, row)) continue;
+            if (match is { } previous && previous.SongMid != row.SongMid) return input;
+            match = row;
+        }
+
+        return match is { } found ? input with
+        {
+            SongMid = found.SongMid,
+            Artist = found.Artist.Length > 0 ? found.Artist : input.Artist,
+            Album = input.Album.Length == 0 ? found.Album : input.Album,
+            Seconds = input.Seconds == 0 ? found.Seconds : input.Seconds,
+        } : input;
+    }
+
     public PlaylistSnapshot? TryRead(long? currentSongId, string? currentTitle, string? currentArtist)
     {
         lock (gate)
@@ -686,7 +717,7 @@ internal sealed class QqMusicQueueReader
             }
 
             var localIds = ParseCommaSeparatedIds(catRows[0][0]);
-            return ResolveOrderedSongs(temp, localIds);
+            return ResolveOrderedSongs(temp, localIds, includeIdentity: true);
         });
     }
 
@@ -798,7 +829,7 @@ internal sealed class QqMusicQueueReader
         return count;
     }
 
-    private static List<QueueItem> ResolveOrderedSongs(string databasePath, IReadOnlyList<long> orderedLocalIds)
+    private static List<QueueItem> ResolveOrderedSongs(string databasePath, IReadOnlyList<long> orderedLocalIds, bool includeIdentity = false)
     {
         var items = new List<QueueItem>();
         if (orderedLocalIds.Count == 0)
@@ -815,10 +846,22 @@ internal sealed class QqMusicQueueReader
             var inList = string.Join(
                 ",",
                 distinct.Skip(offset).Take(count).Select(id => id.ToString(CultureInfo.InvariantCulture)));
-            var rows = WindowsSqlite.ReadRows(
-                databasePath,
-                $"SELECT CAST(dwSigID AS TEXT), CAST(nWebID AS TEXT), COALESCE(wcsTitle, ''), COALESCE(wcsAuthor, '') " +
-                $"FROM SongInfo WHERE dwSigID IN ({inList}) AND nWebID > 0");
+            const string columns = "SELECT CAST(dwSigID AS TEXT), CAST(nWebID AS TEXT), COALESCE(wcsTitle, ''), COALESCE(wcsAuthor, '')";
+            var filter = $" FROM SongInfo WHERE dwSigID IN ({inList}) AND nWebID > 0";
+            List<string[]> rows;
+            try
+            {
+                var extra = includeIdentity
+                    ? ", COALESCE(wcsAlbum,''), CAST(nDuration AS TEXT), substr(wcsUrl,1,512), substr(wcsPublicInfo,1,2048)"
+                    : "";
+                rows = WindowsSqlite.ReadRows(databasePath, columns + extra + filter);
+            }
+            catch (InvalidDataException) when (includeIdentity)
+            {
+                // Earlier queue schemas do not have all optional metadata fields.
+                includeIdentity = false;
+                rows = WindowsSqlite.ReadRows(databasePath, columns + filter);
+            }
             foreach (var row in rows)
             {
                 if (row.Length < 4
@@ -834,7 +877,18 @@ internal sealed class QqMusicQueueReader
                     continue;
                 }
 
-                map[sigId] = new QueueItem(webId, title, row[3].Trim());
+                var item = new QueueItem(webId, title, row[3].Trim());
+                if (row.Length >= 8 && long.TryParse(webId, out var playbackId))
+                {
+                    var mid = QqTrackIdentityResolver.ReadMid(row[6], row[7]);
+                    if (mid.Length > 0)
+                    {
+                        int.TryParse(row[5], out var seconds);
+                        item = item with { Recording = new LyricsProvider.QqTrack(playbackId, title, item.Artist,
+                            row[4].Trim(), seconds is > 0 and <= 86400 ? seconds : 0) { SongMid = mid } };
+                    }
+                }
+                map[sigId] = item;
             }
         }
 
@@ -1077,9 +1131,17 @@ internal sealed class QqMusicQueueReader
         ORDER BY Cat_nIndex, Cat_nID
         """;
 
-    private sealed record QueueItem(string Id, string Title, string Artist);
+    private sealed record QueueItem(string Id, string Title, string Artist)
+    {
+        public LyricsProvider.QqTrack? Recording { get; init; }
+    }
 
-    private sealed record CachedQueue(FileStamp Stamp, string Path, List<QueueItem> Items);
+    private sealed record IdentityLookup(LyricsProvider.QqTrack Input, LyricsProvider.QqTrack Output);
+
+    private sealed record CachedQueue(FileStamp Stamp, string Path, List<QueueItem> Items)
+    {
+        public IdentityLookup? LastLookup;
+    }
 
     private sealed record CachedUserPlaylists(FileStamp Stamp, string Path, long AccountId, UserPlaylistsSnapshot Snapshot);
 

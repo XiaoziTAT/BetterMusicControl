@@ -18,6 +18,7 @@
 | 曲目标识 | Tracks/PlaybackIdentity | SongId 只在同一来源内有意义。PlaybackSequence 区分不同播放轮次，0 表示无会话 |
 | 原始和展示歌手 | Tracks/TrackResolver 与 Core/TrackMatching | OriginalArtist 保留原始证据，Artist 用于显示。补齐多人署名不应触发切歌 |
 | 时间轴 | Playback/PlaybackTimeline | 跳转会推进变更计数。刷新跨越异步等待后重新核对，避免覆盖较新的进度 |
+| QQ 歌词 | Players/QqMusic 与 Services/LyricsProvider.QqMusic | 区分播放 ID、歌曲 MID 和目录 ID。独立匹配、重试、缓存和诊断，跨平台补充仅回写 QQ 当前请求。详见[播放器适配](PLAYER_ADAPTERS.md) |
 | 封面 | Artwork/ArtworkResolver | ArtworkKey 区分来源、歌曲 ID、标题、原始署名、专辑和待确认 ID。媒体属性更新后丢弃在途的过期刷新 |
 | 指令反馈 | Application/PlaybackService 与 Playback/PlaybackModeFeedback | 播放和暂停跟随播放序号，音量和播放模式跟随播放器。失败时只允许当前请求回退 |
 | 队列与历史 | Playlists、Sessions/SessionHistory、Application/PlaylistController | 后端处理队列和记录，应用层维护窗口所需的列表、选中项和操作状态 |

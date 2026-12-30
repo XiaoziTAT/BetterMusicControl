@@ -81,6 +81,31 @@ internal sealed partial class LyricsProvider : IDisposable
     private readonly Dictionary<string, string> loadedQueryFingerprints = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> loadingQueryFingerprints = new(StringComparer.OrdinalIgnoreCase);
 
+    private string activeSource = "";
+    private CancellationTokenSource sourceRequests = new();
+
+    // Rotate only on player changes. Completed caches keep their original keys,
+    // and a cancelled request must not create a negative cache entry.
+    public void SelectSource(string source)
+    {
+        var player = PlayerSources.IsNetEaseSource(source) ? "netease"
+            : PlayerSources.IsKugouSource(source) ? "kugou"
+            : PlayerSources.IsQqMusicSource(source) ? "qqmusic" : source;
+        CancellationTokenSource old;
+        lock (gate)
+        {
+            if (disposed != 0 || activeSource == player) return;
+            activeSource = player;
+            StopQq();
+            old = sourceRequests;
+            sourceRequests = new();
+            loading.Clear();
+            loadingQueryFingerprints.Clear();
+        }
+        old.Cancel();
+        old.Dispose();
+    }
+
     public void Request(
         string? title,
         string? artist,
@@ -105,6 +130,7 @@ internal sealed partial class LyricsProvider : IDisposable
         var fingerprint = $"{(preferKugou ? "kg" : "ne")}|{(isConfirmedInstrumental ? "1" : "0")}|{cleanHash}|{(durationSec > 0 ? (durationSec / 5).ToString(CultureInfo.InvariantCulture) : "0")}";
 
         var version = 0;
+        CancellationToken sourceToken;
         lock (gate)
         {
             if (isConfirmedInstrumental)
@@ -175,6 +201,7 @@ internal sealed partial class LyricsProvider : IDisposable
                 return;
             }
 
+            sourceToken = sourceRequests.Token;
             version = NextRequestVersion(key);
             loading.Add(key);
             loadingQueryFingerprints[key] = fingerprint;
@@ -191,7 +218,7 @@ internal sealed partial class LyricsProvider : IDisposable
             preferKugou,
             cleanHash,
             fingerprint,
-            version));
+            version, sourceToken));
     }
 
     public void RequestBySongId(string songId, string? title, string? artist)
@@ -218,7 +245,8 @@ internal sealed partial class LyricsProvider : IDisposable
 
             var version = NextRequestVersion(key);
             loading.Add(key);
-            _ = Task.Run(() => FetchBySongIdAsync(key, songId, title, artist ?? string.Empty, version));
+            var sourceToken = sourceRequests.Token;
+            _ = Task.Run(() => FetchBySongIdAsync(key, songId, title, artist ?? string.Empty, version, sourceToken));
         }
     }
 
@@ -329,7 +357,7 @@ internal sealed partial class LyricsProvider : IDisposable
         string artist,
         int knownDurationMs,
         CancellationToken token,
-        bool strict = false)
+        bool strict = false, Func<string, bool>? acceptHeaders = null)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
@@ -426,7 +454,7 @@ internal sealed partial class LyricsProvider : IDisposable
                     ? text.GetString() ?? string.Empty
                     : string.Empty;
 
-                if (strict && !MatchesHeaders(rawLrc, title, artist))
+                if (strict && !(acceptHeaders?.Invoke(rawLrc) ?? MatchesHeaders(rawLrc, title, artist)))
                 {
                     continue;
                 }
@@ -487,7 +515,7 @@ internal sealed partial class LyricsProvider : IDisposable
         int knownDurationMs,
         string fileHash,
         CancellationToken token,
-        bool strict = false)
+        bool strict = false, Func<string, bool>? acceptHeaders = null)
     {
         if (LooksNonVocal(title))
         {
@@ -655,7 +683,7 @@ internal sealed partial class LyricsProvider : IDisposable
                         continue;
                     }
 
-                    if (strict && !MatchesHeaders(rawLrc, title, artist))
+                    if (strict && !(acceptHeaders?.Invoke(rawLrc) ?? MatchesHeaders(rawLrc, title, artist)))
                     {
                         continue;
                     }
@@ -800,7 +828,7 @@ internal sealed partial class LyricsProvider : IDisposable
         bool preferKugou,
         string kugouFileHash,
         string fingerprint,
-        int version)
+        int version, CancellationToken sourceToken)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
@@ -808,7 +836,7 @@ internal sealed partial class LyricsProvider : IDisposable
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(22));
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token, sourceToken);
             if (preferKugou)
             {
                 var (kugouTrack, confirmedInstrumental) = await SearchKugouLyricsAsync(
@@ -836,13 +864,13 @@ internal sealed partial class LyricsProvider : IDisposable
         {
             lock (gate)
             {
-                if (requestVersions.TryGetValue(key, out var latestVer) && latestVer == version)
+                if (sourceToken == sourceRequests.Token && requestVersions.TryGetValue(key, out var latestVer) && latestVer == version)
                 {
                     loading.Remove(key);
                     loadingQueryFingerprints.Remove(key);
                 }
 
-                if (Volatile.Read(ref disposed) == 0
+                if (Volatile.Read(ref disposed) == 0 && sourceToken == sourceRequests.Token
                     && requestVersions.TryGetValue(key, out var currentVersion)
                     && currentVersion == version)
                 {
@@ -897,7 +925,7 @@ internal sealed partial class LyricsProvider : IDisposable
         string songId,
         string title,
         string artist,
-        int version)
+        int version, CancellationToken sourceToken)
     {
         LyricTrack? track = null;
         TimeSpan? metadataDuration = null;
@@ -906,7 +934,7 @@ internal sealed partial class LyricsProvider : IDisposable
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, disposeCts.Token, sourceToken);
             var token = linked.Token;
             // Only ID-matched detail is eligible to supply credits or artwork.
             using var doc = await TryGetMusicJsonAsync($"https://music.163.com/api/song/detail?ids=[{songId}]", token)
@@ -922,6 +950,7 @@ internal sealed partial class LyricsProvider : IDisposable
                     if (detail.DurationMs > 0) metadataDuration = TimeSpan.FromMilliseconds(detail.DurationMs);
                     lock (gate)
                     {
+                        if (sourceToken != sourceRequests.Token) return;
                         if (netEaseDetails.Count >= 64) netEaseDetails.Clear();
                         netEaseDetails[songId] = detail;
                     }
@@ -1005,12 +1034,12 @@ internal sealed partial class LyricsProvider : IDisposable
         {
             lock (gate)
             {
-                if (requestVersions.TryGetValue(key, out var latestVer) && latestVer == version)
+                if (sourceToken == sourceRequests.Token && requestVersions.TryGetValue(key, out var latestVer) && latestVer == version)
                 {
                     loading.Remove(key);
                 }
 
-                if (Volatile.Read(ref disposed) == 0
+                if (Volatile.Read(ref disposed) == 0 && sourceToken == sourceRequests.Token
                     && requestVersions.TryGetValue(key, out var currentVersion)
                     && currentVersion == version)
                 {
@@ -1049,7 +1078,45 @@ internal sealed partial class LyricsProvider : IDisposable
         }
     }
 
-    private async Task<string> GetStringLimitedAsync(string url, CancellationToken token)
+    private async Task<JsonDocument?> TryGetMusicJsonAsync(string url, CancellationToken token,
+        QqLyricsDiagnostics? diagnostics = null)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            return JsonDocument.Parse(await GetStringLimitedAsync(url, timeout.Token).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
+        {
+            diagnostics?.Fail(ex is OperationCanceledException ? QqLyricStatus.Timeout : QqLyricStatus.ServiceError);
+            return null;
+        }
+    }
+
+    private static JsonElement Field(JsonElement source, string property) =>
+        source.ValueKind == JsonValueKind.Object && source.TryGetProperty(property, out var value) ? value : default;
+
+    private static string Text(JsonElement source, string property) =>
+        Field(source, property) is { ValueKind: JsonValueKind.String } value ? value.GetString()!.Trim() : "";
+
+    private static bool DurationMatches(int expectedMs, long actualMs) =>
+        expectedMs <= 5000 || actualMs <= 5000 || Math.Abs(expectedMs - actualMs) <= 8000;
+
+    private static bool MatchesRecording(string title, string artist, int durationMs, string song, string singer, long actualMs) =>
+        TrackMatching.SameTitle(title, song) && TrackMatching.SameArtists(artist, singer) && DurationMatches(durationMs, actualMs);
+
+    private static bool MatchesHeaders(string lrc, string title, string artist, bool requireBoth = false)
+    {
+        var ti = ExtractLrcHeaderTag(lrc, "ti");
+        var ar = ExtractLrcHeaderTag(lrc, "ar");
+        if (requireBoth && (ti.Length == 0 || ar.Length == 0 || string.IsNullOrWhiteSpace(artist))) return false;
+        return (ti.Length == 0 || TrackMatching.SameTitle(title, ti))
+            && (ar.Length == 0 || string.IsNullOrWhiteSpace(artist) || TrackMatching.SameArtists(artist, ar, allowExtra: !requireBoth));
+    }
+
+    private async Task<string> GetStringLimitedAsync(string url, CancellationToken token, string? jsonBody = null)
     {
         await httpGate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -1060,7 +1127,8 @@ internal sealed partial class LyricsProvider : IDisposable
                 await Task.Delay(wait, token).ConfigureAwait(false);
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            using var request = new HttpRequestMessage(jsonBody is null ? HttpMethod.Get : HttpMethod.Post, url);
+            if (jsonBody is not null) request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
             if (request.RequestUri?.Host is "c.y.qq.com" or "u.y.qq.com")
             {
                 request.Headers.Referrer = new Uri("https://y.qq.com/");

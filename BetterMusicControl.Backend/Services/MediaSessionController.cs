@@ -63,13 +63,13 @@ internal sealed class MediaSessionController : IDisposable
         netEase = new(queueReader, lyrics);
 
         kugouQueueReader = new KugouQueueReader(artwork.CacheDirectory);
-        tracks = new(netEase, kugouQueueReader, lyrics);
         history = new(artwork.CacheDirectory);
         var queueSession = new QueueSession(action => dispatcher.InvokeAsync(action), WaitGateForCommandAsync,
             () => gate.Release(), () => session?.SourceAppUserModelId,
             position => transport.SeekAsync(position, session), command => transport.ControlAsync(command, session));
         Playlists = new(artwork.CacheDirectory, disposeCts.Token, queueSession, state, playbackTimeline, history,
             queueReader, playbackLog, cdpBridge, qqMusicNative, kugouNative, kugouQueueReader);
+        tracks = new(netEase, kugouQueueReader, lyrics, Playlists.WithCachedQqIdentity);
         playbackLog.Initialize();
     }
 
@@ -514,6 +514,7 @@ internal sealed class MediaSessionController : IDisposable
         session = selected;
         events.AttachSessionEvents(session);
         var sourceId = session.SourceAppUserModelId ?? string.Empty;
+        lyrics.SelectSource(sourceId);
         var isNetEase = IsNetEaseSource(sourceId);
         if (isNetEase && !shouldPollNetEaseLog) externalEvents = playbackLog.Poll();
         var revision = events.Revision;
@@ -740,6 +741,7 @@ internal sealed class MediaSessionController : IDisposable
             PositionSampledAtTick = Environment.TickCount64,
             CoverOrigin = coverOrigin,
             CoverCacheHit = coverHit,
+            QqLyrics = qqResult is null ? null : qqResult.Diagnostics ?? new(QqLyricStatus.Loading, QqLyricRoute.None, 1, 0, 0),
             LyricOrigin = qqResult?.LyricOrigin ?? (lyricSongId.Length > 0 ? MediaOrigin.NetEase : MediaOrigin.MetadataSearch),
             CoverPath = coverPath,
             BlurredCoverPath = blurredPath,
@@ -763,7 +765,6 @@ internal sealed class MediaSessionController : IDisposable
 
     private bool TryRefreshNativeNetEaseSession(MediaRefreshOptions options, CancellationToken token)
     {
-        lyrics.StopQq();
         token.ThrowIfCancellationRequested();
         var now = Environment.TickCount64;
         if (now >= Volatile.Read(ref nextNetEaseDiagCheckTick))
@@ -799,6 +800,7 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         const string sourceId = "cloudmusic.exe";
+        lyrics.SelectSource(sourceId);
         var queueSnapshot = queueReader.TryRead(null, null);
         var hasQueue = queueSnapshot is { Items.Count: > 0 };
         PlaylistItem? standbyItem = null;
@@ -865,7 +867,7 @@ internal sealed class MediaSessionController : IDisposable
     {
         transport.ModeFeedback.Reset();
         identity.Disconnect();
-        lyrics.StopQq();
+        lyrics.SelectSource("");
         transport.SetNativeRange(TimeSpan.Zero);
         playbackTimeline.Reset();
 
@@ -879,7 +881,6 @@ internal sealed class MediaSessionController : IDisposable
 
     private bool TryRefreshNativeKugouSession(MediaRefreshOptions options, CancellationToken token, long refreshTimelineEpoch)
     {
-        lyrics.StopQq();
         token.ThrowIfCancellationRequested();
         const string sourceId = "KuGou.exe";
 
@@ -897,6 +898,7 @@ internal sealed class MediaSessionController : IDisposable
             hasRestored = kugouQueueReader.TryReadRestoredTrackState(out restored);
         }
 
+        lyrics.SelectSource(sourceId);
         var title = string.Empty;
         var artist = string.Empty;
         if (hasLive && !string.IsNullOrWhiteSpace(liveSnapshot.Caption))
