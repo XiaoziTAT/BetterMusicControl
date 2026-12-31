@@ -7,7 +7,7 @@ internal readonly record struct ArtworkKey(string Source, string SongId, string 
 
 internal readonly record struct ResolvedTrack(string SongId, string DisplayArtist, string NetEaseLyricId,
     ArtworkKey CoverKey, string NetEaseCover, string? KugouCover, bool IsNetEase,
-    bool AwaitingDetail, LyricsProvider.QqResult? QqResult);
+    bool AwaitingDetail, LyricsProvider.QqResult? QqResult, TimeSpan QqKnownDuration = default);
 
 internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueueReader kugouQueueReader, LyricsProvider lyrics,
     Func<LyricsProvider.QqTrack, LyricsProvider.QqTrack> withQqIdentity)
@@ -25,6 +25,7 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         LyricsProvider.QqResult? qqResult = null;
         var qqQueueArtist = string.Empty;
         var qqPlaybackId = string.Empty;
+        var qqKnownDuration = TimeSpan.Zero;
         if (isQqMusic)
         {
             var songId = qqNativeSnapshot is { SongId: > 0 } qq ? qq.SongId : 0;
@@ -46,6 +47,14 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
             }
 
             qqResult = lyrics.RequestQq(queueTrack);
+            if (queueTrack.SongMid.Length > 0 && queueTrack.Seconds > 0)
+            {
+                qqKnownDuration = TimeSpan.FromSeconds(queueTrack.Seconds);
+            }
+            else if (qqResult is { DurationMs: > 0 })
+            {
+                qqKnownDuration = TimeSpan.FromMilliseconds(qqResult.DurationMs);
+            }
         }
         else
         {
@@ -102,7 +111,7 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
             artist.Length == 0 ? albumArtist ?? "" : artist, albumTitle ?? "", trackedId);
         return new(songIdForSnapshot, displayArtist, lyricSongId, key,
             recording?.CoverUrl ?? "", hasKugouTrackMeta ? kugouTrackMeta.AlbumCoverUrl : null,
-            isNetEase, awaitingDetail, qqResult);
+            isNetEase, awaitingDetail, qqResult, qqKnownDuration);
     }
 
     public string ResolveDisplayArtist(

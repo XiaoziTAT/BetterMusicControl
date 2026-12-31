@@ -230,7 +230,9 @@ internal sealed class QqMusicQueueReader
             SongMid = found.SongMid,
             Artist = found.Artist.Length > 0 ? found.Artist : input.Artist,
             Album = input.Album.Length == 0 ? found.Album : input.Album,
-            Seconds = found.Seconds > 0 && (input.Seconds == 0 || QqTrackMatcher.IsPreviewDuration(input.Seconds, found.Seconds))
+            Seconds = found.Seconds > 0 && (input.Seconds == 0
+                || QqTrackMatcher.IsPreviewDuration(input.Seconds, found.Seconds)
+                || QqTrackMatcher.IsWrappedDuration(input.Seconds, found.Seconds))
                 ? found.Seconds : input.Seconds,
         } : input;
     }

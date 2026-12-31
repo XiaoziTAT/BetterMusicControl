@@ -575,5 +575,45 @@ internal static class QqLyricsCases
         var bareRow = aliasedInput with { Artist = "作曲家甲/乐队乙", SongMid = Mid };
         var resolvedAlias = QqMusicQueueReader.ResolveMatchedIdentity([bareRow], aliasedInput);
         check(resolvedAlias.SongMid == Mid, "本地 SongInfo 身份索引兼容歌手括号注音");
+
+        // 4. 32-bit SMTC EndTime/Position wraparound (> 07:09.5 = 429.497 s)
+        check(MediaTimeline.IsWrappedDuration32(63, 492) && MediaTimeline.IsWrappedDuration32(62, 492)
+            && MediaTimeline.IsWrappedDuration32(0, 430) && MediaTimeline.IsWrappedDuration32(41, 900)
+            && !MediaTimeline.IsWrappedDuration32(300, 320) && !MediaTimeline.IsWrappedDuration32(63, 450)
+            && !MediaTimeline.IsWrappedDuration32(30, 492),
+            "QQ 32 位 100ns 时长回绕判定仅匹配 429.5 秒以上整倍回绕");
+
+        var wrappedEnd = TimeSpan.FromTicks(629_282_704); // 492.425 s mod 2^32 ticks = 62.928 s
+        var posMid = TimeSpan.FromSeconds(332.794);
+        var unwrapByPos = MediaTimeline.UnwrapDuration32(wrappedEnd, posMid, TimeSpan.Zero);
+        var unwrapByKnown = MediaTimeline.UnwrapDuration32(wrappedEnd, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(492));
+        var vipPreviewKept = MediaTimeline.UnwrapDuration32(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(38), TimeSpan.FromSeconds(266));
+        var ambiguousPreviewKept = MediaTimeline.UnwrapDuration32(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(490));
+        var ambiguousPreviewUnwrapped = MediaTimeline.UnwrapDuration32(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70), TimeSpan.FromSeconds(490));
+        var doubleWrap = MediaTimeline.UnwrapDuration32(TimeSpan.FromSeconds(41.0065), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(900));
+        check(Math.Abs(unwrapByPos.TotalSeconds - 492.425) < 0.01
+            && Math.Abs(unwrapByKnown.TotalSeconds - 492.425) < 0.01
+            && vipPreviewKept == TimeSpan.FromSeconds(60)
+            && ambiguousPreviewKept == TimeSpan.FromSeconds(60)
+            && Math.Abs(ambiguousPreviewUnwrapped.TotalSeconds - 489.497) < 0.1
+            && Math.Abs(doubleWrap.TotalSeconds - 900.0) < 0.05,
+            "QQ 32 位回绕时长可按位置或曲库还原，且不影响 VIP 试听长度");
+
+        var fullDur = TimeSpan.FromSeconds(492.425);
+        var unwrappedPos = MediaTimeline.UnwrapPosition32(TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(430.0), fullDur);
+        var realSeekToZero = MediaTimeline.UnwrapPosition32(TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(450.0), fullDur);
+        var native64Pos = MediaTimeline.UnwrapPosition32(TimeSpan.FromSeconds(450.0), TimeSpan.FromSeconds(450.0), fullDur);
+        check(Math.Abs(unwrappedPos.TotalSeconds - 429.997) < 0.02
+            && realSeekToZero == TimeSpan.FromSeconds(0.5)
+            && native64Pos == TimeSpan.FromSeconds(450.0),
+            "QQ 超过 7 分 09 秒后可连续还原回绕进度，同时不误判真实回拖到开头");
+
+        var longWrappedInput = new QqTrack(8_845_767_048, "长曲目甲", "作曲家甲 (かな)", "长专辑甲", 63);
+        var longFullRow = longWrappedInput with { Seconds = 492, SongMid = Mid };
+        var resolvedLong = QqMusicQueueReader.ResolveMatchedIdentity([longFullRow], longWrappedInput);
+        check(QqTrackIdentityResolver.MatchesQueue(longWrappedInput, longFullRow)
+            && resolvedLong.SongMid == Mid && resolvedLong.Seconds == 492
+            && QqTrackMatcher.CandidateScore(longWrappedInput, "长曲目甲", "作曲家甲", "长专辑甲", 492) >= 86,
+            "QQ 超过 7 分 09 秒回绕为 63 秒时仍可匹配本地曲库与线上详情并补齐完整时长");
     }
 }

@@ -305,9 +305,13 @@ internal sealed class PlaybackTimeline(LyricsProvider lyrics, NetEasePlaybackLog
                 lastSmtcTimelineUpdatedTime = smtcLastUpdatedTime;
             }
 
+            var smtcPosition = IsQqMusicSource(sourceId)
+                ? MediaTimeline.UnwrapPosition32(smtc.Position, localPosition, duration)
+                : smtc.Position;
+
             if (useSmtcPosition
                 && seekHoldActive
-                && Math.Abs((smtc.Position - localPosition).TotalSeconds) > 2.0)
+                && Math.Abs((smtcPosition - localPosition).TotalSeconds) > 2.0)
             {
                 // NetEase's SMTC can keep reporting the pre-seek position for a
                 // short while. During the post-seek hold trust our local anchor
@@ -319,7 +323,7 @@ internal sealed class PlaybackTimeline(LyricsProvider lyrics, NetEasePlaybackLog
             if (useSmtcPosition)
             {
                 // A real timeline position is always authoritative.
-                localPosition = smtc.Position;
+                localPosition = smtcPosition;
                 localAtEndSinceTicks = 0;
             }
             else if (isNetEase)
@@ -393,7 +397,7 @@ internal sealed class PlaybackTimeline(LyricsProvider lyrics, NetEasePlaybackLog
             // Position at zero and IsPlaybackPositionEnabled false for some
             // releases. Use the locally advanced clock in that case, and fill the
             // duration from the public metadata lookup when SMTC has none.
-            var position = useSmtcPosition ? smtc.Position : localPosition;
+            var position = useSmtcPosition ? smtcPosition : localPosition;
             if (duration > TimeSpan.Zero && position > duration)
             {
                 position = duration;

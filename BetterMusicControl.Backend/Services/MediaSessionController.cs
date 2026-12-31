@@ -606,7 +606,7 @@ internal sealed class MediaSessionController : IDisposable
         if (!IsNetEaseSource(sourceId)
             && isPlaying
             && !smtcTimelinePreResume
-            && timeline.EndTime > timeline.StartTime
+            && (timeline.EndTime > timeline.StartTime || (isQqMusic && timeline.Position > timeline.StartTime))
             && timeline.LastUpdatedTime.Year >= 2020)
         {
             var elapsedSinceUpdate = DateTimeOffset.UtcNow - timeline.LastUpdatedTime;
@@ -616,10 +616,25 @@ internal sealed class MediaSessionController : IDisposable
             }
         }
 
-        var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, rawTimelinePos);
+        var rawSmtcDuration = timeline.EndTime > timeline.StartTime
+            ? timeline.EndTime - timeline.StartTime
+            : TimeSpan.Zero;
+        var rawRelativePos = rawTimelinePos > timeline.StartTime
+            ? rawTimelinePos - timeline.StartTime
+            : TimeSpan.Zero;
+        var initialDuration = isQqMusic
+            ? MediaTimeline.UnwrapDuration32(rawSmtcDuration, rawRelativePos, TimeSpan.Zero)
+            : rawSmtcDuration;
 
         var resolved = tracks.Resolve(sourceId, title, artist, properties.AlbumTitle, properties.AlbumArtist,
-            timelineProjection.Duration, revision, isNetEase ? playbackLog.TrackedSongId : "", qqNativeSnapshot, kugouSnapshot);
+            initialDuration, revision, isNetEase ? playbackLog.TrackedSongId : "", qqNativeSnapshot, kugouSnapshot);
+        var effectiveDuration = isQqMusic
+            ? MediaTimeline.UnwrapDuration32(rawSmtcDuration, rawRelativePos, resolved.QqKnownDuration)
+            : rawSmtcDuration;
+        var effectiveEndTime = effectiveDuration > rawSmtcDuration && timeline.StartTime <= TimeSpan.MaxValue - effectiveDuration
+            ? timeline.StartTime + effectiveDuration
+            : timeline.EndTime;
+        var timelineProjection = MediaTimeline.Project(timeline.StartTime, effectiveEndTime, rawTimelinePos);
         var songIdForSnapshot = resolved.SongId;
         var lyricSongId = resolved.NetEaseLyricId;
         var displayArtist = resolved.DisplayArtist;

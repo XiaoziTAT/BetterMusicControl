@@ -50,6 +50,10 @@ internal static class QqTrackMatcher
         fullSeconds > observedSeconds + 10
         && (Math.Abs(observedSeconds - 30) <= 2 || Math.Abs(observedSeconds - 60) <= 2);
 
+    // 32-bit QQ Music wraps SMTC EndTime modulo 2^32 100 ns ticks (429.497 s).
+    public static bool IsWrappedDuration(int observedSeconds, int fullSeconds) =>
+        MediaTimeline.IsWrappedDuration32(observedSeconds, fullSeconds);
+
     public static string PrimaryArtist(string? artist)
     {
         if (string.IsNullOrWhiteSpace(artist)) return string.Empty;
@@ -119,12 +123,13 @@ internal static class QqTrackMatcher
         var sameAlbum = TrackMatching.SameTitle(track.Album, album);
         var timed = track.Seconds > 0 && seconds > 0;
         var delta = Math.Abs((long)track.Seconds - seconds);
-        var preview = timed && IsPreviewDuration(track.Seconds, seconds);
-        if ((timed && delta > 8 && !preview) || (track.Artist.Length > 0 && !sameArtist)) return false;
+        var wrapped = track.Seconds >= 0 && seconds > 0 && IsWrappedDuration(track.Seconds, seconds);
+        var preview = !wrapped && timed && IsPreviewDuration(track.Seconds, seconds);
+        if ((timed && delta > 8 && !preview && !wrapped) || (track.Artist.Length > 0 && !sameArtist)) return false;
         // A partial credit needs another discriminator if the album also differs.
         if (sameArtist && !SameArtists(track.Artist, artist)
             && track.Album.Length > 0 && album.Length > 0 && !sameAlbum) return false;
-        var allowAlias = sameArtist && ((timed && delta <= 2) || sameAlbum || (preview && track.SongId > 0));
+        var allowAlias = sameArtist && ((timed && delta <= 2) || sameAlbum || ((preview || wrapped) && track.SongId > 0));
         return Title(track.Title, title, allowAlias);
     }
 
@@ -135,12 +140,16 @@ internal static class QqTrackMatcher
         var sameAlbum = TrackMatching.SameTitle(track.Album, album);
         var sameArtist = SameArtists(track.Artist, artist);
         var delta = Math.Abs((long)track.Seconds - seconds);
-        var preview = track.Seconds > 0 && seconds > 0 && IsPreviewDuration(track.Seconds, seconds);
-        if (track.Artist.Length == 0 || track.Seconds <= 0 || seconds <= 0
-            || (delta > 2 && !preview) || (!sameAlbum && track.Album.Length > 0)
+        var wrapped = track.Seconds >= 0 && seconds > 0 && IsWrappedDuration(track.Seconds, seconds);
+        var preview = !wrapped && track.Seconds > 0 && seconds > 0 && IsPreviewDuration(track.Seconds, seconds);
+        if (track.Artist.Length == 0 || (track.Seconds <= 0 && !wrapped) || seconds <= 0
+            || (delta > 2 && !preview && !wrapped) || (!sameAlbum && track.Album.Length > 0)
             || (!sameArtist && !sameAlbum) || !MatchesDetail(track, title, artist, album, seconds)) return 0;
         var exactTitle = TrackMatching.SameTitle(track.Title, title);
-        var durationScore = delta <= 1 ? 20 : delta <= 2 ? 16 : (exactTitle && sameArtist ? 16 : 12);
+        var durationScore = delta <= 1 ? 20
+            : delta <= 2 ? 16
+            : wrapped ? 18
+            : (exactTitle && sameArtist ? 16 : 12);
         return (exactTitle ? 35 : 32)
             + (sameArtist ? 30 : 23) + durationScore + (sameAlbum ? 10 : 0) + 5;
     }

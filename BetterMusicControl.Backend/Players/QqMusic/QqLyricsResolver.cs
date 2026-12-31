@@ -53,7 +53,9 @@ internal sealed partial class LyricsProvider
         }
 
         var artist = TrackMatching.DisplayArtist(track.Artist, detail?.Artist, null, recordingConfirmed: true);
-        var duration = detail is { DurationMs: > 0 } && (track.DurationMs <= 0 || QqTrackMatcher.IsPreviewDuration(track.Seconds, detail.DurationMs / 1000))
+        var duration = detail is { DurationMs: > 0 } && (track.DurationMs <= 0
+            || QqTrackMatcher.IsPreviewDuration(track.Seconds, detail.DurationMs / 1000)
+            || QqTrackMatcher.IsWrappedDuration(track.Seconds, detail.DurationMs / 1000))
             ? detail.DurationMs : track.DurationMs;
         if (artist.Length == 0 || duration <= 0) return (null, MediaOrigin.Unknown);
         // Only drop a translation after QQ has corroborated the title, artist
