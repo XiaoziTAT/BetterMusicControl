@@ -6,7 +6,7 @@
 pwsh -NoProfile -File ./build-plugin.ps1 -LocalTest
 ```
 
-版本取自 Directory.Build.props。当前候选版使用程序集版本 2.0.0.2，信息版本 2.0.0-rc.3。脚本先在独立目录中构建和验证，再复制到 `LocalTest/BetterMusicControl-2.0.0.2/`。重复构建前请先禁用正在使用这个路径的插件，避免 DLL 被锁定。
+版本取自 Directory.Build.props。当前发布版为 1.5.0.0。脚本先在独立目录中构建和验证，再复制到 `LocalTest/BetterMusicControl-1.5.0.0/`。重复构建前请先禁用正在使用这个路径的插件，避免 DLL 被锁定。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -23,4 +23,4 @@ pwsh -NoProfile -File ./build-plugin.ps1 -LocalTest
 
 ## 发布边界
 
-不带 `-LocalTest` 的脚本将验证后的归档写入 dist。两种模式都不会自行上传。公开发布前还需确认实机结果，选择正式版本号并核对插件源清单、下载地址、版本及校验值。当前本地候选版保持 pluginmaster.json 的公开版本不变。
+不带 `-LocalTest` 的脚本将验证后的归档写入 dist，不会自行上传。发布时需将源码和 `pluginmaster.json` 推送到 `main`，创建与程序集版本一致的 `v1.5.0.0` 标签，并把 `latest.zip`、`winrt-deps.zip` 及校验文件附加到 GitHub Release。离线通过不代表完成游戏内验收，发布说明应注明这一区别。

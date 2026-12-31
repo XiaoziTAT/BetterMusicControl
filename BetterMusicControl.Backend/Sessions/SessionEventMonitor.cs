@@ -87,13 +87,18 @@ internal sealed class SessionEventMonitor(CancellationToken lifetime,
     private Action? onSessionChanged;
     public void SetSessionChangedCallback(Action? callback) => Volatile.Write(ref onSessionChanged, callback);
 
+    public void RequestRefresh() => ScheduleEventRefresh();
+
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, object args)
     {
         Interlocked.Increment(ref mediaRevision);
-        OnSmtcSessionChanged(sender, args);
+        ScheduleEventRefresh();
     }
 
-    private void OnSmtcSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    private void OnSmtcSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args) =>
+        ScheduleEventRefresh();
+
+    private void ScheduleEventRefresh()
     {
         // Event-driven fast sync: coalesce bursty WinRT events within 45ms and
         // wake the plugin's single-flight RefreshPump instead of running a

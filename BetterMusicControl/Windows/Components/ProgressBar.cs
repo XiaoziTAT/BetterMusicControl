@@ -347,7 +347,7 @@ internal sealed class ProgressBar(Configuration config, OverlayPalette palette,
             seekDragSequence = 0;
             if (hovered && state.HasSession && state.Duration > TimeSpan.Zero)
             {
-                SetPaddedTooltip(config, "当前播放器不可用");
+                SetTooltip(config, "当前播放器不可用");
             }
         }
 

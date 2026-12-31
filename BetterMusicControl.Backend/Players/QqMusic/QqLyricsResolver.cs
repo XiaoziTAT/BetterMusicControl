@@ -11,19 +11,19 @@ internal sealed partial class LyricsProvider
         var hint = !hasMid && track.SongId is > 0 and <= uint.MaxValue ? track.SongId : 0;
         QqResult? detail = null;
         var conflict = false;
-        if (hasMid || hint > 0)
+        if (hasMid)
         {
-            (detail, conflict) = await GetQqDetailAsync(track, hint, track.SongMid, trace, token).ConfigureAwait(false);
-            if (conflict) trace.Fail(QqLyricStatus.IdentityConflict);
-            else if (hasMid && detail is null)
+            // The MID came from the validated QQ queue row. Avoid an extra
+            // catalogue request before asking the lyric endpoints.
+            detail = new QqResult(track.Artist, "", track.DurationMs)
             {
-                // The queue row already passed recording checks. A missing
-                // catalogue response does not invalidate this independent MID.
-                detail = new QqResult(track.Artist, "", track.DurationMs)
-                {
-                    SongMid = track.SongMid, RecordingTitle = track.Title, RecordingAlbum = track.Album
-                };
-            }
+                SongMid = track.SongMid, RecordingTitle = track.Title, RecordingAlbum = track.Album
+            };
+        }
+        else if (hint > 0)
+        {
+            (detail, conflict) = await GetQqDetailAsync(track, hint, "", trace, token).ConfigureAwait(false);
+            if (conflict) trace.Fail(QqLyricStatus.IdentityConflict);
         }
 
         if (detail is not null) publishDetails(detail);
@@ -53,12 +53,14 @@ internal sealed partial class LyricsProvider
         }
 
         var artist = TrackMatching.DisplayArtist(track.Artist, detail?.Artist, null, recordingConfirmed: true);
-        var duration = track.DurationMs > 0 ? track.DurationMs : detail?.DurationMs ?? 0;
+        var duration = detail is { DurationMs: > 0 } && (track.DurationMs <= 0 || QqTrackMatcher.IsPreviewDuration(track.Seconds, detail.DurationMs / 1000))
+            ? detail.DurationMs : track.DurationMs;
         if (artist.Length == 0 || duration <= 0) return (null, MediaOrigin.Unknown);
         // Only drop a translation after QQ has corroborated the title, artist
         // and recording. Never relax the shared providers' matching rules.
         var title = detail is not null ? QqTrackMatcher.SearchTitle(track.Title) : track.Title;
-        return await ResolveQqFallbackAsync(title, artist, duration, trace, token).ConfigureAwait(false);
+        var fallbackArtist = QqTrackMatcher.SearchArtist(artist);
+        return await ResolveQqFallbackAsync(title, fallbackArtist, duration, trace, token).ConfigureAwait(false);
     }
 
     private async Task<(LyricTrack? Track, MediaOrigin Origin)> ResolveQqFallbackAsync(
@@ -70,8 +72,8 @@ internal sealed partial class LyricsProvider
         {
             var ti = ExtractLrcHeaderTag(lrc, "ti");
             var ar = ExtractLrcHeaderTag(lrc, "ar");
-            return (ti.Length == 0 || TrackMatching.SameTitle(title, ti))
-                && (ar.Length == 0 || TrackMatching.SameArtists(artist, ar));
+            return (ti.Length == 0 || QqTrackMatcher.Title(title, ti, allowAlias: true))
+                && (ar.Length == 0 || QqTrackMatcher.SameArtists(artist, ar));
         }
 
         using var kg = CancellationTokenSource.CreateLinkedTokenSource(token);

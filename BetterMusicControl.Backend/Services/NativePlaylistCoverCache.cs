@@ -88,7 +88,7 @@ internal static class NativePlaylistCoverCache
         if (isShutDown
             || string.IsNullOrWhiteSpace(rawUrl)
             || !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            || !IsAllowedCoverUri(uri))
         {
             return string.Empty;
         }
@@ -123,6 +123,33 @@ internal static class NativePlaylistCoverCache
         return path;
     }
 
+    internal static bool IsAllowedCoverUri(string? rawUrl) =>
+        !string.IsNullOrWhiteSpace(rawUrl)
+        && Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)
+        && IsAllowedCoverUri(uri);
+
+    private static bool IsAllowedCoverUri(Uri uri)
+    {
+        if (!uri.IsAbsoluteUri
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            || !uri.IsDefaultPort
+            || uri.UserInfo.Length > 0)
+        {
+            return false;
+        }
+
+        var host = uri.Host;
+        return IsHostOrSubdomain(host, "kugou.com")
+            || IsHostOrSubdomain(host, "music.126.net")
+            || IsHostOrSubdomain(host, "qpic.y.qq.com")
+            || IsHostOrSubdomain(host, "imgcache.qq.com")
+            || string.Equals(host, "y.gtimg.cn", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsHostOrSubdomain(string host, string domain) =>
+        string.Equals(host, domain, StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+
     private static async Task DownloadAsync(Uri uri, string directory, string destination)
     {
         var succeeded = false;
@@ -147,9 +174,9 @@ internal static class NativePlaylistCoverCache
             await DownloadSlots.WaitAsync(timeout.Token).ConfigureAwait(false);
             slotTaken = true;
 
-            using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                .ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode
+            using var response = await SendWithAllowedRedirectsAsync(client, uri, timeout.Token).ConfigureAwait(false);
+            if (response is null
+                || !response.IsSuccessStatusCode
                 || response.Content.Headers.ContentLength is > MaximumCoverBytes)
             {
                 return;
@@ -240,11 +267,46 @@ internal static class NativePlaylistCoverCache
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient
+        var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
             Timeout = TimeSpan.FromSeconds(8),
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
         return client;
+    }
+
+    internal static async Task<HttpResponseMessage?> SendWithAllowedRedirectsAsync(
+        HttpClient client,
+        Uri initialUri,
+        CancellationToken token)
+    {
+        var current = initialUri;
+        for (var redirect = 0; redirect <= 3; redirect++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                .ConfigureAwait(false);
+            if ((int)response.StatusCode is < 300 or > 399)
+            {
+                return response;
+            }
+
+            var location = response.Headers.Location;
+            response.Dispose();
+            if (redirect == 3 || location is null)
+            {
+                return null;
+            }
+
+            var next = location.IsAbsoluteUri ? location : new Uri(current, location);
+            if (!IsAllowedCoverUri(next))
+            {
+                return null;
+            }
+
+            current = next;
+        }
+
+        return null;
     }
 }

@@ -202,14 +202,21 @@ internal static class DrawingPrimitives
         DrawRoundCap(draw, a0, stroke, colorValue);
     }
 
-    internal static void SetPaddedTooltip(Configuration config, string text)
+    internal static void SetTooltip(
+        Configuration config,
+        string text,
+        float? uiScale = null,
+        bool useOverlayFontScale = true)
     {
-        var scale = config.Display.UiScale;
-        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 6f * scale));
+        var scale = MathF.Max(
+            uiScale ?? (useOverlayFontScale ? config.Display.UiScale : ImGuiHelpers.GlobalScale),
+            0.01f);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(9f * scale, 7f * scale));
         using var tooltip = ImRaii.Tooltip();
-        ImGui.SetWindowFontScale(config.FontSource == OverlayFontSource.GameAxis
+        var fontScale = useOverlayFontScale && config.FontSource == OverlayFontSource.GameAxis
             ? 1f / MathF.Max(ImGuiHelpers.GlobalScale, 0.01f)
-            : 1f);
+            : 1f;
+        ImGui.SetWindowFontScale(fontScale * 1.1f);
         ImGui.TextUnformatted(text);
     }
 

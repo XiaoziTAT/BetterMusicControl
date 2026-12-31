@@ -68,7 +68,7 @@ internal sealed class MediaSessionController : IDisposable
             () => gate.Release(), () => session?.SourceAppUserModelId,
             position => transport.SeekAsync(position, session), command => transport.ControlAsync(command, session));
         Playlists = new(artwork.CacheDirectory, disposeCts.Token, queueSession, state, playbackTimeline, history,
-            queueReader, playbackLog, cdpBridge, qqMusicNative, kugouNative, kugouQueueReader);
+            queueReader, playbackLog, cdpBridge, qqMusicNative, kugouNative, kugouQueueReader, events.RequestRefresh);
         tracks = new(netEase, kugouQueueReader, lyrics, Playlists.WithCachedQqIdentity);
         playbackLog.Initialize();
     }
@@ -111,59 +111,49 @@ internal sealed class MediaSessionController : IDisposable
         }
 
         Playlists.CancelPending();
-
-        // Drain the WinRT dispatcher and detach SMTC event handlers BEFORE disposing
-        // collaborator services (cdpBridge, qqMusicNative, kugouNative, lyrics, etc.),
-        // so in-flight WinRT operations never hit ObjectDisposedException or NullReferenceException.
-        var detachedOnDispatcher = false;
+        var cleanup = DisposeCoreAsync();
         try
         {
-            detachedOnDispatcher = dispatcher.InvokeAsync(async () =>
-            {
-                var gateTaken = false;
-                try
-                {
-                    gateTaken = await gate.WaitAsync(TimeSpan.FromMilliseconds(450));
-                }
-                catch
-                {
-                }
+            // Give normal cancellation and dispatcher draining time to finish
+            // before the parent backend requests its collectible context unload.
+            // A stalled player API must not freeze plugin shutdown indefinitely.
+            cleanup.Wait(TimeSpan.FromSeconds(3));
+        }
+        catch
+        {
+        }
+    }
 
+    private async Task DisposeCoreAsync()
+    {
+        try
+        {
+            await dispatcher.ShutdownAsync(async () =>
+            {
+                await gate.WaitAsync();
                 try
                 {
                     events.DetachSessionEvents();
-                    if (gateTaken)
-                    {
-                        session = null;
-                        manager = null;
-                    }
+                    session = null;
+                    manager = null;
                 }
                 finally
                 {
-                    if (gateTaken)
-                    {
-                        gate.Release();
-                    }
+                    gate.Release();
                 }
-            }).Wait(600);
+            }).ConfigureAwait(false);
         }
         catch
         {
         }
 
-        if (!detachedOnDispatcher)
-        {
-            events.DetachSessionEvents();
-        }
-
-        dispatcher.Dispose();
-        events.DetachSessionEvents();
-
+        // These collaborators remain alive until every accepted dispatcher task
+        // has completed on the WinRT owner thread.
         Playlists.Dispose();
-
+        NativePlaylistCoverCache.Shutdown();
+        NetEaseSeekBridge.Shutdown();
         audioVolume.Dispose();
         cdpBridge.Dispose();
-
         qqMusicNative.Dispose();
         kugouNative.Dispose();
         lyrics.Dispose();
@@ -550,11 +540,7 @@ internal sealed class MediaSessionController : IDisposable
             isPlaying = inferredPlaying;
         }
         var title = properties.Title ?? string.Empty;
-        var artist = properties.Artist?.Trim() ?? string.Empty;
-        if (artist.Length == 0 && !isQqMusic && !IsNetEaseSource(sourceId))
-        {
-            artist = properties.AlbumArtist?.Trim() ?? string.Empty;
-        }
+        var artist = TrackResolver.SelectSmtcTrackArtist(sourceId, properties.Artist, properties.AlbumArtist);
         if (netEaseHoldUntil > 0
             && IsNetEaseSource(sourceId)
             && string.IsNullOrWhiteSpace(title))

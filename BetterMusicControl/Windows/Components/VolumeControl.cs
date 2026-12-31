@@ -63,7 +63,7 @@ internal sealed class VolumeControl(Configuration config, OverlayPalette palette
 
         if (muteHovered)
         {
-            SetPaddedTooltip(config, state.HasSession ? (state.IsMuted ? "取消静音" : "静音") : "当前没有可静音的播放器会话");
+            SetTooltip(config, state.HasSession ? (state.IsMuted ? "取消静音" : "静音") : "当前没有可静音的播放器会话");
         }
 
         var barLeft = iconX + 23f * scale;
@@ -200,7 +200,7 @@ internal sealed class VolumeControl(Configuration config, OverlayPalette palette
 
         if (hovered)
         {
-            SetPaddedTooltip(config, state.HasSession
+            SetTooltip(config, state.HasSession
                 ? (state.IsMuted ? $"音量：{displayPercent:F0}%（已静音）" : $"音量：{displayPercent:F0}%")
                 : "当前没有可调节音量的播放器会话");
         }

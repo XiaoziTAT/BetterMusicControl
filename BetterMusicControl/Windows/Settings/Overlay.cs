@@ -6,7 +6,7 @@ namespace BetterMusicControl.Windows;
 internal sealed partial class MusicConfigWindow
 {
     private static readonly string[] IdleModes = ["滚动歌词", "双排歌词", "迷你黑胶"];
-    private static readonly string[] ScrollModes = ["智能均衡", "智能舒缓", "智能紧凑", "手动调整"];
+    private static readonly string[] ScrollModes = ["平衡", "舒缓", "紧凑", "手动"];
     private static readonly string[] Directions = ["自动", "向右", "向左"];
 
     private void DrawWindowTab(Configuration config)
@@ -51,7 +51,7 @@ internal sealed partial class MusicConfigWindow
             }
             else
             {
-                Hint("按每句时长调速，过长的句子分段显示。");
+                Hint("长句会分段显示。");
             }
         }
         else if (next == 2)
@@ -104,7 +104,7 @@ internal sealed partial class MusicConfigWindow
 
         if (ImGui.IsItemHovered())
         {
-            ImGui.SetTooltip("未锁定时拖动黑胶移动位置，拖动右下角调整尺寸。迷你模式锁定后保持展开。");
+            DrawingPrimitives.SetTooltip(config, "拖动黑胶可移动，拖动右下角可调整大小。锁定后迷你模式保持展开。", useOverlayFontScale: false);
         }
 
         ImGui.Spacing();

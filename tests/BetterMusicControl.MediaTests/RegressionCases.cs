@@ -9,6 +9,59 @@ internal static class RegressionCases
     public static void Run(Action<bool, string> check)
     {
         AdaptiveCases.Run(check);
+        check(TrackResolver.SelectSmtcTrackArtist("KuGou.exe", "", "专辑名") == ""
+            && TrackResolver.SelectSmtcTrackArtist("QQMusic.exe", "", "专辑名") == ""
+            && TrackResolver.SelectSmtcTrackArtist("cloudmusic.exe", "", "专辑名") == "",
+            "音乐客户端缺少歌曲歌手时不把专辑歌手塞进 SMTC 歌手字段");
+        check(TrackResolver.SelectSmtcTrackArtist("KuGou.exe", " 张靓颖 ", "专辑名") == "张靓颖"
+            && TrackResolver.SelectSmtcTrackArtist("other-player.exe", "", "专辑署名") == "专辑署名",
+            "播放器来源字段策略保留有效歌曲歌手和通用来源兼容");
+        var qqFullArtist = "ChiliChill乐团 / 洛天依Official";
+        check(TrackResolver.ResolveQqDisplayArtist("ChiliChill乐团", qqFullArtist, "ChiliChill乐团 / 洛天依") == qqFullArtist,
+            "QQ 队列确认到当前歌曲后用队列完整合唱署名覆盖不完整 SMTC");
+        check(TrackResolver.ResolveQqDisplayArtist("ChiliChill乐团", "", qqFullArtist) == qqFullArtist
+            && TrackResolver.ResolveQqDisplayArtist("ChiliChill翻唱版", "", qqFullArtist) == "ChiliChill翻唱版",
+            "QQ API 歌手仅在与 SMTC 歌手匹配时补全，避免错配版本");
+        using (var artistProvider = new LyricsProvider(new StubHandler((_, _) => Task.FromResult("{}"))))
+        {
+            var artistTemp = Directory.CreateTempSubdirectory("bmc-artist-");
+            try
+            {
+                TrackResolver CreateResolver(Func<LyricsProvider.QqTrack, LyricsProvider.QqTrack> identity) => new(
+                    new NetEaseRecordingResolver(new NetEaseQueueReader(), artistProvider),
+                    new KugouQueueReader(artistTemp.FullName), artistProvider, identity);
+                var resolvedQueueArtist = CreateResolver(track => track with
+                {
+                    SongMid = "001AFhMD208BNk",
+                    Artist = qqFullArtist,
+                }).Resolve("QQMusic.exe", "测试歌曲", "ChiliChill乐团", "测试专辑", "专辑作者",
+                    TimeSpan.FromSeconds(225), 1, "", new QqMusicNativeSnapshot(123, false), null);
+                check(resolvedQueueArtist.DisplayArtist == qqFullArtist,
+                    "QQ TrackResolver 将已核验队列的完整歌手接入实际显示结果");
+                var resolvedIncompleteQueueArtist = CreateResolver(track => track with { SongMid = "001AFhMD208BNk" })
+                    .Resolve("QQMusic.exe", "测试歌曲", "ChiliChill乐团", "测试专辑", "专辑作者",
+                        TimeSpan.FromSeconds(225), 1, "", new QqMusicNativeSnapshot(123, false), null);
+                check(resolvedIncompleteQueueArtist.DisplayArtist == "ChiliChill乐团",
+                    "QQ 队列只有 MID 但没有补全歌手时不压过当前署名");
+                var qqLookupArtist = string.Empty;
+                var resolvedAlbumArtist = CreateResolver(track =>
+                    {
+                        qqLookupArtist = track.Artist;
+                        return track;
+                    })
+                    .Resolve("QQMusic.exe", "测试歌曲", "", "测试专辑", "专辑作者",
+                        TimeSpan.FromSeconds(225), 1, "", new QqMusicNativeSnapshot(0, false), null);
+                check(resolvedAlbumArtist.DisplayArtist == "" && qqLookupArtist == "专辑作者",
+                    "QQ 专辑歌手只作无 ID 时的查找提示，不进入歌手显示");
+                var kugouAlbumArtist = CreateResolver(track => track).ResolveDisplayArtist(
+                    "KuGou.exe", "测试歌曲", "", "专辑名", null, null);
+                check(kugouAlbumArtist == "", "酷狗未提供歌曲歌手时不会把专辑名升级成歌手");
+            }
+            finally
+            {
+                artistTemp.Delete(recursive: true);
+            }
+        }
         var tracker = new PlaybackIdentity();
         var first = tracker.Observe("cloudmusic", "", "同名", "甲", "合唱");
         check(first == tracker.Observe("cloudmusic", "101", "同名", "甲 / 乙", "合唱"), "补齐 ID 和合唱歌手不换歌");

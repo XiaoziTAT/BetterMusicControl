@@ -31,8 +31,19 @@ internal static class DiagnosticSummary
             QqLyricRoute.Kugou => "酷狗补充", QqLyricRoute.NetEase => "网易云补充", _ => "待确认"
         };
         var reason = qq.PrimaryFailure is { } failure ? $"  ·  首选途径{Status(failure)}" : "";
+        var header = qq.HeaderMismatch switch
+        {
+            QqHeaderMismatch.Title => "歌词头标题冲突",
+            QqHeaderMismatch.Artist => "歌词头歌手冲突",
+            QqHeaderMismatch.TitleAndArtist => "歌词头标题与歌手冲突",
+            _ => "",
+        };
         return $"QQ 歌词 {Status(qq.Status)}  ·  {route}{reason}\n"
-            + $"第 {qq.Attempt} 次  ·  候选 {qq.Candidates}  ·  {qq.ElapsedMs} ms  ·  歌词缓存命中 {qq.CacheHit}\n";
+            + $"第 {qq.Attempt} 次  ·  候选 {qq.Candidates}  ·  {qq.ElapsedMs} ms  ·  歌词缓存命中 {qq.CacheHit}\n"
+            + (qq.LookupAttempted
+                ? $"QQ 匹配 搜索项 {qq.SearchItems}  ·  标题 {qq.TitleMatches}  ·  歌手 {qq.ArtistMatches}  ·  详情核验 {qq.VerifiedDetails}/{qq.DetailChecks}\n"
+                : "QQ 匹配 搜索未执行\n")
+            + (header.Length > 0 ? $"QQ 校验 {header}\n" : "");
     }
 
     private static string Status(QqLyricStatus status) => status switch

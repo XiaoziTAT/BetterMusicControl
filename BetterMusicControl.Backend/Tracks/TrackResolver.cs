@@ -23,16 +23,29 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         var isQqMusic = IsQqMusicSource(sourceId);
         var isKugou = IsKugouSource(sourceId);
         LyricsProvider.QqResult? qqResult = null;
+        var qqQueueArtist = string.Empty;
         var qqPlaybackId = string.Empty;
         if (isQqMusic)
         {
             var songId = qqNativeSnapshot is { SongId: > 0 } qq ? qq.SongId : 0;
-            var lookupArtist = (songId == 0 || songId > uint.MaxValue) && artist.Length == 0 ? albumArtist?.Trim() ?? string.Empty : artist;
+            var lookupArtist = (songId == 0 || songId > uint.MaxValue) && artist.Length == 0
+                ? albumArtist?.Trim() ?? string.Empty
+                : artist.Trim();
             var track = new LyricsProvider.QqTrack(
                 songId, title.Trim(), lookupArtist, albumTitle?.Trim() ?? string.Empty,
                 (int)Math.Clamp(Math.Round(duration.TotalSeconds), 0, int.MaxValue));
             qqPlaybackId = QqTrackIdentityResolver.PlaybackId(track);
-            qqResult = lyrics.RequestQq(withQqIdentity(track));
+            var queueTrack = withQqIdentity(track);
+            var queueArtistChanged = !string.Equals(queueTrack.Artist.Trim(), track.Artist.Trim(), StringComparison.Ordinal);
+            var queueArtistIsRicher = artist.Length > 0
+                ? IsEnrichedArtist(queueTrack.Artist, artist)
+                : queueArtistChanged && IsEnrichedArtist(queueTrack.Artist, string.Empty);
+            if (queueTrack.SongMid.Length > 0 && queueArtistIsRicher)
+            {
+                qqQueueArtist = queueTrack.Artist.Trim();
+            }
+
+            qqResult = lyrics.RequestQq(queueTrack);
         }
         else
         {
@@ -52,7 +65,8 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
 
         var displayArtist = isNetEase
             ? TrackMatching.DisplayArtist(artist, recording?.Artist, albumArtist, recordingConfirmed: true)
-            : ResolveDisplayArtist(sourceId, title, artist, albumArtist ?? string.Empty, qqResult, kugouSnapshot);
+            : ResolveDisplayArtist(sourceId, title, artist, albumArtist ?? string.Empty, qqResult, kugouSnapshot,
+                qqQueueArtist);
 
         KugouTrackMetadata kugouTrackMeta = default;
         var hasKugouTrackMeta = isKugou
@@ -97,15 +111,16 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         string smtcArtist,
         string smtcAlbumArtist,
         LyricsProvider.QqResult? qqResult,
-        KugouNativeSnapshot? kugouSnapshot)
+        KugouNativeSnapshot? kugouSnapshot,
+        string verifiedQqQueueArtist = "")
     {
         if (IsQqMusicSource(sourceId))
         {
-            return TrackMatching.DisplayArtist(smtcArtist, qqResult?.Artist, smtcAlbumArtist, recordingConfirmed: true);
+            return ResolveQqDisplayArtist(smtcArtist, verifiedQqQueueArtist, qqResult?.Artist);
         }
 
         var best = smtcArtist.Trim();
-        if (IsEnrichedArtist(smtcAlbumArtist, best))
+        if (!IsKugouSource(sourceId) && IsEnrichedArtist(smtcAlbumArtist, best))
         {
             best = smtcAlbumArtist.Trim();
         }
@@ -166,6 +181,32 @@ internal sealed class TrackResolver(NetEaseRecordingResolver netEase, KugouQueue
         }
 
         return best;
+    }
+
+    internal static string SelectSmtcTrackArtist(string? sourceId, string? smtcArtist, string? smtcAlbumArtist)
+    {
+        var trackArtist = smtcArtist?.Trim() ?? string.Empty;
+        if (trackArtist.Length > 0)
+        {
+            return trackArtist;
+        }
+
+        if (IsNetEaseSource(sourceId) || IsQqMusicSource(sourceId) || IsKugouSource(sourceId))
+        {
+            return string.Empty;
+        }
+
+        return smtcAlbumArtist?.Trim() ?? string.Empty;
+    }
+
+    internal static string ResolveQqDisplayArtist(string? smtcArtist, string? verifiedQueueArtist, string? apiArtist)
+    {
+        if (!string.IsNullOrWhiteSpace(verifiedQueueArtist))
+        {
+            return verifiedQueueArtist.Trim();
+        }
+
+        return TrackMatching.DisplayArtist(smtcArtist, apiArtist, albumArtist: null, recordingConfirmed: true);
     }
 
     public static bool IsEnrichedArtist(string? candidate, string? current)

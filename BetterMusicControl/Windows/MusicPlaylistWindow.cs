@@ -629,17 +629,6 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
         plugin.SaveConfig();
     }
 
-    private void SetPaddedTooltip(string text)
-    {
-        var scale = plugin.LayoutScale;
-        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 6f * scale));
-        using var tooltip = ImRaii.Tooltip();
-        ImGui.SetWindowFontScale(plugin.Config.FontSource == OverlayFontSource.GameAxis
-            ? 1f / MathF.Max(ImGuiHelpers.GlobalScale, 0.01f)
-            : 1f);
-        ImGui.TextUnformatted(text);
-    }
-
     private void DrawSurface(Vector2 pos, Vector2 size, float scale)
     {
         var config = plugin.Config;
@@ -1223,7 +1212,7 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
             sharpness: iconSharp);
         if (closeHovered)
         {
-            SetPaddedTooltip("关闭播放列表");
+            DrawingPrimitives.SetTooltip(plugin.Config, "关闭播放列表", plugin.LayoutScale);
         }
 
         if (closeClicked)
@@ -1568,9 +1557,9 @@ internal sealed class MusicPlaylistWindow : Window, IDisposable
 
                     if (hovered)
                     {
-                        SetPaddedTooltip(string.IsNullOrWhiteSpace(item.AvailabilityReason)
+                        DrawingPrimitives.SetTooltip(plugin.Config, string.IsNullOrWhiteSpace(item.AvailabilityReason)
                             ? "这首歌当前没有可用音源"
-                            : item.AvailabilityReason);
+                            : item.AvailabilityReason, plugin.LayoutScale);
                     }
                 }
             }

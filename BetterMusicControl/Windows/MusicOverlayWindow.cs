@@ -1231,7 +1231,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             && !ImGui.IsAnyItemHovered()
             && ImGui.IsMouseHoveringRect(cardPos, cardEnd))
         {
-            SetPaddedTooltip(plugin.Config, state.Error);
+            SetTooltip(plugin.Config, state.Error);
         }
 
         var gripAlpha = (!plugin.Config.OverlayLocked && (!IsMiniMode || miniExpandProgress >= 0.98f)) ? 1f : 0f;
@@ -1292,7 +1292,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeNwse);
             if (!cardResizeDragging)
             {
-                SetPaddedTooltip(plugin.Config, "拖动调整悬浮窗大小");
+                SetTooltip(plugin.Config, "拖动调整悬浮窗大小");
             }
         }
 

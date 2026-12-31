@@ -5,18 +5,20 @@ namespace BetterMusicControl.Services;
 
 /// <summary>
 /// GSMTC session objects are tied to the thread/apartment that created them.
-/// The module polls on a worker thread but buttons are clicked on the render
-/// thread, so every WinRT operation is marshalled to this one dedicated
-/// message-loop thread. Its SynchronizationContext also brings continuations
-/// after WinRT awaits back to the same thread.
+/// Every WinRT operation is marshalled to this dedicated message-loop thread.
+/// Asynchronous continuations stay on this thread until all accepted work has
+/// finished, including during shutdown.
 /// </summary>
 internal sealed class WinRtDispatcher : IDisposable
 {
     private readonly BlockingCollection<Action> queue = new();
-    private readonly ManualResetEventSlim inFlightIdle = new(initialState: true);
+    private readonly object lifecycleGate = new();
+    private readonly TaskCompletionSource dispatcherStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Thread thread;
-    private int inFlightCount;
-    private int disposed;
+    private int pendingWork;
+    private bool shutdownStarted;
+    private bool queueCompleted;
+    private Task? shutdownTask;
 
     public WinRtDispatcher()
     {
@@ -32,15 +34,8 @@ internal sealed class WinRtDispatcher : IDisposable
     public Task<T> InvokeAsync<T>(Func<Task<T>> action)
     {
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Volatile.Read(ref disposed) != 0 || !TryPost(async () =>
+        if (!TryQueueTracked(async () =>
             {
-                if (Volatile.Read(ref disposed) != 0)
-                {
-                    completion.TrySetException(new ObjectDisposedException(nameof(WinRtDispatcher)));
-                    return;
-                }
-
-                EnterInFlight();
                 try
                 {
                     completion.TrySetResult(await action());
@@ -48,10 +43,6 @@ internal sealed class WinRtDispatcher : IDisposable
                 catch (Exception exception)
                 {
                     completion.TrySetException(exception);
-                }
-                finally
-                {
-                    ExitInFlight();
                 }
             }))
         {
@@ -64,15 +55,8 @@ internal sealed class WinRtDispatcher : IDisposable
     public Task InvokeAsync(Func<Task> action)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Volatile.Read(ref disposed) != 0 || !TryPost(async () =>
+        if (!TryQueueTracked(async () =>
             {
-                if (Volatile.Read(ref disposed) != 0)
-                {
-                    completion.TrySetException(new ObjectDisposedException(nameof(WinRtDispatcher)));
-                    return;
-                }
-
-                EnterInFlight();
                 try
                 {
                     await action();
@@ -82,10 +66,6 @@ internal sealed class WinRtDispatcher : IDisposable
                 {
                     completion.TrySetException(exception);
                 }
-                finally
-                {
-                    ExitInFlight();
-                }
             }))
         {
             completion.TrySetException(new ObjectDisposedException(nameof(WinRtDispatcher)));
@@ -94,27 +74,93 @@ internal sealed class WinRtDispatcher : IDisposable
         return completion.Task;
     }
 
+    /// <summary>
+    /// Stops accepting new work, runs the final action on the owner thread,
+    /// drains all already-accepted asynchronous operations, then completes when
+    /// the owner thread has exited.
+    /// </summary>
+    public Task ShutdownAsync(Func<Task> finalAction)
+    {
+        lock (lifecycleGate)
+        {
+            if (shutdownTask is not null)
+            {
+                return shutdownTask;
+            }
+
+            shutdownStarted = true;
+            pendingWork++;
+            try
+            {
+                queue.Add(() => _ = RunTrackedAsync(finalAction));
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
+            {
+                pendingWork--;
+                CompleteQueueIfIdle();
+            }
+
+            shutdownTask = dispatcherStopped.Task;
+            return shutdownTask;
+        }
+    }
+
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        _ = ShutdownAsync(static () => Task.CompletedTask);
+    }
+
+    private bool TryQueueTracked(Func<Task> action)
+    {
+        lock (lifecycleGate)
+        {
+            if (shutdownStarted || queueCompleted)
+            {
+                return false;
+            }
+
+            pendingWork++;
+            try
+            {
+                queue.Add(() => _ = RunTrackedAsync(action));
+                return true;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
+            {
+                pendingWork--;
+                CompleteQueueIfIdle();
+                return false;
+            }
+        }
+    }
+
+    private async Task RunTrackedAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (lifecycleGate)
+            {
+                pendingWork--;
+                CompleteQueueIfIdle();
+            }
+        }
+    }
+
+    private void CompleteQueueIfIdle()
+    {
+        if (!shutdownStarted || pendingWork != 0 || queueCompleted)
         {
             return;
         }
 
-        // Wait briefly for in-flight async operations to resume their continuations
-        // on the WinRT thread before closing the queue, so mid-await WinRT code does
-        // not prematurely fall back to ThreadPool threads.
-        if (Thread.CurrentThread != thread)
-        {
-            try
-            {
-                inFlightIdle.Wait(400);
-            }
-            catch
-            {
-            }
-        }
-
+        queueCompleted = true;
         try
         {
             queue.CompleteAdding();
@@ -122,83 +168,32 @@ internal sealed class WinRtDispatcher : IDisposable
         catch (ObjectDisposedException)
         {
         }
-
-        if (Thread.CurrentThread != thread)
-        {
-            var joined = false;
-            try
-            {
-                joined = thread.Join(800);
-            }
-            catch
-            {
-            }
-
-            if (joined)
-            {
-                try
-                {
-                    queue.Dispose();
-                }
-                catch
-                {
-                }
-
-                try
-                {
-                    inFlightIdle.Dispose();
-                }
-                catch
-                {
-                }
-            }
-        }
     }
 
-    private void EnterInFlight()
+    private bool TryPostContinuation(Action callback)
     {
-        if (Interlocked.Increment(ref inFlightCount) == 1)
+        lock (lifecycleGate)
         {
+            if (queueCompleted || (shutdownStarted && pendingWork == 0))
+            {
+                return false;
+            }
+
             try
             {
-                inFlightIdle.Reset();
+                queue.Add(callback);
+                return true;
             }
-            catch (ObjectDisposedException)
+            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
             {
+                return false;
             }
-        }
-    }
-
-    private void ExitInFlight()
-    {
-        if (Interlocked.Decrement(ref inFlightCount) == 0)
-        {
-            try
-            {
-                inFlightIdle.Set();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
-    }
-
-    private bool TryPost(Action action)
-    {
-        try
-        {
-            queue.Add(action);
-            return true;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            return false;
         }
     }
 
     private void Run()
     {
-        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(queue, thread));
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(this, thread));
         try
         {
             foreach (var work in queue.GetConsumingEnumerable())
@@ -215,31 +210,20 @@ internal sealed class WinRtDispatcher : IDisposable
         catch (ObjectDisposedException)
         {
         }
+        finally
+        {
+            queue.Dispose();
+            dispatcherStopped.TrySetResult();
+        }
     }
 
-    private sealed class DispatcherSynchronizationContext(BlockingCollection<Action> queue, Thread ownerThread) : SynchronizationContext
+    private sealed class DispatcherSynchronizationContext(WinRtDispatcher owner, Thread ownerThread) : SynchronizationContext
     {
         public override void Post(SendOrPostCallback callback, object? state)
         {
-            try
-            {
-                queue.Add(() => callback(state));
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-            {
-                // Dispatcher is shutting down: still run continuation on ThreadPool
-                // so in-flight awaits / SemaphoreSlim releases never hang forever.
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    try
-                    {
-                        callback(state);
-                    }
-                    catch
-                    {
-                    }
-                });
-            }
+            // A continuation belongs to the WinRT apartment. If its owner has
+            // stopped, dropping it is safer than running it on a ThreadPool thread.
+            owner.TryPostContinuation(() => callback(state));
         }
 
         public override void Send(SendOrPostCallback callback, object? state)
@@ -252,28 +236,23 @@ internal sealed class WinRtDispatcher : IDisposable
 
             Exception? caught = null;
             using var done = new ManualResetEventSlim(false);
-            try
-            {
-                queue.Add(() =>
+            if (!owner.TryPostContinuation(() =>
                 {
                     try
                     {
                         callback(state);
                     }
-                    catch (Exception ex)
+                    catch (Exception exception)
                     {
-                        caught = ex;
+                        caught = exception;
                     }
                     finally
                     {
                         done.Set();
                     }
-                });
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                }))
             {
-                callback(state);
-                return;
+                throw new ObjectDisposedException(nameof(WinRtDispatcher));
             }
 
             done.Wait();

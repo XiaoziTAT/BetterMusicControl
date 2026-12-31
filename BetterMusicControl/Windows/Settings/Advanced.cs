@@ -17,7 +17,7 @@ internal sealed partial class MusicConfigWindow
         }
 
         SaveAfterEdit();
-        Hint("单位为毫秒，数值越小刷新越快。");
+        Hint("毫秒。数值越小，刷新越频繁，也更占资源。");
         ImGui.Spacing();
         if (ImGui.CollapsingHeader("WinRT 运行库与修复###Dependencies"))
             DrawWinRtDependencySection();
@@ -33,7 +33,7 @@ internal sealed partial class MusicConfigWindow
             Hint($"原始歌手  {snapshot.OriginalArtist}");
             Hint($"显示歌手  {snapshot.Artist}");
             Hint($"矢量文字  {(config.UseVectorTextRenderer ? "开" : "关")}    矢量图标  {(config.UseVectorIconRenderer ? "开" : "关")}");
-            Hint("摘要不含曲名、歌曲 ID、歌手、歌词、路径和错误原文。");
+            Hint("复制内容不含曲名、ID、歌手、歌词、路径或错误原文。");
         }
     }
 
@@ -98,13 +98,13 @@ internal sealed partial class MusicConfigWindow
                 Hint($"{statusTag} {item.Name} ({item.LatencyMs} ms) {item.Detail}", statusCol);
                 if (ImGui.IsItemHovered())
                 {
-                    ImGui.SetTooltip(item.Url);
+                    DrawingPrimitives.SetTooltip(plugin.Config, item.Url, useOverlayFontScale: false);
                 }
             }
         }
     }
 
-    private static void DrawDependencyFileRow(EmbeddedDependencies.DependencyFileStatus file)
+    private void DrawDependencyFileRow(EmbeddedDependencies.DependencyFileStatus file)
     {
         var sizeText = file.ExpectedBytes >= 1024 * 1024
             ? $"{file.ExpectedBytes / (1024.0 * 1024.0):F2} MB"
@@ -119,9 +119,9 @@ internal sealed partial class MusicConfigWindow
         if (ImGui.IsItemHovered())
         {
             var pathLine = string.IsNullOrWhiteSpace(file.VerifiedPath)
-                ? "路径：未找到"
-                : "路径：" + file.VerifiedPath;
-            ImGui.SetTooltip($"{pathLine}\nSHA-256：{file.ExpectedSha256Hex}");
+                ? "未找到路径"
+                : "路径\n" + file.VerifiedPath;
+            DrawingPrimitives.SetTooltip(plugin.Config, $"{pathLine}\nSHA-256\n{file.ExpectedSha256Hex}", useOverlayFontScale: false);
         }
     }
 }

@@ -38,7 +38,7 @@ internal sealed partial class MusicConfigWindow
         SaveAfterEdit();
 
         var showBackdrop = config.ShowCoverBackdrop;
-        if (ImGui.Checkbox("封面模糊底图###ShowBackdrop", ref showBackdrop))
+        if (ImGui.Checkbox("封面模糊背景###ShowBackdrop", ref showBackdrop))
         {
             config.ShowCoverBackdrop = showBackdrop;
             plugin.SaveConfig();
@@ -48,7 +48,7 @@ internal sealed partial class MusicConfigWindow
         if (config.ShowCoverBackdrop)
         {
             var backdropPct = config.CoverBackdropOpacity * 100f;
-            Field("底图浓度");
+            Field("背景不透明度");
             if (ImGui.SliderFloat("###BackdropOpacity", ref backdropPct, 0f, 100f, "%.0f%%"))
             {
                 config.CoverBackdropOpacity = Math.Clamp(backdropPct / 100f, 0f, 1f);

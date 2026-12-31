@@ -108,7 +108,7 @@ internal sealed partial class MusicConfigWindow : Window
             ImGui.SameLine();
             ImGui.TextDisabled("  ·  /music 或 /bmc");
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("playpause / next / prev / seek <秒> / lock / hide / config");
+                DrawingPrimitives.SetTooltip(config, "playpause / next / prev / seek <秒> / lock / hide / config", useOverlayFontScale: false);
         }
         ImGui.Spacing();
         fontEditorShown = launchEditorShown = false;

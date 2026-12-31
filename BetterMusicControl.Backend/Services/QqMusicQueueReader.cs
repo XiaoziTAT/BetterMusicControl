@@ -20,10 +20,16 @@ namespace BetterMusicControl.Services;
 internal sealed class QqMusicQueueReader
 {
     private const int MaximumDatabaseBytes = 128 * 1024 * 1024;
+    private const long IdentityRefreshThrottleMs = 1_500;
     private static ReadOnlySpan<uint> FormatKey => [0xD7C8C022u, 0x5063E79Cu, 0xF1862B12u, 0x7BD16B3Bu];
     private readonly string cacheDirectory;
+    private readonly CancellationToken lifetime;
+    private readonly Action? onIdentityIndexUpdated;
     private readonly object gate = new();
     private CachedQueue? cached;
+    private IdentityIndex? identityIndex;
+    private int identityRefreshInFlight;
+    private long nextIdentityRefreshProbeTick;
     private CachedUserPlaylists? cachedUserPlaylists;
     private CachedSingleUser? cachedSingleUser;
     private readonly Dictionary<long, CachedPlaylistTracks> cachedPlaylistTracks = new();
@@ -41,30 +47,180 @@ internal sealed class QqMusicQueueReader
 
     private sealed record CachedPlaylistTracks(FileStamp Stamp, string Path, long AccountId, List<QueueItem> Items, List<PlaylistItem> SnapshotItems);
 
-    public QqMusicQueueReader(string cacheDirectory)
+    public QqMusicQueueReader(string cacheDirectory, CancellationToken lifetime = default, Action? onIdentityIndexUpdated = null)
     {
         this.cacheDirectory = cacheDirectory;
+        this.lifetime = lifetime;
+        this.onIdentityIndexUpdated = onIdentityIndexUpdated;
         CleanupStaleTempFiles();
     }
 
-    // Reuse the last immutable queue snapshot without taking the playlist I/O
-    // lock or opening the player's files during a media refresh.
+    // Reuse immutable local SongInfo/queue snapshots without taking the playlist
+    // I/O lock or opening the player's files during a media refresh. On a miss,
+    // schedule a coalesced background refresh of SongInfo so SongMid becomes
+    // available even without opening the playlist window.
     public LyricsProvider.QqTrack WithCachedIdentity(LyricsProvider.QqTrack input)
     {
+        var index = Volatile.Read(ref identityIndex);
+        if (index is not null)
+        {
+            if (Volatile.Read(ref index.LastLookup) is { } lastIndex && lastIndex.Input == input)
+            {
+                if (lastIndex.Output.SongMid.Length > 0)
+                {
+                    return lastIndex.Output;
+                }
+            }
+            else
+            {
+                var fromIndex = ResolveFromIdentityIndex(index, input);
+                Volatile.Write(ref index.LastLookup, new(input, fromIndex));
+                if (fromIndex.SongMid.Length > 0)
+                {
+                    return fromIndex;
+                }
+            }
+        }
+
+        var output = input;
         var snapshot = Volatile.Read(ref cached);
-        if (snapshot is null) return input;
-        if (Volatile.Read(ref snapshot.LastLookup) is { } last && last.Input == input) return last.Output;
-        var output = ResolveCachedIdentity(snapshot, input);
-        Volatile.Write(ref snapshot.LastLookup, new(input, output));
+        if (snapshot is not null)
+        {
+            if (Volatile.Read(ref snapshot.LastLookup) is { } last && last.Input == input)
+            {
+                output = last.Output;
+            }
+            else
+            {
+                output = ResolveCachedIdentity(snapshot, input);
+                Volatile.Write(ref snapshot.LastLookup, new(input, output));
+            }
+        }
+
+        if (output.SongMid.Length == 0)
+        {
+            ScheduleIdentityIndexRefresh(immediate: index is null);
+        }
+
         return output;
     }
 
-    private static LyricsProvider.QqTrack ResolveCachedIdentity(CachedQueue snapshot, LyricsProvider.QqTrack input)
+    internal bool RefreshIdentityIndexSynchronously()
+    {
+        if (lifetime.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        try
+        {
+            var path = LocateDatabase();
+            if (path is null || !TryReadFileStamp(path, out var stamp))
+            {
+                return false;
+            }
+
+            var current = Volatile.Read(ref identityIndex);
+            if (current is not null
+                && current.Stamp == stamp
+                && string.Equals(current.Path, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            IdentityIndex? loaded;
+            lock (gate)
+            {
+                if (lifetime.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                current = Volatile.Read(ref identityIndex);
+                if (current is not null
+                    && current.Stamp == stamp
+                    && string.Equals(current.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                loaded = ReadIdentityIndexFile(path, stamp);
+                if (loaded is not null)
+                {
+                    Volatile.Write(ref identityIndex, loaded);
+                }
+            }
+
+            return loaded is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ScheduleIdentityIndexRefresh(bool immediate)
+    {
+        if (lifetime.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (!immediate && now < Volatile.Read(ref nextIdentityRefreshProbeTick))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref identityRefreshInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref nextIdentityRefreshProbeTick, now + IdentityRefreshThrottleMs);
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (RefreshIdentityIndexSynchronously() && !lifetime.IsCancellationRequested)
+                {
+                    onIdentityIndexUpdated?.Invoke();
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Volatile.Write(ref nextIdentityRefreshProbeTick, Environment.TickCount64 + IdentityRefreshThrottleMs);
+                Interlocked.Exchange(ref identityRefreshInFlight, 0);
+            }
+        });
+    }
+
+    private static LyricsProvider.QqTrack ResolveFromIdentityIndex(IdentityIndex index, LyricsProvider.QqTrack input)
+    {
+        if (input.SongId > 0)
+        {
+            return index.BySongId.TryGetValue(input.SongId, out var rows)
+                ? ResolveMatchedIdentity(rows, input)
+                : input;
+        }
+
+        return ResolveMatchedIdentity(index.AllTracks, input);
+    }
+
+    private static LyricsProvider.QqTrack ResolveCachedIdentity(CachedQueue snapshot, LyricsProvider.QqTrack input) =>
+        ResolveMatchedIdentity(
+            snapshot.Items.Where(static item => item.Recording.HasValue).Select(static item => item.Recording!.Value),
+            input);
+
+    internal static LyricsProvider.QqTrack ResolveMatchedIdentity(IEnumerable<LyricsProvider.QqTrack> rows, LyricsProvider.QqTrack input)
     {
         LyricsProvider.QqTrack? match = null;
-        foreach (var item in snapshot.Items)
+        foreach (var row in rows)
         {
-            if (item.Recording is not { } row || !QqTrackIdentityResolver.MatchesQueue(input, row)) continue;
+            if (!QqTrackIdentityResolver.MatchesQueue(input, row)) continue;
             if (match is { } previous && previous.SongMid != row.SongMid) return input;
             match = row;
         }
@@ -74,7 +230,8 @@ internal sealed class QqMusicQueueReader
             SongMid = found.SongMid,
             Artist = found.Artist.Length > 0 ? found.Artist : input.Artist,
             Album = input.Album.Length == 0 ? found.Album : input.Album,
-            Seconds = input.Seconds == 0 ? found.Seconds : input.Seconds,
+            Seconds = found.Seconds > 0 && (input.Seconds == 0 || QqTrackMatcher.IsPreviewDuration(input.Seconds, found.Seconds))
+                ? found.Seconds : input.Seconds,
         } : input;
     }
 
@@ -694,6 +851,77 @@ internal sealed class QqMusicQueueReader
         return null;
     }
 
+    private IdentityIndex? ReadIdentityIndexFile(string path, FileStamp stamp)
+    {
+        return WithDecodedDatabase(path, stamp.Length, "qq-ident-", temp =>
+        {
+            List<string[]> rows;
+            try
+            {
+                rows = WindowsSqlite.ReadRows(
+                    temp,
+                    "SELECT CAST(nWebID AS TEXT), COALESCE(wcsTitle, ''), COALESCE(wcsAuthor, ''), " +
+                    "COALESCE(wcsAlbum, ''), CAST(nDuration AS TEXT), substr(wcsUrl, 1, 512), substr(wcsPublicInfo, 1, 2048) " +
+                    "FROM SongInfo WHERE nWebID > 0");
+            }
+            catch (InvalidDataException)
+            {
+                // Older qmlist schemas without optional metadata columns still
+                // produce an empty stamped index so we do not loop decoding.
+                return new IdentityIndex(stamp, path, new Dictionary<long, List<LyricsProvider.QqTrack>>(), []);
+            }
+
+            var bySongId = new Dictionary<long, List<LyricsProvider.QqTrack>>();
+            var allTracks = new List<LyricsProvider.QqTrack>(rows.Count);
+            foreach (var row in rows)
+            {
+                if (row.Length < 7
+                    || !long.TryParse(row[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var playbackId)
+                    || playbackId <= 0)
+                {
+                    continue;
+                }
+
+                var title = row[1].Trim();
+                if (title.Length == 0)
+                {
+                    continue;
+                }
+
+                var mid = QqTrackIdentityResolver.ReadMid(row[5], row[6]);
+                if (mid.Length == 0)
+                {
+                    continue;
+                }
+
+                int.TryParse(row[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds);
+                var track = new LyricsProvider.QqTrack(
+                    playbackId,
+                    title,
+                    row[2].Trim(),
+                    row[3].Trim(),
+                    seconds is > 0 and <= 86400 ? seconds : 0)
+                {
+                    SongMid = mid,
+                };
+                if (!bySongId.TryGetValue(playbackId, out var bucket))
+                {
+                    bucket = new List<LyricsProvider.QqTrack>(1);
+                    bySongId[playbackId] = bucket;
+                }
+
+                if (!bucket.Contains(track))
+                {
+                    bucket.Add(track);
+                }
+
+                allTracks.Add(track);
+            }
+
+            return new IdentityIndex(stamp, path, bySongId, allTracks);
+        });
+    }
+
     private List<QueueItem>? ReadQueueFile(string path, long length)
     {
         return WithDecodedDatabase(path, length, "qq-queue-", temp =>
@@ -1139,6 +1367,15 @@ internal sealed class QqMusicQueueReader
     private sealed record IdentityLookup(LyricsProvider.QqTrack Input, LyricsProvider.QqTrack Output);
 
     private sealed record CachedQueue(FileStamp Stamp, string Path, List<QueueItem> Items)
+    {
+        public IdentityLookup? LastLookup;
+    }
+
+    private sealed record IdentityIndex(
+        FileStamp Stamp,
+        string Path,
+        Dictionary<long, List<LyricsProvider.QqTrack>> BySongId,
+        List<LyricsProvider.QqTrack> AllTracks)
     {
         public IdentityLookup? LastLookup;
     }

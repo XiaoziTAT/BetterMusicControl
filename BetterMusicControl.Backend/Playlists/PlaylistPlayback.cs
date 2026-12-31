@@ -25,7 +25,8 @@ internal sealed record QueueSession(
 internal sealed class PlaylistPlayback(string cacheDirectory, CancellationToken lifetime, QueueSession session,
     SessionState state, PlaybackTimeline playbackTimeline, SessionHistory history,
     NetEaseQueueReader queueReader, NetEasePlaybackLogReader playbackLog, NetEaseCdpBridge cdpBridge,
-    QqMusicNativeAdapter qqMusicNative, KugouMusicNativeAdapter kugouNative, KugouQueueReader kugouQueueReader) : IDisposable
+    QqMusicNativeAdapter qqMusicNative, KugouMusicNativeAdapter kugouNative, KugouQueueReader kugouQueueReader,
+    Action? onQqIdentityUpdated = null) : IDisposable
 {
     private readonly SemaphoreSlim nativeStepGate = new(1, 1);
     private CancellationTokenSource? nativeStepCts;
@@ -35,7 +36,7 @@ internal sealed class PlaylistPlayback(string cacheDirectory, CancellationToken 
     private long netEaseReplaceHoldUntilTicks;
     private readonly NetEaseQueueCoordinator netEaseQueue = new(queueReader, playbackLog, lifetime);
     private readonly NetEaseUserPlaylistsReader userPlaylistsReader = new(cacheDirectory);
-    private readonly QqMusicQueueReader qqQueueReader = new(cacheDirectory);
+    private readonly QqMusicQueueReader qqQueueReader = new(cacheDirectory, lifetime, onQqIdentityUpdated);
     internal LyricsProvider.QqTrack WithCachedQqIdentity(LyricsProvider.QqTrack input) =>
         qqQueueReader.WithCachedIdentity(input);
 

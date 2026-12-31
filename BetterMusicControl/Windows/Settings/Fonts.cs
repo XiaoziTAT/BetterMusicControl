@@ -7,8 +7,8 @@ namespace BetterMusicControl.Windows;
 
 internal sealed partial class MusicConfigWindow
 {
-    private static readonly string[] SizingModes = ["智能适配", "仅适配字号", "手动调整"];
-    private static readonly string[] EdgeModes = ["自动均衡", "自动柔和", "自动清晰", "手动调整"];
+    private static readonly string[] SizingModes = ["自动适配", "固定窗口", "手动"];
+    private static readonly string[] EdgeModes = ["平衡", "柔和", "清晰", "手动"];
 
     private void DrawFontsTab(Configuration config)
     {
@@ -23,8 +23,8 @@ internal sealed partial class MusicConfigWindow
         if (config.Sizing != SizingMode.Manual)
         {
             Hint(config.Sizing == SizingMode.Adaptive
-                ? "根据显示环境调整窗口与字号。"
-                : "固定窗口比例，自动调整字号和字重。");
+                ? "窗口和字号会自动适配。"
+                : "窗口尺寸固定，字号和字重自动适配。");
             Hint(plugin.LastAdaptiveLayoutSummary);
         }
 
@@ -56,7 +56,6 @@ internal sealed partial class MusicConfigWindow
             if (ImGui.SliderFloat("###ReadingScale", ref reading, 85, 120, "%.0f%%"))
                 config.ReadingScale = Math.Clamp(MathF.Round(reading) / 100f, .85f, 1.2f);
             SaveAfterEdit();
-            Hint("100% 为推荐字号，实际大小受可用空间限制。");
         }
 
         if ((vectorText || config.UseVectorIconRenderer) && config.Edges == EdgeMode.Manual)

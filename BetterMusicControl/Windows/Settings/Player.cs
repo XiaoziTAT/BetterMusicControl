@@ -29,22 +29,16 @@ internal sealed partial class MusicConfigWindow
 
         var state = plugin.Current;
         if (!string.IsNullOrWhiteSpace(state.Error)) Hint(state.Error, ErrorColor);
-        else if (state.HasSession) Hint($"当前曲目  ·  {state.Title}");
 
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
         var quickLaunchEnabled = config.QuickLaunchEnabled;
-        if (ImGui.Checkbox("待机一键启动###QuickLaunchEnabled", ref quickLaunchEnabled))
+        if (ImGui.Checkbox("未检测到播放器时点击黑胶启动###QuickLaunchEnabled", ref quickLaunchEnabled))
         {
             config.QuickLaunchEnabled = quickLaunchEnabled;
             plugin.SaveConfig();
-        }
-
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip("未检测到播放器时，点击左侧黑胶可后台启动。");
         }
 
         if (config.QuickLaunchEnabled)
@@ -85,7 +79,7 @@ internal sealed partial class MusicConfigWindow
             }
 
             var autoStart = config.AutoLaunchPlayerOnStartup;
-            if (ImGui.Checkbox("启用插件时自动启动播放器###AutoLaunchOnStartup", ref autoStart))
+            if (ImGui.Checkbox("插件启动时自动启动播放器###AutoLaunchOnStartup", ref autoStart))
             {
                 config.AutoLaunchPlayerOnStartup = autoStart;
                 plugin.SaveConfig();
@@ -96,7 +90,7 @@ internal sealed partial class MusicConfigWindow
             {
                 ImGui.TextColored(AccentGreen, $"可启动  ·  {resolved.DisplayName}");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip(resolved.ExecutablePath ?? resolved.ProtocolUri ?? string.Empty);
+                    DrawingPrimitives.SetTooltip(config, resolved.ExecutablePath ?? resolved.ProtocolUri ?? string.Empty, useOverlayFontScale: false);
             }
             else
                 ImGui.TextColored(WarnColor, $"未找到 {resolved.DisplayName}，请指定路径。");
@@ -138,7 +132,7 @@ internal sealed partial class MusicConfigWindow
 
                     var customArgs = config.QuickLaunchCustomArgs;
                     Field("启动参数");
-                    if (ImGui.InputTextWithHint("###QuickLaunchCustomArgs", "可选，留空即可", ref customArgs, 256))
+                    if (ImGui.InputTextWithHint("###QuickLaunchCustomArgs", "可选", ref customArgs, 256))
                     {
                         config.QuickLaunchCustomArgs = customArgs;
                         editingQuickLaunchCustomArgs = true;

@@ -34,13 +34,17 @@ internal sealed partial class LyricsProvider
             trace.Route = QqLyricRoute.PlayLyric;
             var alternate = await QueryAsync(null).ConfigureAwait(false);
             if (alternate is not null) return alternate;
+            // Do not reinterpret the queue playback ID as a catalogue ID. A
+            // numeric QQ ID is eligible only when a preceding detail response
+            // independently verified it.
+            if (details.VerifiedSongId <= 0) return null;
         }
 
-        // Some legacy playback IDs are also catalogue IDs. An unverified
-        // numeric response must supply both matching title and artist tags.
-        var numeric = verified ? details.VerifiedSongId : track.SongId;
-        if (numeric <= 0 || (!verified && numeric > uint.MaxValue)) return null;
-        trace.Route = verified ? QqLyricRoute.VerifiedId : QqLyricRoute.HeaderCheck;
+        // The queue's playback ID is not QQ's catalogue ID. Only use a
+        // numeric identifier obtained from a matching QQ detail response.
+        var numeric = details.VerifiedSongId;
+        if (numeric <= 0) return null;
+        trace.Route = QqLyricRoute.VerifiedId;
         return await QueryAsync($"musicid={numeric}").ConfigureAwait(false);
 
         async Task<LyricTrack?> QueryAsync(string? key)
@@ -61,8 +65,11 @@ internal sealed partial class LyricsProvider
                 lrc = WebUtility.HtmlDecode(lrc).TrimStart('\uFEFF').ReplaceLineEndings("\n");
                 var title = ExtractLrcHeaderTag(lrc, "ti");
                 var artist = ExtractLrcHeaderTag(lrc, "ar");
-                if (!QqTrackMatcher.MatchesHeaders(track, details, title, artist, verified))
+                var (titleMatches, artistMatches) = QqTrackMatcher.CheckHeaders(track, details, title, artist, verified);
+                if (!titleMatches || !artistMatches)
                 {
+                    trace.HeaderMismatch = !titleMatches && !artistMatches ? QqHeaderMismatch.TitleAndArtist
+                        : !titleMatches ? QqHeaderMismatch.Title : QqHeaderMismatch.Artist;
                     trace.Fail(QqLyricStatus.HeaderConflict);
                     return null;
                 }

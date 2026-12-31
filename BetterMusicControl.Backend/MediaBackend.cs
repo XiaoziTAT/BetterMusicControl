@@ -140,7 +140,5 @@ public sealed class MediaBackend : IDisposable
     public void Dispose()
     {
         controller.Dispose();
-        NativePlaylistCoverCache.Shutdown();
-        NetEaseSeekBridge.Shutdown();
     }
 }

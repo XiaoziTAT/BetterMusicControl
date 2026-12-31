@@ -35,6 +35,20 @@ internal static class QqLyricsCases
             && !QqTrackMatcher.Title(Input.Title, Base + "（另一个名字）", true)
             && !QqTrackMatcher.MatchesDetail(Input with { Seconds = 0, Album = "" }, Base, Singer, "", 320),
             "QQ 译名需要佐证且不改变公用比较器");
+        var verifiedDetail = new QqResult(Singer, "", 320_000)
+        {
+            VerifiedSongId = 101, RecordingTitle = Base, SongMid = Mid
+        };
+        check(QqTrackMatcher.MatchesHeaders(Input, verifiedDetail, Base, "另一种歌手署名", true)
+            && !QqTrackMatcher.MatchesHeaders(Input, verifiedDetail, "另一首歌", "另一种歌手署名", true)
+            && !QqTrackMatcher.MatchesHeaders(Input, verifiedDetail, Base, "另一种歌手署名", false),
+            "已核实 QQ 曲目标识且歌词标题一致时容忍不同歌手署名");
+        const string JapaneseBilingualTitle = "永夜のパレード（永夜的游行）";
+        check(QqTrackMatcher.SearchTitle(JapaneseBilingualTitle) == "永夜のパレード"
+            && QqTrackMatcher.Title(JapaneseBilingualTitle, "永夜のパレード", true)
+            && !QqTrackMatcher.Title(JapaneseBilingualTitle, "永夜のパレード", false)
+            && !QqTrackMatcher.Title(JapaneseBilingualTitle, "永夜のパレード（另一译名）", true),
+            "QQ 日文原名与中文译名可用于受控匹配");
         foreach (var tag in new[] { "Live", "DJ超燃版", "Remix", "伴奏", "作者版", "翻唱", "加速", "合唱", "粤语", "现场" })
             check(!QqTrackMatcher.Title(Base, $"{Base}（{tag}）", true), $"QQ 不移除版本标签 {tag}");
         check(QqTrackMatcher.CandidateScore(Input, Base, Singer, Input.Album, 320) == 97
@@ -44,8 +58,11 @@ internal static class QqLyricsCases
         check(QqLyricsCache.NextAttempt(1, 5) == 5005 && QqLyricsCache.NextAttempt(2, 5) == 30005
             && QqLyricsCache.NextAttempt(3, 5) == long.MaxValue, "失败重试退避且最多三轮");
         await Task.WhenAll(QueueAsync(check), LookupAsync(check), AmbiguousAsync(check), RetryApiAsync(check),
+            QueueRetryAsync(check), RejectUnverifiedPlaybackIdAsync(check),
             RejectAsync(check), SwitchAsync(check), LateIdentityAsync(check), CrossPlatformAsync(check),
-            NativeKugouAsync(check), RetryAsync(check), RecoverConflictAsync(check), MidSuggestionAsync(check));
+            NativeKugouAsync(check), RetryAsync(check), RecoverConflictAsync(check), MidSuggestionAsync(check),
+            PreviewAndAliasAsync(check));
+        LocalIdentityIndexCases(check);
     }
 
     private static string Detail(long id, string mid = Mid, string title = Base) => JsonSerializer.Serialize(new
@@ -85,10 +102,9 @@ internal static class QqLyricsCases
                 : Lrc($"[ti:{Base}]\n[ar:{Singer}]\n" + Timeline));
         }));
         var got = await Resolve(provider, track);
-        check(requests.Count == 2 && requests[0].Contains($"\"song_mid\":\"{Mid}\"")
-            && requests[1].Contains("songmid=" + Mid) && requests[1].Contains("nobase64=1")
+        check(requests.Count == 1 && requests[0].Contains("songmid=" + Mid) && requests[0].Contains("nobase64=1")
             && requests.All(r => !r.Contains("9318768634") && !r.Contains("00ALBUM"))
-            && got.Diagnostics?.Route == QqLyricRoute.QueueMid && got.VerifiedSongId == 101
+            && got.Diagnostics?.Route == QqLyricRoute.QueueMid && got.VerifiedSongId == 0
             && QqTrackIdentityResolver.PlaybackId(track) == "9318768634", "播放 ID、目录 ID、歌曲 MID、专辑 MID 各自独立");
         var at = got.LineAt(TimeSpan.FromSeconds(79), TimeSpan.FromSeconds(320));
         check(at.Text == "模拟行甲" && at.NextText == "模拟行乙" && at.NextStartTime.TotalSeconds == 83.5
@@ -96,7 +112,7 @@ internal static class QqLyricsCases
             && got.LineAt(TimeSpan.FromSeconds(10), default).LineIndex < 0, "案例 1:19 命中正确时间行，前后拖动重新定位");
         provider.StopQq();
         var cached = provider.RequestQq(track);
-        check(cached.Diagnostics?.CacheHit == true && ReferenceEquals(got.Lyrics, cached.Lyrics) && requests.Count == 2
+        check(cached.Diagnostics?.CacheHit == true && ReferenceEquals(got.Lyrics, cached.Lyrics) && requests.Count == 1
             && provider.GetCurrentLine(track.Title, Singer, TimeSpan.FromSeconds(79)).Length == 0,
             "QQ 已确认结果从独立缓存恢复，不写入其他播放器缓存");
         var cache = new QqLyricsCache();
@@ -109,6 +125,42 @@ internal static class QqLyricsCases
         check(summary.Contains("队列 MID") && !new[] { Mid, Singer, Base, at.Text, snap.SongId }.Any(summary.Contains)
             && !DiagnosticSummary.Format(snap with { SourceAppUserModelId = "KuGou.exe" }, 0, 0, 0, 0).Contains("队列 MID"),
             "QQ 诊断跨程序集传递，隐藏曲目、账号相关信息和歌词");
+    }
+
+    private static async Task QueueRetryAsync(Action<bool, string> check)
+    {
+        var requests = new List<string>();
+        using var provider = new LyricsProvider(new StubHandler(async (req, _) =>
+        {
+            requests.Add(req.Method + " " + req.RequestUri);
+            if (req.Method == HttpMethod.Post) return PlayLyric(0, 0);
+            return Lrc("[ti:错误版本]\n" + Timeline);
+        }));
+        var got = await Resolve(provider, Input with { SongMid = Mid });
+        check(got.Lyrics?.LineCount == 2 && got.Diagnostics?.Route == QqLyricRoute.PlayLyric
+            && requests.Count == 2 && requests[0].StartsWith("GET https://c.y.qq.com/", StringComparison.Ordinal)
+            && requests[1].StartsWith("POST https://u.y.qq.com/", StringComparison.Ordinal)
+            && requests.All(r => !r.Contains("musicid=") && !r.Contains(Input.SongId.ToString()))
+            && requests[0].Contains("songmid=" + Mid),
+            "队列 MID 只走两条 QQ 歌词接口，不查详情或误用播放序号");
+    }
+
+    private static async Task RejectUnverifiedPlaybackIdAsync(Action<bool, string> check)
+    {
+        var queriedPlaybackId = false;
+        var track = Input with { SongId = 101 };
+        using var provider = new LyricsProvider(new StubHandler((req, _) =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.Host == "u.y.qq.com") return Task.FromResult("<unavailable>");
+            if (uri.Host == "c.y.qq.com" && uri.AbsolutePath.Contains("fcg_query_lyric_new"))
+                queriedPlaybackId = uri.Query.Contains("songmid=" + track.SongId)
+                    || uri.Query.Contains("musicid=" + track.SongId);
+            return Task.FromResult("{}");
+        }));
+        var got = await Resolve(provider, track);
+        check(got.Lyrics is null && !queriedPlaybackId,
+            "详情不可用时不把未核实的播放序号送入 QQ 歌词接口");
     }
 
     private static async Task LookupAsync(Action<bool, string> check)
@@ -270,10 +322,10 @@ internal static class QqLyricsCases
         var got = await Resolve(provider, partial);
         check(got.Diagnostics?.Status == QqLyricStatus.MissingIdentity && n == 0, "信息不足时不发起盲搜");
         var restored = await Resolve(provider, Input with { SongMid = Mid });
-        check(restored.Lyrics?.LineCount == 2 && restored.Diagnostics?.Attempt == 1 && n == 2,
+        check(restored.Lyrics?.LineCount == 2 && restored.Diagnostics?.Attempt == 1 && n == 1,
             "迟到的 QQ 元数据触发即时解析，无需等失败退避结束");
         var instrumental = await Resolve(provider, partial with { Title = "测试（伴奏）" });
-        check(instrumental.Diagnostics?.Status == QqLyricStatus.Instrumental && instrumental.Lyrics?.LineCount == 0 && n == 2,
+        check(instrumental.Diagnostics?.Status == QqLyricStatus.Instrumental && instrumental.Lyrics?.LineCount == 0 && n == 1,
             "明确伴奏不查找其他版本歌词");
     }
 
@@ -401,5 +453,127 @@ internal static class QqLyricsCases
         check(byMid && resolved.VerifiedSongId == 101 && resolved.Lyrics?.LineCount == 2
             && resolved.Diagnostics is { Candidates: 1, Route: QqLyricRoute.SearchMid },
             "搜索建议给出播放 ID 或缺少数字 ID 时按 MID 去重并核实详情");
+    }
+
+    private static async Task PreviewAndAliasAsync(Action<bool, string> check)
+    {
+        // 1. Controlled 30s / 60s VIP preview duration guard
+        check(QqTrackMatcher.IsPreviewDuration(60, 266) && QqTrackMatcher.IsPreviewDuration(30, 89)
+            && !QqTrackMatcher.IsPreviewDuration(320, 300) && !QqTrackMatcher.IsPreviewDuration(30, 35)
+            && !QqTrackMatcher.IsPreviewDuration(45, 200),
+            "QQ 仅对 30 秒和 60 秒 VIP 试听片段放宽时长核对");
+
+        var previewInput = new QqTrack(8_837_195_821, "曲目甲", "歌手甲", "专辑甲", 60);
+        var previewRow = previewInput with { Seconds = 266, SongMid = Mid };
+        check(QqTrackIdentityResolver.MatchesQueue(previewInput, previewRow)
+            && !QqTrackIdentityResolver.MatchesQueue(previewInput, previewRow with { Album = "专辑乙" })
+            && !QqTrackIdentityResolver.MatchesQueue(previewInput, previewRow with { Artist = "翻唱者" }),
+            "QQ 试听时长可命中本地精确曲目，专辑或歌手冲突仍拒绝");
+
+        using (var provider = new LyricsProvider(new StubHandler((req, _) =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.AbsolutePath.Contains("smartbox"))
+                return Task.FromResult(JsonSerializer.Serialize(new { data = new { song = new { itemlist = new[] {
+                    new { id = 201, mid = Mid, name = "曲目甲", singer = "歌手甲" }
+                } } } }));
+            if (uri.Host == "u.y.qq.com")
+                return Task.FromResult(JsonSerializer.Serialize(new { code = 0, req_1 = new { code = 0, data = new { track_info = new {
+                    id = 201, mid = Mid, title = "曲目甲", interval = 266,
+                    singer = new[] { new { name = "歌手甲", title = "歌手甲" } },
+                    album = new { name = "专辑甲", mid = "00ALBUMabc0001" }
+                } } } }));
+            return Task.FromResult(Lrc("[ti:曲目甲]\n[ar:歌手甲]\n[00:37.87]试听歌词行"));
+        })))
+        {
+            var got = await Resolve(provider, previewInput);
+            check(got.Lyrics?.LineCount == 1 && got.SongMid == Mid
+                && got.LineAt(TimeSpan.FromSeconds(38), TimeSpan.FromSeconds(60)).Text == "试听歌词行",
+                "QQ 60 秒 VIP 试听曲目可通过搜索核验并对齐时间轴");
+        }
+
+        // 2. Parenthetical artist alias matching without relaxing multi-artist cardinality
+        const string aliasedArtist = "作曲家甲 (かな)/乐队乙";
+        const string bareArtist = "作曲家甲/乐队乙";
+        check(QqTrackMatcher.SameArtists(aliasedArtist, bareArtist)
+            && !QqTrackMatcher.SameArtists(aliasedArtist, "作曲家甲")
+            && !QqTrackMatcher.SameArtists("歌手甲", "歌手甲 (feat. 歌手乙)")
+            && !TrackMatching.SameArtists(aliasedArtist, bareArtist),
+            "QQ 歌手括号注音可受控匹配且不破坏公用比较器或合唱边界");
+
+        var aliasTrack = new QqTrack(8_923_694_930, "Theme - Horizon", aliasedArtist, "Theme - Single", 352);
+        using (var provider = new LyricsProvider(new StubHandler((req, _) =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.AbsolutePath.Contains("smartbox"))
+                return Task.FromResult(JsonSerializer.Serialize(new { data = new { song = new { itemlist = new[] {
+                    new { id = 301, mid = Mid, name = "Theme - Horizon", singer = bareArtist }
+                } } } }));
+            if (uri.Host == "u.y.qq.com")
+                return Task.FromResult(JsonSerializer.Serialize(new { code = 0, req_1 = new { code = 0, data = new { track_info = new {
+                    id = 301, mid = Mid, title = "Theme - Horizon", interval = 352,
+                    singer = new[] { new { name = "作曲家甲", title = "作曲家甲 (かな)" }, new { name = "乐队乙", title = "乐队乙" } },
+                    album = new { name = "Theme - Single", mid = "00ALBUMabc0002" }
+                } } } }));
+            return Task.FromResult(Lrc($"[ti:Theme - Horizon]\n[ar:{aliasedArtist}]\n{Timeline}"));
+        })))
+        {
+            var got = await Resolve(provider, aliasTrack);
+            check(got.Lyrics?.LineCount == 2 && got.SongMid == Mid && got.Diagnostics?.Route == QqLyricRoute.SearchMid,
+                "QQ 含括号注音的日韩或外文歌手在搜索与详情核验中正常匹配");
+        }
+
+        // 3. (Explicit) advisory tag + accented title fallback via lead artist smartbox
+        check(QqTrackMatcher.SearchTitle("Pulse Wave (Explicit)") == "Pulse Wave"
+            && QqTrackMatcher.Title("Pulse Wave (Explicit)", "Pulse Wave", true)
+            && !QqTrackMatcher.Title("Pulse Wave (Explicit)", "Pulse Wave", false),
+            "QQ 受控剥离 Explicit 分级标记且仍需佐证");
+
+        var explicitPreview = new QqTrack(9_191_484_750, "NO BATIDÃO (Explicit)", "ArtistX/ArtistY", "NO BATIDÃO (Explicit)", 30);
+        var smartboxQueries = new List<string>();
+        using (var provider = new LyricsProvider(new StubHandler((req, _) =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.AbsolutePath.Contains("smartbox"))
+            {
+                var q = Uri.UnescapeDataString(uri.Query);
+                smartboxQueries.Add(q);
+                if (q.Contains("key=ArtistX&", StringComparison.Ordinal))
+                    return Task.FromResult(JsonSerializer.Serialize(new { data = new { song = new { itemlist = new[] {
+                        new { id = 401, mid = Mid, name = "NO BATIDÃO", singer = "ArtistX/ArtistY" }
+                    } } } }));
+                return Task.FromResult("""{"code":0,"data":{"song":{"itemlist":[]}}}""");
+            }
+            if (uri.Host == "u.y.qq.com")
+                return Task.FromResult(JsonSerializer.Serialize(new { code = 0, req_1 = new { code = 0, data = new { track_info = new {
+                    id = 401, mid = Mid, title = "NO BATIDÃO (Explicit)", name = "NO BATIDÃO", interval = 89,
+                    singer = new[] { new { name = "ArtistX", title = "ArtistX" }, new { name = "ArtistY", title = "ArtistY" } },
+                    album = new { name = "NO BATIDÃO (Explicit)", mid = "00ALBUMabc0003" }
+                } } } }));
+            return Task.FromResult(Lrc("[ti:NO BATIDÃO (Explicit)]\n[ar:ArtistX]\n[00:04.14]试听首句"));
+        })))
+        {
+            var got = await Resolve(provider, explicitPreview);
+            check(smartboxQueries.Count == 2 && got.Lyrics?.LineCount == 1 && got.SongMid == Mid
+                && got.LineAt(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30)).Text == "试听首句",
+                "QQ 重音标题搜索为空时回退主歌手搜索并核验 30 秒 Explicit 试听曲目");
+        }
+    }
+
+    private static void LocalIdentityIndexCases(Action<bool, string> check)
+    {
+        var previewInput = new QqTrack(8_837_195_821, "曲目甲", "歌手甲", "专辑甲", 60);
+        var fullRow = previewInput with { Seconds = 266, SongMid = Mid };
+        var resolved = QqMusicQueueReader.ResolveMatchedIdentity([fullRow], previewInput);
+        check(resolved.SongMid == Mid && resolved.Seconds == 266,
+            "本地 SongInfo 身份索引命中试听曲目后补齐歌曲 MID 与完整时长");
+
+        var conflicted = QqMusicQueueReader.ResolveMatchedIdentity([fullRow, fullRow with { SongMid = Other }], previewInput);
+        check(conflicted.SongMid == "", "同一播放 ID 存在冲突 MID 时保持空白不猜测");
+
+        var aliasedInput = new QqTrack(8_923_694_930, "Theme - Horizon", "作曲家甲 (かな)/乐队乙", "Theme - Single", 352);
+        var bareRow = aliasedInput with { Artist = "作曲家甲/乐队乙", SongMid = Mid };
+        var resolvedAlias = QqMusicQueueReader.ResolveMatchedIdentity([bareRow], aliasedInput);
+        check(resolvedAlias.SongMid == Mid, "本地 SongInfo 身份索引兼容歌手括号注音");
     }
 }

@@ -40,6 +40,73 @@ Check(TrackMatching.DisplayArtist(solo, duet, solo, true) == duet && TrackMatchi
 Check(TrackMatching.DisplayArtist(solo, "ChiliChill乐团翻唱 / 洛天依", duet, true) == solo
     && TrackMatching.DisplayArtist("甲、乙", "甲 / 乙 / 丙", null, true) == "甲 / 乙 / 丙",
     "校验完整歌手名，支持三人及以上合唱");
+Check(NativePlaylistCoverCache.IsAllowedCoverUri("https://p3.music.126.net/a.jpg")
+    && NativePlaylistCoverCache.IsAllowedCoverUri("https://imge.kugou.com/stdmusic/400/a.jpg")
+    && NativePlaylistCoverCache.IsAllowedCoverUri("https://y.gtimg.cn/music/photo/a.jpg")
+    && NativePlaylistCoverCache.IsAllowedCoverUri("https://qpic.y.qq.com/music/a.jpg")
+    && NativePlaylistCoverCache.IsAllowedCoverUri("https://imgcache.qq.com/music/a.jpg"),
+    "只允许网易云、酷狗和 QQ 音乐的封面 CDN");
+Check(!NativePlaylistCoverCache.IsAllowedCoverUri("http://127.0.0.1/private.jpg")
+    && !NativePlaylistCoverCache.IsAllowedCoverUri("http://localhost/private.jpg")
+    && !NativePlaylistCoverCache.IsAllowedCoverUri("https://music.126.net.example.org/a.jpg")
+    && !NativePlaylistCoverCache.IsAllowedCoverUri("https://user@imge.kugou.com/a.jpg")
+    && !NativePlaylistCoverCache.IsAllowedCoverUri("https://y.gtimg.cn:8443/a.jpg"),
+    "拒绝本地地址、伪造域名、userinfo 和非标准端口的封面请求");
+var redirectRequests = 0;
+using (var client = new HttpClient(new StubResponseHandler((request, _) =>
+{
+    Interlocked.Increment(ref redirectRequests);
+    var response = new HttpResponseMessage(HttpStatusCode.Redirect);
+    response.Headers.Location = new Uri("http://127.0.0.1/private.jpg");
+    return Task.FromResult(response);
+})))
+using (var response = await NativePlaylistCoverCache.SendWithAllowedRedirectsAsync(
+    client,
+    new Uri("https://imge.kugou.com/stdmusic/400/a.jpg"),
+    CancellationToken.None))
+{
+    Check(response is null && redirectRequests == 1, "封面 CDN 跳转到本地地址时不跟随");
+}
+
+using (var dispatcher = new WinRtDispatcher())
+{
+    var dispatcherStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var operation = dispatcher.InvokeAsync(async () =>
+    {
+        var beforeAwait = Environment.CurrentManagedThreadId;
+        dispatcherStarted.TrySetResult(beforeAwait);
+        await release.Task;
+        return (beforeAwait, Environment.CurrentManagedThreadId);
+    });
+    var ownerThread = await dispatcherStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    var shutdownStartThread = 0;
+    var shutdownResumeThread = 0;
+    var shutdown = dispatcher.ShutdownAsync(async () =>
+    {
+        shutdownStartThread = Environment.CurrentManagedThreadId;
+        await Task.Yield();
+        shutdownResumeThread = Environment.CurrentManagedThreadId;
+    });
+    var rejected = dispatcher.InvokeAsync(static () => Task.CompletedTask);
+    release.TrySetResult();
+    var operationThreads = await operation.WaitAsync(TimeSpan.FromSeconds(3));
+    await shutdown.WaitAsync(TimeSpan.FromSeconds(3));
+    var rejectedAsDisposed = false;
+    try
+    {
+        await rejected;
+    }
+    catch (ObjectDisposedException)
+    {
+        rejectedAsDisposed = true;
+    }
+
+    Check(operationThreads.beforeAwait == ownerThread && operationThreads.CurrentManagedThreadId == ownerThread
+        && shutdownStartThread == ownerThread && shutdownResumeThread == ownerThread && rejectedAsDisposed,
+        "WinRT 调度器关闭时排空异步任务并保持线程归属");
+}
+
 using (var doc = JsonDocument.Parse("""
     {"ar":[{"name":"甲"},{"name":"乙"}],"al":{"name":"A","picUrl":"http://p3.music.126.net/abc/x.jpg"},"dt":225817}
     """))
@@ -214,8 +281,9 @@ using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromRe
     _ => "{}",
 }))))
 {
-    var got = await WaitFor(provider, qq, r => r.CoverUrl.Length > 0);
-    Check(got.Lyrics?.LineCount == 1 && got.CoverUrl == "https://imge.kugou.com/stdmusic/400/test.jpg", "详情异常时核对歌词头并使用匹配专辑的 HTTPS 封面");
+    var queueMid = qq with { SongMid = "00TEST01abcDEF" };
+    var got = await WaitFor(provider, queueMid, r => r.CoverUrl.Length > 0);
+    Check(got.Lyrics?.LineCount == 1 && got.CoverUrl == "https://imge.kugou.com/stdmusic/400/test.jpg", "队列 MID 直取歌词并使用匹配专辑的 HTTPS 封面");
 }
 
 using (var provider = new LyricsProvider(new StubHandler((req, _) => Task.FromResult(req.RequestUri!.Host switch
@@ -352,4 +420,10 @@ sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<string
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
         new(HttpStatusCode.OK) { Content = new StringContent(await respond(request, token), Encoding.UTF8, "application/json") };
+}
+
+sealed class StubResponseHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        respond(request, token);
 }

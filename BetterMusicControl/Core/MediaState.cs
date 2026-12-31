@@ -12,9 +12,12 @@ public enum QqLyricStatus
 }
 
 public enum QqLyricRoute { None, QueueMid, DetailMid, SearchMid, VerifiedId, HeaderCheck, PlayLyric, Kugou, NetEase }
+public enum QqHeaderMismatch { None, Title, Artist, TitleAndArtist }
 
 public sealed record QqLyricDiagnostics(QqLyricStatus Status, QqLyricRoute Route, int Attempt,
-    int ElapsedMs, int Candidates, bool CacheHit = false, QqLyricStatus? PrimaryFailure = null);
+    int ElapsedMs, int Candidates, bool CacheHit = false, QqLyricStatus? PrimaryFailure = null,
+    bool LookupAttempted = false, int SearchItems = 0, int TitleMatches = 0, int ArtistMatches = 0,
+    int DetailChecks = 0, int VerifiedDetails = 0, QqHeaderMismatch HeaderMismatch = QqHeaderMismatch.None);
 
 /// <summary>An immutable snapshot read by the ImGui thread.</summary>
 public sealed record MediaSnapshot

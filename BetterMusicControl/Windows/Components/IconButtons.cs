@@ -228,7 +228,7 @@ internal sealed class IconButtons(Configuration config, OverlayPalette palette, 
                     : tooltip + "（当前不可用）";
             if (!string.IsNullOrEmpty(tip))
             {
-                SetPaddedTooltip(config, tip);
+                SetTooltip(config, tip);
             }
         }
 

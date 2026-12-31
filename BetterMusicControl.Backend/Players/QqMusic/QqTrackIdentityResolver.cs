@@ -47,7 +47,8 @@ internal static class QqTrackIdentityResolver
         if (input.SongId == 0)
             return QqTrackMatcher.CandidateScore(input, row.Title, row.Artist, row.Album, row.Seconds) >= 86;
         return input.Artist.Length > 0 || TrackMatching.SameTitle(input.Album, row.Album)
-            || (input.Seconds > 0 && row.Seconds > 0 && Math.Abs(input.Seconds - row.Seconds) <= 2);
+            || (input.Seconds > 0 && row.Seconds > 0
+                && (Math.Abs(input.Seconds - row.Seconds) <= 2 || QqTrackMatcher.IsPreviewDuration(input.Seconds, row.Seconds)));
     }
 
     public static string PlaybackId(QqTrack track) => track.SongId > 0

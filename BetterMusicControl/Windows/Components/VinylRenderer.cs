@@ -217,17 +217,17 @@ internal sealed class VinylRenderer(Configuration config, OverlayPalette palette
                 var target = launcher.ResolveQuickLaunchTarget();
                 if (launcher.QuickLaunchInProgress)
                 {
-                    SetPaddedTooltip(config, string.IsNullOrWhiteSpace(launcher.QuickLaunchStatus)
+                    SetTooltip(config, string.IsNullOrWhiteSpace(launcher.QuickLaunchStatus)
                         ? $"正在启动 {target.DisplayName}…"
                         : launcher.QuickLaunchStatus);
                 }
                 else if (target.IsAvailable)
                 {
-                    SetPaddedTooltip(config, $"点击一键后台启动 {target.DisplayName}");
+                    SetTooltip(config, $"点击启动 {target.DisplayName}");
                 }
                 else
                 {
-                    SetPaddedTooltip(config, $"未检测到 {target.DisplayName} 路径，请输入 /music config 手动配置");
+                    SetTooltip(config, $"找不到 {target.DisplayName}，可在 /music config 中设置路径");
                 }
             }
             else if (vinylLaunchDraggingWindow)
